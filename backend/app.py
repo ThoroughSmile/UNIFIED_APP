@@ -14,17 +14,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 APP_NAME = "Local AI Workspace API"
-MODEL_SERVER_URL = os.getenv(
-    "MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234"
-).rstrip("/")
+MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
-
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-DATABASE_PATH = Path(
-    os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3"))
-)
+DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
+HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-app = FastAPI(title=APP_NAME, version="0.2.0")
+app = FastAPI(title=APP_NAME, version="0.3.0")
 
 
 def utc_now() -> str:
@@ -45,6 +41,45 @@ def db_connection():
         raise
     finally:
         connection.close()
+
+
+DEFAULT_TESTS = [
+    {
+        "id": "builtin-quick-response",
+        "name": "Quick response",
+        "category": "Speed",
+        "prompt": "Reply with exactly this one word: Ready.",
+        "system_prompt": "",
+    },
+    {
+        "id": "builtin-instruction-following",
+        "name": "Instruction following",
+        "category": "Reliability",
+        "prompt": "Give exactly three numbered steps for making a backup copy of a text file. Keep each step under 15 words.",
+        "system_prompt": "",
+    },
+    {
+        "id": "builtin-reasoning",
+        "name": "Reasoning check",
+        "category": "Reasoning",
+        "prompt": "A notebook and a pen cost $2.20 total. The notebook costs $2.00 more than the pen. How much does each cost? Explain briefly.",
+        "system_prompt": "",
+    },
+    {
+        "id": "builtin-coding",
+        "name": "Coding",
+        "category": "Coding",
+        "prompt": "Write a Python function called is_palindrome(text) that returns True for palindromes while ignoring spaces, punctuation, and letter case. Include three short examples.",
+        "system_prompt": "You are a careful programming assistant. Prefer correct, readable code.",
+    },
+    {
+        "id": "builtin-summarization",
+        "name": "Summarization",
+        "category": "Writing",
+        "prompt": "Summarize the passage below in exactly two sentences. Preserve the main cause and consequence.\n\nA small town replaced several busy intersections with roundabouts. During the first month, some drivers complained that the new layout was confusing. After signs were improved and residents became familiar with the changes, traffic moved more steadily. The town later recorded fewer serious collisions at those intersections, although the project did not eliminate congestion during peak hours.",
+        "system_prompt": "",
+    },
+]
 
 
 def initialize_database() -> None:
@@ -68,15 +103,61 @@ def initialize_database() -> None:
                 content TEXT NOT NULL,
                 metrics_json TEXT,
                 created_at TEXT NOT NULL,
-                FOREIGN KEY (conversation_id)
-                    REFERENCES conversations(id) ON DELETE CASCADE
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             )
             """
         )
         connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_conversation "
-            "ON messages(conversation_id, created_at)"
+            "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at)"
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lab_tests (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lab_runs (
+                id TEXT PRIMARY KEY,
+                test_id TEXT,
+                test_name TEXT NOT NULL,
+                model_key TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                response_text TEXT NOT NULL DEFAULT '',
+                reasoning_text TEXT NOT NULL DEFAULT '',
+                settings_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                rating INTEGER,
+                notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'complete',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (test_id) REFERENCES lab_tests(id) ON DELETE SET NULL
+            )
+            """
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_lab_runs_created ON lab_runs(created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_lab_runs_test ON lab_runs(test_id)")
+        now = utc_now()
+        for test in DEFAULT_TESTS:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO lab_tests
+                (id, name, category, prompt, system_prompt, is_builtin, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (test["id"], test["name"], test["category"], test["prompt"], test["system_prompt"], now, now),
+            )
 
 
 @app.on_event("startup")
@@ -93,6 +174,119 @@ def model_server_headers() -> dict[str, str]:
 
 def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def get_runtime_snapshot() -> dict:
+    """Prefer LM Studio's native model inventory; fall back to OpenAI-compatible listing."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        try:
+            response = await client.get(
+                f"{MODEL_SERVER_URL}/api/v1/models",
+                headers=model_server_headers(),
+            )
+            if response.is_success:
+                payload = response.json()
+                raw_models = payload.get("models") or payload.get("data") or []
+                models = []
+                for item in raw_models:
+                    if not isinstance(item, dict):
+                        continue
+                    key = item.get("key") or item.get("id")
+                    if not key:
+                        continue
+                    loaded = item.get("loaded_instances") or []
+                    quantization = item.get("quantization") or {}
+                    capabilities = item.get("capabilities") or {}
+                    reasoning = item.get("reasoning") or {}
+                    models.append({
+                        "id": key,
+                        "key": key,
+                        "name": item.get("display_name") or key,
+                        "publisher": item.get("publisher"),
+                        "type": item.get("type", "llm"),
+                        "architecture": item.get("architecture"),
+                        "quantization": quantization.get("name") if isinstance(quantization, dict) else quantization,
+                        "parameters": item.get("params_string"),
+                        "size_bytes": item.get("size_bytes"),
+                        "max_context_length": item.get("max_context_length"),
+                        "format": item.get("format"),
+                        "capabilities": capabilities,
+                        "reasoning": reasoning,
+                        "loaded_instances": loaded,
+                        "is_loaded": len(loaded) > 0,
+                    })
+                return {
+                    "connected": True,
+                    "api_mode": "lm_studio_native",
+                    "base_url": MODEL_SERVER_URL,
+                    "models": models,
+                    "message": None,
+                }
+        except (httpx.HTTPError, ValueError):
+            pass
+
+        try:
+            response = await client.get(
+                f"{MODEL_SERVER_URL}/v1/models",
+                headers=model_server_headers(),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            models = [
+                {
+                    "id": item["id"],
+                    "key": item["id"],
+                    "name": item["id"],
+                    "type": "llm",
+                    "is_loaded": True,
+                    "loaded_instances": [{"id": item["id"], "config": {}}],
+                    "capabilities": {},
+                    "reasoning": {},
+                }
+                for item in payload.get("data", [])
+                if isinstance(item, dict) and item.get("id")
+            ]
+            return {
+                "connected": True,
+                "api_mode": "openai_compatible",
+                "base_url": MODEL_SERVER_URL,
+                "models": models,
+                "message": None,
+            }
+        except (httpx.HTTPError, ValueError) as error:
+            return {
+                "connected": False,
+                "api_mode": "unavailable",
+                "base_url": MODEL_SERVER_URL,
+                "models": [],
+                "message": str(error) or "The model server did not return a readable model list.",
+            }
+
+
+async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.request(
+            method,
+            f"{MODEL_SERVER_URL}{endpoint}",
+            headers=model_server_headers(),
+            json=payload if payload is not None else None,
+        )
+        if response.is_error:
+            detail = response.text.strip()
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=detail or f"LM Studio returned HTTP {response.status_code}.",
+            )
+        return response.json() if response.content else {}
+
+
+def decode_json(value, fallback):
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return fallback
 
 
 class ChatMessage(BaseModel):
@@ -115,6 +309,42 @@ class StoredMessageCreate(BaseModel):
     metrics: dict | None = None
 
 
+class LabTestCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    category: str = Field(default="Custom", max_length=40)
+    prompt: str = Field(min_length=1)
+    system_prompt: str = ""
+
+
+class LabRunRequest(BaseModel):
+    test_id: str | None = None
+    test_name: str = Field(default="Custom test", max_length=80)
+    model: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    system_prompt: str = ""
+    temperature: float = Field(default=0.7, ge=0, le=1.5)
+    max_output_tokens: int = Field(default=512, ge=1, le=32768)
+    reasoning: Literal["auto", "off", "low", "medium", "high", "on"] = "auto"
+    context_length: int | None = Field(default=None, ge=256, le=1048576)
+
+
+class ModelLoadRequest(BaseModel):
+    model: str = Field(min_length=1)
+    context_length: int | None = Field(default=None, ge=256, le=1048576)
+    eval_batch_size: int | None = Field(default=None, ge=1, le=8192)
+    flash_attention: bool | None = None
+    offload_kv_cache_to_gpu: bool | None = None
+
+
+class ModelUnloadRequest(BaseModel):
+    instance_id: str = Field(min_length=1)
+
+
+class LabFeedbackRequest(BaseModel):
+    rating: int | None = Field(default=None, ge=1, le=5)
+    notes: str = Field(default="", max_length=4000)
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "application": APP_NAME}
@@ -122,44 +352,49 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/status")
 async def status() -> dict:
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/v1/models",
-                headers=model_server_headers(),
-            )
-            response.raise_for_status()
-            payload = response.json()
+    return await get_runtime_snapshot()
 
-        models = [
-            {"id": item["id"]}
-            for item in payload.get("data", [])
-            if isinstance(item, dict) and item.get("id")
-        ]
-        return {
-            "connected": True,
-            "base_url": MODEL_SERVER_URL,
-            "models": models,
-            "message": None if models else "The server is responding, but no models were reported.",
-        }
-    except (httpx.HTTPError, ValueError) as error:
-        return {
-            "connected": False,
-            "base_url": MODEL_SERVER_URL,
-            "models": [],
-            "message": str(error) or "The model server returned an unreadable response.",
-        }
+
+@app.get("/api/models")
+async def list_models() -> dict:
+    return await get_runtime_snapshot()
+
+
+@app.post("/api/models/load")
+async def load_model(request: ModelLoadRequest) -> dict:
+    snapshot = await get_runtime_snapshot()
+    if not snapshot["connected"]:
+        raise HTTPException(status_code=503, detail="The model server is not connected.")
+    if snapshot["api_mode"] != "lm_studio_native":
+        raise HTTPException(
+            status_code=501,
+            detail="Model loading requires LM Studio's native API. The compatible chat API can still be used for loaded models.",
+        )
+    payload = {"model": request.model, "echo_load_config": True}
+    for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
+        value = getattr(request, key)
+        if value is not None:
+            payload[key] = value
+    result = await native_api_request("POST", "/api/v1/models/load", payload)
+    return {"success": True, "result": result}
+
+
+@app.post("/api/models/unload")
+async def unload_model(request: ModelUnloadRequest) -> dict:
+    snapshot = await get_runtime_snapshot()
+    if snapshot["api_mode"] != "lm_studio_native":
+        raise HTTPException(status_code=501, detail="Model unloading requires LM Studio's native API.")
+    result = await native_api_request(
+        "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
+    )
+    return {"success": True, "result": result}
 
 
 @app.get("/api/conversations")
 def list_conversations() -> dict:
     with db_connection() as connection:
         rows = connection.execute(
-            """
-            SELECT id, title, created_at, updated_at
-            FROM conversations
-            ORDER BY updated_at DESC
-            """
+            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC"
         ).fetchall()
     return {"conversations": [dict(row) for row in rows]}
 
@@ -169,58 +404,40 @@ def create_conversation(request: ConversationCreate) -> dict:
     conversation_id = uuid.uuid4().hex
     now = utc_now()
     title = request.title.strip()[:80] or "New conversation"
-
     with db_connection() as connection:
         connection.execute(
-            """
-            INSERT INTO conversations (id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            """,
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
             (conversation_id, title, now, now),
         )
-
-    return {
-        "id": conversation_id,
-        "title": title,
-        "created_at": now,
-        "updated_at": now,
-    }
+    return {"id": conversation_id, "title": title, "created_at": now, "updated_at": now}
 
 
 @app.get("/api/conversations/{conversation_id}")
 def get_conversation(conversation_id: str) -> dict:
     with db_connection() as connection:
         conversation = connection.execute(
-            """
-            SELECT id, title, created_at, updated_at
-            FROM conversations WHERE id = ?
-            """,
+            "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
             (conversation_id,),
         ).fetchone()
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
-
         rows = connection.execute(
             """
             SELECT id, role, content, metrics_json, created_at
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY created_at, rowid
+            FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid
             """,
             (conversation_id,),
         ).fetchall()
-
-    messages = []
-    for row in rows:
-        metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else None
-        messages.append({
+    messages = [
+        {
             "id": row["id"],
             "role": row["role"],
             "content": row["content"],
-            "metrics": metrics,
+            "metrics": decode_json(row["metrics_json"], None),
             "created_at": row["created_at"],
-        })
-
+        }
+        for row in rows
+    ]
     return {"conversation": dict(conversation), "messages": messages}
 
 
@@ -228,46 +445,364 @@ def get_conversation(conversation_id: str) -> dict:
 def save_message(conversation_id: str, request: StoredMessageCreate) -> dict:
     message_id = uuid.uuid4().hex
     now = utc_now()
-    metrics_json = json.dumps(request.metrics) if request.metrics is not None else None
-
     with db_connection() as connection:
         conversation = connection.execute(
-            "SELECT title FROM conversations WHERE id = ?",
-            (conversation_id,),
+            "SELECT title FROM conversations WHERE id = ?", (conversation_id,)
         ).fetchone()
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
-
         connection.execute(
             """
-            INSERT INTO messages (
-                id, conversation_id, role, content, metrics_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, conversation_id, role, content, metrics_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (message_id, conversation_id, request.role, request.content, metrics_json, now),
+            (
+                message_id, conversation_id, request.role, request.content,
+                json.dumps(request.metrics) if request.metrics is not None else None, now,
+            ),
         )
-
         title = conversation["title"]
         if request.role == "user" and title == "New conversation":
             first_line = request.content.strip().splitlines()[0]
             title = first_line[:77] + "..." if len(first_line) > 80 else first_line
-            connection.execute(
-                "UPDATE conversations SET title = ? WHERE id = ?",
-                (title, conversation_id),
-            )
+            connection.execute("UPDATE conversations SET title = ? WHERE id = ?", (title, conversation_id))
+        connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+    return {"id": message_id, "role": request.role, "content": request.content, "created_at": now}
 
+
+@app.get("/api/lab/tests")
+def list_lab_tests() -> dict:
+    with db_connection() as connection:
+        rows = connection.execute(
+            "SELECT id, name, category, prompt, system_prompt, is_builtin, created_at, updated_at FROM lab_tests ORDER BY is_builtin DESC, category, name"
+        ).fetchall()
+    return {"tests": [dict(row) for row in rows]}
+
+
+@app.post("/api/lab/tests", status_code=201)
+def create_lab_test(request: LabTestCreate) -> dict:
+    test_id = uuid.uuid4().hex
+    now = utc_now()
+    with db_connection() as connection:
         connection.execute(
-            "UPDATE conversations SET updated_at = ? WHERE id = ?",
-            (now, conversation_id),
+            """
+            INSERT INTO lab_tests (id, name, category, prompt, system_prompt, is_builtin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (test_id, request.name.strip(), request.category.strip() or "Custom", request.prompt, request.system_prompt, now, now),
         )
-
     return {
-        "id": message_id,
-        "role": request.role,
-        "content": request.content,
-        "metrics": request.metrics,
-        "created_at": now,
+        "id": test_id, "name": request.name.strip(), "category": request.category.strip() or "Custom",
+        "prompt": request.prompt, "system_prompt": request.system_prompt, "is_builtin": 0,
+        "created_at": now, "updated_at": now,
     }
+
+
+@app.delete("/api/lab/tests/{test_id}")
+def delete_lab_test(test_id: str) -> dict:
+    with db_connection() as connection:
+        row = connection.execute("SELECT is_builtin FROM lab_tests WHERE id = ?", (test_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Test not found.")
+        if row["is_builtin"]:
+            raise HTTPException(status_code=400, detail="Built-in tests cannot be deleted.")
+        connection.execute("DELETE FROM lab_tests WHERE id = ?", (test_id,))
+    return {"success": True}
+
+
+@app.get("/api/lab/runs")
+def list_lab_runs() -> dict:
+    with db_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, test_id, test_name, model_key, model_name, prompt, system_prompt,
+                   response_text, reasoning_text, settings_json, metrics_json, rating,
+                   notes, status, created_at
+            FROM lab_runs ORDER BY created_at DESC LIMIT 100
+            """
+        ).fetchall()
+    runs = []
+    for row in rows:
+        item = dict(row)
+        item["settings"] = decode_json(item.pop("settings_json"), {})
+        item["metrics"] = decode_json(item.pop("metrics_json"), {})
+        runs.append(item)
+    return {"runs": runs}
+
+
+@app.patch("/api/lab/runs/{run_id}")
+def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
+    with db_connection() as connection:
+        result = connection.execute(
+            "UPDATE lab_runs SET rating = ?, notes = ? WHERE id = ?",
+            (request.rating, request.notes, run_id),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Test run not found.")
+    return {"success": True}
+
+
+def store_lab_run(request: LabRunRequest, model_name: str, response_text: str,
+                  reasoning_text: str, settings: dict, metrics: dict, status: str) -> str:
+    run_id = uuid.uuid4().hex
+    now = utc_now()
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO lab_runs (
+                id, test_id, test_name, model_key, model_name, prompt, system_prompt,
+                response_text, reasoning_text, settings_json, metrics_json, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id, request.test_id, request.test_name, request.model, model_name,
+                request.prompt, request.system_prompt, response_text, reasoning_text,
+                json.dumps(settings), json.dumps(metrics), status, now,
+            ),
+        )
+    return run_id
+
+
+@app.post("/api/lab/run")
+async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
+    snapshot = await get_runtime_snapshot()
+    if not snapshot["connected"]:
+        raise HTTPException(status_code=503, detail="The model server is not connected.")
+    model_info = next((item for item in snapshot["models"] if item["id"] == request.model), None)
+    if model_info is None:
+        raise HTTPException(status_code=404, detail="That model is not available in the connected runtime.")
+    if not model_info.get("is_loaded"):
+        raise HTTPException(status_code=409, detail="Load this model before running a test.")
+
+    async def event_stream():
+        started_at = perf_counter()
+        prompt_started_at = None
+        prompt_ended_at = None
+        first_output_at = None
+        model_load_time = None
+        response_text = ""
+        reasoning_text = ""
+        stats = {}
+        error_message = None
+        settings = {
+            "temperature": request.temperature,
+            "max_output_tokens": request.max_output_tokens,
+            "reasoning": request.reasoning,
+            "context_length": request.context_length,
+            "system_prompt": request.system_prompt,
+        }
+
+        if snapshot["api_mode"] == "lm_studio_native":
+            body = {
+                "model": request.model,
+                "input": request.prompt,
+                "stream": True,
+                "store": False,
+                "temperature": request.temperature,
+                "max_output_tokens": request.max_output_tokens,
+            }
+            if request.system_prompt.strip():
+                body["system_prompt"] = request.system_prompt
+            if request.reasoning != "auto":
+                body["reasoning"] = request.reasoning
+            if request.context_length is not None:
+                body["context_length"] = request.context_length
+
+            try:
+                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                    async with client.stream(
+                        "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
+                        headers=model_server_headers(), json=body,
+                    ) as response:
+                        if response.is_error:
+                            detail = (await response.aread()).decode("utf-8", errors="replace")
+                            error_message = detail or f"LM Studio returned HTTP {response.status_code}."
+                            yield make_event({"type": "error", "message": error_message})
+                        else:
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                raw = line.partition(":")[2].strip()
+                                if not raw:
+                                    continue
+                                try:
+                                    event = json.loads(raw)
+                                except json.JSONDecodeError:
+                                    continue
+                                kind = event.get("type", "")
+
+                                if kind == "model_load.start":
+                                    yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
+                                elif kind == "model_load.progress":
+                                    yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
+                                elif kind == "model_load.end":
+                                    model_load_time = event.get("load_time_seconds")
+                                    yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
+                                elif kind == "prompt_processing.start":
+                                    prompt_started_at = perf_counter()
+                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
+                                elif kind == "prompt_processing.progress":
+                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
+                                elif kind == "prompt_processing.end":
+                                    prompt_ended_at = perf_counter()
+                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
+                                elif kind == "reasoning.delta":
+                                    fragment = event.get("content", "")
+                                    if fragment:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        reasoning_text += fragment
+                                        yield make_event({"type": "reasoning", "content": fragment})
+                                elif kind == "message.delta":
+                                    fragment = event.get("content", "")
+                                    if fragment:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        response_text += fragment
+                                        yield make_event({"type": "delta", "content": fragment})
+                                elif kind == "error":
+                                    error = event.get("error") or {}
+                                    error_message = error.get("message") or event.get("message") or "The model reported an error."
+                                    yield make_event({"type": "error", "message": error_message})
+                                elif kind == "chat.end":
+                                    result = event.get("result") or {}
+                                    stats = result.get("stats") or {}
+                                    # Use the final aggregate when a runtime omitted deltas.
+                                    if not response_text and not reasoning_text:
+                                        for output in result.get("output") or []:
+                                            if output.get("type") == "message":
+                                                response_text += output.get("content", "")
+                                            elif output.get("type") == "reasoning":
+                                                reasoning_text += output.get("content", "")
+            except httpx.HTTPError as error:
+                error_message = f"LM Studio request failed: {error}"
+                yield make_event({"type": "error", "message": error_message})
+        else:
+            body = {
+                "model": request.model,
+                "messages": (
+                    ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
+                    + [{"role": "user", "content": request.prompt}]
+                ),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": request.temperature,
+                "max_tokens": request.max_output_tokens,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                    async with client.stream(
+                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
+                        headers=model_server_headers(), json=body,
+                    ) as response:
+                        if response.is_error:
+                            detail = (await response.aread()).decode("utf-8", errors="replace")
+                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
+                            yield make_event({"type": "error", "message": error_message})
+                        else:
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                raw = line.partition(":")[2].strip()
+                                if raw == "[DONE]":
+                                    break
+                                if not raw:
+                                    continue
+                                try:
+                                    chunk = json.loads(raw)
+                                except json.JSONDecodeError:
+                                    continue
+                                if isinstance(chunk.get("usage"), dict):
+                                    usage = chunk["usage"]
+                                    stats = {
+                                        "input_tokens": usage.get("prompt_tokens"),
+                                        "total_output_tokens": usage.get("completion_tokens"),
+                                        "tokens_per_second": None,
+                                        "time_to_first_token_seconds": None,
+                                    }
+                                choices = chunk.get("choices") or []
+                                if choices:
+                                    delta = choices[0].get("delta") or {}
+                                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                                    text_delta = delta.get("content") or ""
+                                    if thought:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        reasoning_text += thought
+                                        yield make_event({"type": "reasoning", "content": thought})
+                                    if text_delta:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        response_text += text_delta
+                                        yield make_event({"type": "delta", "content": text_delta})
+            except httpx.HTTPError as error:
+                error_message = f"Runtime request failed: {error}"
+                yield make_event({"type": "error", "message": error_message})
+
+        finished_at = perf_counter()
+        prompt_processing_ms = (
+            round((prompt_ended_at - prompt_started_at) * 1000, 1)
+            if prompt_started_at is not None and prompt_ended_at is not None else None
+        )
+        elapsed_after_first_output = (
+            finished_at - first_output_at if first_output_at is not None else None
+        )
+        total_output_tokens = stats.get("total_output_tokens")
+        reasoning_output_tokens = stats.get("reasoning_output_tokens")
+        input_tokens = stats.get("input_tokens")
+        tokens_per_second = stats.get("tokens_per_second")
+        if not isinstance(tokens_per_second, (int, float)) or tokens_per_second <= 0:
+            tokens_per_second = None
+        ttft_seconds = stats.get("time_to_first_token_seconds")
+        if not isinstance(ttft_seconds, (int, float)) and first_output_at is not None:
+            ttft_seconds = first_output_at - started_at
+
+        metrics = {
+            "input_tokens": input_tokens,
+            "total_output_tokens": total_output_tokens,
+            "reasoning_output_tokens": reasoning_output_tokens,
+            "visible_output_tokens": (
+                max(0, total_output_tokens - reasoning_output_tokens)
+                if isinstance(total_output_tokens, int) and isinstance(reasoning_output_tokens, int)
+                else None
+            ),
+            "tokens_per_second": tokens_per_second,
+            "time_to_first_token_ms": round(ttft_seconds * 1000, 1) if isinstance(ttft_seconds, (int, float)) else None,
+            "prompt_processing_ms": prompt_processing_ms,
+            "prompt_tokens_per_second": (
+                round(input_tokens / (prompt_processing_ms / 1000), 2)
+                if isinstance(input_tokens, int) and prompt_processing_ms else None
+            ),
+            "generation_duration_ms": (
+                round((total_output_tokens / tokens_per_second) * 1000, 1)
+                if isinstance(total_output_tokens, int) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
+                else (round(elapsed_after_first_output * 1000, 1) if elapsed_after_first_output is not None else None)
+            ),
+            "model_load_time_ms": round(model_load_time * 1000, 1) if isinstance(model_load_time, (int, float)) else None,
+            "total_duration_ms": round((finished_at - started_at) * 1000, 1),
+            "runtime_api": snapshot["api_mode"],
+            "usage_available": input_tokens is not None or total_output_tokens is not None,
+        }
+
+        status = "error" if error_message else "complete"
+        run_id = store_lab_run(
+            request, model_info["name"], response_text, reasoning_text, settings, metrics, status
+        )
+        yield make_event({"type": "metrics", "metrics": metrics})
+        yield make_event({"type": "run_saved", "run_id": run_id})
+        yield make_event({"type": "done", "error": error_message})
+
+
+@app.patch("/api/lab/runs/{run_id}")
+def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
+    with db_connection() as connection:
+        result = connection.execute(
+            "UPDATE lab_runs SET rating = ?, notes = ? WHERE id = ?",
+            (request.rating, request.notes, run_id),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Test run not found.")
+    return {"success": True}
 
 
 @app.post("/api/chat/stream")
@@ -275,190 +810,69 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     async def event_stream():
         request_started = perf_counter()
         first_generated_at = None
-        output_characters = 0
-        reasoning_characters = 0
         usage = None
-        server_stats = {}
-
         body = {
             "model": request.model,
             "messages": [message.model_dump() for message in request.messages],
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
-
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                 async with client.stream(
-                    "POST",
-                    f"{MODEL_SERVER_URL}/v1/chat/completions",
-                    headers=model_server_headers(),
-                    json=body,
+                    "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
+                    headers=model_server_headers(), json=body,
                 ) as response:
                     if response.is_error:
                         detail = (await response.aread()).decode("utf-8", errors="replace")
-                        yield make_event({
-                            "type": "error",
-                            "message": detail.strip() or f"Model server returned HTTP {response.status_code}.",
-                        })
+                        yield make_event({"type": "error", "message": detail or f"Runtime returned HTTP {response.status_code}."})
                     else:
                         async for line in response.aiter_lines():
                             if not line.startswith("data:"):
                                 continue
-
-                            data = line.partition(":")[2].strip()
-                            if data == "[DONE]":
+                            raw = line.partition(":")[2].strip()
+                            if raw == "[DONE]":
                                 break
-                            if not data:
+                            if not raw:
                                 continue
-
                             try:
-                                chunk = json.loads(data)
+                                chunk = json.loads(raw)
                             except json.JSONDecodeError:
                                 continue
-
                             if isinstance(chunk.get("usage"), dict):
                                 usage = chunk["usage"]
-                            for stats_key in ("stats", "metrics", "timings"):
-                                if isinstance(chunk.get(stats_key), dict):
-                                    server_stats.update(chunk[stats_key])
-
-                            if chunk.get("error"):
-                                error = chunk["error"]
-                                message = error.get("message", str(error)) if isinstance(error, dict) else str(error)
-                                yield make_event({"type": "error", "message": message})
-                                break
-
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
-
                             delta = choices[0].get("delta") or {}
-                            reasoning = delta.get("reasoning")
-                            if not isinstance(reasoning, str):
-                                reasoning = delta.get("reasoning_content")
-                            content = delta.get("content")
-
-                            if isinstance(reasoning, str) and reasoning:
+                            thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                            if thought:
                                 if first_generated_at is None:
                                     first_generated_at = perf_counter()
-                                reasoning_characters += len(reasoning)
-
-                            if isinstance(content, str) and content:
+                                yield make_event({"type": "reasoning", "content": thought})
+                            text_delta = delta.get("content") or ""
+                            if text_delta:
                                 if first_generated_at is None:
                                     first_generated_at = perf_counter()
-                                output_characters += len(content)
-                                yield make_event({"type": "delta", "content": content})
-
-        except httpx.ConnectError:
-            yield make_event({
-                "type": "error",
-                "message": "Could not reach the model server. Check that its local server is running.",
-            })
+                                yield make_event({"type": "delta", "content": text_delta})
         except httpx.HTTPError as error:
-            yield make_event({"type": "error", "message": f"Model server connection failed: {error}"})
+            yield make_event({"type": "error", "message": f"Runtime request failed: {error}"})
 
-        finished_at = perf_counter()
-        total_duration = finished_at - request_started
-        generation_duration = (
-            finished_at - first_generated_at
-            if first_generated_at is not None
-            else None
-        )
-
-        prompt_tokens = usage.get("prompt_tokens") if usage else None
+        finished = perf_counter()
+        elapsed = finished - request_started
         completion_tokens = usage.get("completion_tokens") if usage else None
-        total_tokens = usage.get("total_tokens") if usage else None
-        completion_details = usage.get("completion_tokens_details") or {} if usage else {}
-        reasoning_tokens = completion_details.get("reasoning_tokens")
-
-        output_tokens_per_second = None
-        if isinstance(completion_tokens, (int, float)) and generation_duration and generation_duration > 0:
-            output_tokens_per_second = round(completion_tokens / generation_duration, 2)
-
-        def first_number(*values):
-            for value in values:
-                if isinstance(value, (int, float)):
-                    return float(value)
-            return None
-
-        server_ttft = first_number(
-            server_stats.get("time_to_first_token_ms"),
-            server_stats.get("time_to_first_token_seconds"),
-            server_stats.get("time_to_first_token"),
-        )
-        if server_stats.get("time_to_first_token_ms") is None and server_ttft is not None:
-            server_ttft *= 1000
-
-        server_generation = first_number(
-            server_stats.get("generation_duration_ms"),
-            server_stats.get("generation_time"),
-            server_stats.get("generation_time_seconds"),
-        )
-        if server_stats.get("generation_duration_ms") is None and server_generation is not None:
-            server_generation *= 1000
-
-        server_prompt = first_number(
-            server_stats.get("prompt_processing_ms"),
-            server_stats.get("prompt_eval_time_ms"),
-            server_stats.get("prompt_processing_time"),
-            server_stats.get("prompt_eval_time"),
-        )
-        if (
-            server_stats.get("prompt_processing_ms") is None
-            and server_stats.get("prompt_eval_time_ms") is None
-            and server_prompt is not None
-        ):
-            server_prompt *= 1000
-
-        server_rate = first_number(
-            server_stats.get("tokens_per_second"),
-            server_stats.get("output_tokens_per_second"),
-        )
-
-        if server_rate is not None:
-            output_tokens_per_second = round(server_rate, 2)
-
-        prompt_processing_ms = (
-            round(server_prompt, 1) if server_prompt is not None else None
-        )
-        prompt_tokens_per_second = None
-        if (
-            isinstance(prompt_tokens, (int, float))
-            and prompt_processing_ms is not None
-            and prompt_processing_ms > 0
-        ):
-            prompt_tokens_per_second = round(prompt_tokens / (prompt_processing_ms / 1000), 2)
-
+        prompt_tokens = usage.get("prompt_tokens") if usage else None
+        generation_time = finished - first_generated_at if first_generated_at else None
         yield make_event({
             "type": "metrics",
             "metrics": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "reasoning_tokens": reasoning_tokens,
+                "time_to_first_token_ms": round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None,
+                "generation_duration_ms": round(generation_time * 1000, 1) if generation_time is not None else None,
+                "output_tokens_per_second": round(completion_tokens / generation_time, 2) if isinstance(completion_tokens, int) and generation_time and generation_time > 0 else None,
+                "total_duration_ms": round(elapsed * 1000, 1),
                 "usage_available": usage is not None,
-                "time_to_first_token_ms": (
-                    round(server_ttft, 1) if server_ttft is not None
-                    else (
-                        round((first_generated_at - request_started) * 1000, 1)
-                        if first_generated_at is not None else None
-                    )
-                ),
-                "prompt_processing_ms": prompt_processing_ms,
-                "prompt_tokens_per_second": prompt_tokens_per_second,
-                "generation_duration_ms": (
-                    round(server_generation, 1) if server_generation is not None
-                    else (
-                        round(generation_duration * 1000, 1)
-                        if generation_duration is not None else None
-                    )
-                ),
-                "total_duration_ms": round(total_duration * 1000, 1),
-                "output_tokens_per_second": output_tokens_per_second,
-                "output_characters": output_characters,
-                "reasoning_characters": reasoning_characters,
             },
         })
         yield make_event({"type": "done"})
