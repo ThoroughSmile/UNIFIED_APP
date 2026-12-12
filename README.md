@@ -10,7 +10,7 @@ A local-first AI workspace designed to grow beyond a model launcher. The first m
 - Stop an active response and start a new conversation.
 - Save conversations and messages in a local SQLite database.
 - Restore conversation history after restarting the workspace or refreshing the browser.
-- Copy messages and paste clipboard contents into the composer.
+- Copy messages from the conversation.
 - Display per-response metrics when the model server reports them, including token usage, time to first token, generation time, and generation speed.
 - Keep the model server connection on the local machine by default.
 
