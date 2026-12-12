@@ -787,7 +787,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 "min_p": 0.05,
                 "repeat_penalty": 1.1,
                 "max_output_tokens": 384,
-                "reasoning": "off",
+                "reasoning": "balanced",
             },
         }
         saved = self.client.put("/api/models/settings", json=payload)
@@ -798,7 +798,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertFalse(profile["load_settings"]["flash_attention"])
         self.assertFalse(profile["load_settings"]["offload_kv_cache_to_gpu"])
         self.assertEqual(profile["generation_settings"]["max_output_tokens"], 384)
-        self.assertEqual(profile["generation_settings"]["reasoning"], "off")
+        self.assertEqual(profile["generation_settings"]["reasoning"], "balanced")
 
         listed = self.client.get("/api/models/settings")
         self.assertEqual(listed.status_code, 200)
