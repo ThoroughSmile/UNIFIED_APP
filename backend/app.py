@@ -1380,8 +1380,22 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 for index, item in enumerate(result.get("output") or [])
                                 if item.get("type") == "tool_call"
                             ]
-                            if len(aggregate_tools) > len(tool_calls):
-                                tool_calls = aggregate_tools
+                            if aggregate_tools:
+                                for index, aggregate_call in enumerate(aggregate_tools):
+                                    if index < len(tool_calls):
+                                        streamed_call = tool_calls[index]
+                                        call_id = streamed_call.get("call_id", str(index))
+                                        status = streamed_call.get("status")
+                                        merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
+                                        if status == "failed":
+                                            merged_call["status"] = "failed"
+                                            if streamed_call.get("reason"):
+                                                merged_call["reason"] = streamed_call["reason"]
+                                        else:
+                                            merged_call["status"] = "complete"
+                                        tool_calls[index] = merged_call
+                                    else:
+                                        tool_calls.append(aggregate_call)
                                 for call in tool_calls:
                                     yield make_event({"type": "tool_call", "call": call})
 
