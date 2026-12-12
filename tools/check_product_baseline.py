@@ -18,7 +18,7 @@ for section, state in (("Models", "models"), ("Model Lab", "lab"), ("Chat", "cha
     require(section in UI and f'setTab("{state}")' in UI,
             f"{section} navigation is missing.")
 
-require(not re.search(r"\\b(?:workflows?|projects?)\\b", UI, re.IGNORECASE),
+require(not re.search(r"\b(?:workflows?|projects?)\b", UI, re.IGNORECASE),
         "Unrequested Projects or Workflows UI has appeared in App.jsx.")
 require('CREATE TABLE IF NOT EXISTS conversations' in BACKEND,
         "Conversation persistence table is missing.")
