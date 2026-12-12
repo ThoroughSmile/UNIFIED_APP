@@ -68,7 +68,7 @@ export function normalizeRuntimeSnapshot(value) {
       capabilities,
       reasoning: { ...reasoning, allowed_options: reasoningOptions },
       quantization,
-      format: displayText(model.format),
+      format: typeof model.format === "string" ? model.format : null,
     };
   }).filter(Boolean);
 
