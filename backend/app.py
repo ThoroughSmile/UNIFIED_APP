@@ -376,6 +376,10 @@ class LabRunRequest(BaseModel):
     prompt: str = Field(min_length=1)
     system_prompt: str = ""
     temperature: float = Field(default=0.7, ge=0, le=1.0)
+    top_p: float = Field(default=1.0, ge=0, le=1.0)
+    top_k: int | None = Field(default=None, ge=1, le=1000)
+    min_p: float | None = Field(default=None, ge=0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
     max_output_tokens: int = Field(default=512, ge=1, le=32768)
     reasoning: Literal["auto", "off", "low", "medium", "high", "on"] = "auto"
     context_length: int | None = Field(default=None, ge=256, le=1048576)
@@ -649,6 +653,10 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         model_reasoning = model_info.get("reasoning") or {}
         settings = {
             "temperature": request.temperature,
+            "top_p": request.top_p,
+            "top_k": request.top_k,
+            "min_p": request.min_p,
+            "repeat_penalty": request.repeat_penalty,
             "max_output_tokens": request.max_output_tokens,
             "reasoning_requested": request.reasoning,
             "reasoning_default": model_reasoning.get("default"),
@@ -667,8 +675,14 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                 "stream": True,
                 "store": False,
                 "temperature": request.temperature,
+                "top_p": request.top_p,
+                "repeat_penalty": request.repeat_penalty,
                 "max_output_tokens": request.max_output_tokens,
             }
+            if request.top_k is not None:
+                body["top_k"] = request.top_k
+            if request.min_p is not None:
+                body["min_p"] = request.min_p
             if request.system_prompt.strip():
                 body["system_prompt"] = request.system_prompt
             if request.reasoning != "auto":
@@ -764,6 +778,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                 "stream": True,
                 "stream_options": {"include_usage": True},
                 "temperature": request.temperature,
+                "top_p": request.top_p,
                 "max_tokens": request.max_output_tokens,
             }
             try:
