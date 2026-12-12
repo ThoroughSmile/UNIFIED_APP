@@ -30,6 +30,9 @@ jobs:
       - name: Verify clean dependency installation
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+      - name: Test runtime snapshot normalization
+        working-directory: frontend
+        run: npm test
       - name: Build production frontend
         working-directory: frontend
         run: npm run build
