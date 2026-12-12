@@ -22,9 +22,11 @@ A local-first AI workspace for model research and everyday use. The Model Lab is
 The starter prompts are practical comparison probes, not a standardized benchmark or an objective quality score. For a fair comparison, use the same prompt and generation settings for each model and run models one at a time.
 
 ### Chat and workspace
-- Stream ordinary conversations with an OpenAI-compatible local model server.
-- Save conversations in a local SQLite database and automatically reopen the most recently updated conversation at startup.
-- Preserve separate reasoning text when the connected runtime exposes it.
+- Prefer LM Studio's native stateful chat API, while retaining OpenAI-compatible chat as a fallback for other compatible runtimes.
+- Save conversations in a local SQLite database and automatically reopen the most recently updated conversation at startup. Native response IDs are stored per conversation and model; the local transcript rebuilds context when the model changes or the runtime loses its stored thread.
+- Preserve model reasoning separately from the final answer.
+- Use MCP servers already registered in LM Studio, and show tool activity, arguments, results, and failures separately from the assistant's response.
+- Record native token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
 - Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection in the composer.
 
 ## Runtime support
@@ -33,7 +35,7 @@ LM Studio is the initial runtime.
 
 The app prefers LM Studio's native REST API (/api/v1/*). This is required for the full Model Lab experience, including the local model library, load/unload controls, detailed prompt-processing events, native reasoning stream, and richer metrics. LM Studio's native v1 API is documented for LM Studio 0.4.0 and newer.
 
-When the native API is unavailable, the app falls back to the OpenAI-compatible API. In fallback mode, chatting and basic prompt tests remain available for already-loaded models, but native model management and some measurements are unavailable.
+When the native API is unavailable, the app falls back to the OpenAI-compatible API. In fallback mode, chatting and basic prompt tests remain available for already-loaded models, but stateful native threads, LM Studio MCP integrations, native prompt-processing events, and some measurements are unavailable.
 
 The runtime connection is separated from the workspace so another inference engine can be added later without rebuilding the product around LM Studio.
 
@@ -69,6 +71,7 @@ The backend defaults to http://127.0.0.1:1234. Optional environment variables:
 - MODEL_SERVER_BASE_URL — base URL for the local model server.
 - MODEL_SERVER_API_KEY — optional API key for servers requiring authentication.
 - WORKSPACE_DB_PATH — optional alternate location for the SQLite database.
+- LMSTUDIO_MCP_CONFIG_PATH — optional alternate path to LM Studio's `.lmstudio/mcp.json` file. By default, Workspace reads the standard file in the current user's home folder and enables the MCP integrations listed there.
 
 ## Development and verification
 
