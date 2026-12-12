@@ -179,6 +179,10 @@ export default function App() {
   const [testPrompt, setTestPrompt] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [temperature, setTemperature] = useState("0.7");
+  const [topP, setTopP] = useState("1");
+  const [topK, setTopK] = useState("");
+  const [minP, setMinP] = useState("");
+  const [repeatPenalty, setRepeatPenalty] = useState("1");
   const [maxOutputTokens, setMaxOutputTokens] = useState("512");
   const [reasoning, setReasoning] = useState("auto");
   const [testSaving, setTestSaving] = useState(false);
@@ -389,6 +393,10 @@ export default function App() {
           prompt: testPrompt,
           system_prompt: systemPrompt,
           temperature: Number(temperature),
+          top_p: Number(topP),
+          top_k: topK.trim() ? Number(topK) : null,
+          min_p: minP.trim() ? Number(minP) : null,
+          repeat_penalty: Number(repeatPenalty),
           max_output_tokens: Number(maxOutputTokens),
           reasoning,
         }),
@@ -820,6 +828,22 @@ export default function App() {
                     <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} />
                   </div>
                   <div className="form-field">
+                    <label htmlFor="top-p">Top-p</label>
+                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
+                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="min-p">Min-p <span className="optional">Optional</span></label>
+                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="repeat-penalty">Repeat penalty</label>
+                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!nativeAvailable} />
+                  </div>
+                  <div className="form-field">
                     <label htmlFor="max-output">Maximum output tokens</label>
                     <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} />
                   </div>
@@ -834,6 +858,7 @@ export default function App() {
                     {!nativeAvailable && <small>Requires native LM Studio API.</small>}
                   </div>
                 </div>
+                {!nativeAvailable && <p className="inline-hint">Top-k, min-p and repeat penalty are only sent through the native LM Studio API.</p>}
 
                 <div className="test-actions">
                   <div className="save-test-controls">
@@ -927,7 +952,7 @@ export default function App() {
                         <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
                         <div className="comparison-settings">
                           {run.settings?.model_parameters || "—"} · {run.settings?.model_quantization || "Unspecified"} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
-                          Temp {run.settings?.temperature ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}
+                          Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}
                         </div>
                         <p>{run.response_text || "(No response text)"}</p>
                         <ReasoningPanel text={run.reasoning_text} />
