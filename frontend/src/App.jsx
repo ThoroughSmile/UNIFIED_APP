@@ -236,7 +236,7 @@ function RunCard({ run, active, comparing, onOpen, onCompare }) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("lab");
+  const [tab, setTab] = useState("models");
   const [connection, setConnection] = useState({
     connected: false, api_mode: "unavailable", models: [], message: "Checking model server…",
   });
@@ -1011,6 +1011,9 @@ export default function App() {
           <div><strong>LOCAL AI</strong><span>WORKSPACE</span></div>
         </div>
         <div className="primary-nav">
+          <button className={tab === "models" ? "active" : ""} type="button" onClick={() => setTab("models")}>
+            <span>◉</span> Models
+          </button>
           <button className={tab === "lab" ? "active" : ""} type="button" onClick={() => setTab("lab")}>
             <span>◫</span> Model Lab
           </button>
@@ -1020,12 +1023,12 @@ export default function App() {
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
-          {tab === "lab" && <button type="button" onClick={refreshConnection} title="Refresh models">↻</button>}
+          <span>{tab !== "chat" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
+          {tab !== "chat" && <button type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }} title="Refresh models">↻</button>}
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
         </div>
 
-        {tab === "lab" ? (
+        {tab !== "chat" ? (
           <div className="sidebar-model-list">
             {connection.models.map((item) => (
               <button
@@ -1089,7 +1092,7 @@ export default function App() {
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "lab" ? "Model Lab" : "Chat"}</h1>
+            <h1>{tab === "models" ? "Models" : tab === "lab" ? "Model Lab" : "Chat"}</h1>
           </div>
           <div className="topbar-right">
             <span className={"connection-pill" + (connection.connected ? " online" : "")}>
@@ -1099,7 +1102,227 @@ export default function App() {
           </div>
         </header>
 
-        {tab === "lab" ? (
+        {tab === "models" ? (
+          <div className="models-page">
+            <div className="models-intro">
+              <div>
+                <div className="eyebrow">MODEL CONTROL CENTER</div>
+                <h2>Model library and profiles</h2>
+                <p>Choose local models, configure how each one loads, and keep its generation settings with it.</p>
+              </div>
+              <div className="models-count">{connection.models.length} models detected</div>
+            </div>
+
+            {!connection.connected && (
+              <div className="notice error">
+                <strong>Model server is not reachable.</strong>
+                <span>Start the current LM Studio server externally, then refresh the workspace.</span>
+                {connection.message && <small>{connection.message}</small>}
+              </div>
+            )}
+
+            <div className="models-grid">
+              <section className="models-inventory panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">LOCAL LIBRARY</div>
+                    <h2>Selected model</h2>
+                    <p>Model files remain in the runtime's existing library. Workspace stores only settings and metadata.</p>
+                  </div>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="models-picker">Model</label>
+                  <select id="models-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
+                    <option value="">Choose a model…</option>
+                    {connection.models.map((item) => (
+                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
+                    ))}
+                  </select>
+                </div>
+                {currentModel ? (
+                  <>
+                    <ModelMeta model={currentModel} />
+                    <div className="model-detail-line">
+                      <span>{currentModel.publisher || "Local model"}</span>
+                      <span>Maximum context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
+                      <ModelStatus loaded={isLoaded} />
+                    </div>
+                    {connection.system_memory && (
+                      <div className="system-memory-summary">
+                        Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
+                        <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
+                      </div>
+                    )}
+                    {currentModel.size_bytes && (
+                      <p className="model-memory-note">Model files: {formatBytes(currentModel.size_bytes)}. Runtime memory use also depends on context cache and loader settings.</p>
+                    )}
+                    {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
+                    {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
+                    {currentModel.reasoning?.allowed_options?.length > 0 && <span className="capability-tag">Reasoning controls available</span>}
+                    {currentModel.loaded_instances?.length > 0 && (
+                      <div className="loaded-config">
+                        {currentModel.loaded_instances.map((instance) => (
+                          <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
+                        ))}
+                      </div>
+                    )}
+                    {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
+                      <p className="load-result-note">
+                        Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
+                        {lastLoadInfo.resource_metrics?.system_ram_increase_gb != null
+                          ? " · RAM change: " + (lastLoadInfo.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + lastLoadInfo.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"
+                          : ""}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <div className="empty-state">No models are available from the connected runtime.</div>
+                )}
+              </section>
+
+              <section className="model-profile-panel panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">PER-MODEL CONFIGURATION</div>
+                    <h2>{currentModel?.name || "Model settings"}</h2>
+                    <p>Saved by model identifier and reused by Chat. Model Lab loads the same values as its defaults.</p>
+                  </div>
+                  <span className="model-count">{currentModel && modelProfiles[currentModel.id] ? "Saved profile" : "Workspace defaults"}</span>
+                </div>
+
+                {profileDraft && currentModel ? (
+                  <>
+                    <div className="models-settings-section">
+                      <div className="settings-heading">LOAD CONFIGURATION</div>
+                      <div className="model-settings-grid">
+                        <div className="form-field">
+                          <label htmlFor="profile-context">Context length</label>
+                          <input id="profile-context" type="number" min="256" max={currentModel.max_context_length || 1048576}
+                            value={profileDraft.load_settings.context_length}
+                            onChange={(event) => updateProfileSetting("load_settings", "context_length", optionalNumber(event.target.value) ?? "")} />
+                          <small>Token context allocated when loading.</small>
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-batch">Evaluation batch size</label>
+                          <input id="profile-batch" type="number" min="1" max="8192"
+                            value={profileDraft.load_settings.eval_batch_size ?? ""}
+                            onChange={(event) => updateProfileSetting("load_settings", "eval_batch_size", optionalNumber(event.target.value))} placeholder="Runtime default" />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-experts">Active experts (MoE)</label>
+                          <input id="profile-experts" type="number" min="1" max="4096"
+                            value={profileDraft.load_settings.num_experts ?? ""}
+                            onChange={(event) => updateProfileSetting("load_settings", "num_experts", optionalNumber(event.target.value))} placeholder="Runtime default" />
+                          <small>Only applies where model and runtime support it.</small>
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-flash">Flash Attention</label>
+                          <select id="profile-flash" value={profileDraft.load_settings.flash_attention == null ? "default" : profileDraft.load_settings.flash_attention ? "true" : "false"}
+                            onChange={(event) => updateProfileSetting("load_settings", "flash_attention", event.target.value === "default" ? null : event.target.value === "true")}>
+                            <option value="default">Runtime default</option><option value="true">Enabled</option><option value="false">Disabled</option>
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-kv">KV cache offload</label>
+                          <select id="profile-kv" value={profileDraft.load_settings.offload_kv_cache_to_gpu == null ? "default" : profileDraft.load_settings.offload_kv_cache_to_gpu ? "true" : "false"}
+                            onChange={(event) => updateProfileSetting("load_settings", "offload_kv_cache_to_gpu", event.target.value === "default" ? null : event.target.value === "true")}>
+                            <option value="default">Runtime default</option><option value="true">Offload to GPU</option><option value="false">Keep on CPU</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="models-settings-section">
+                      <div className="settings-heading">GENERATION AND CHAT DEFAULTS</div>
+                      <div className="form-field">
+                        <label htmlFor="profile-system">System prompt</label>
+                        <textarea id="profile-system" rows={3} value={profileDraft.generation_settings.system_prompt}
+                          onChange={(event) => updateProfileSetting("generation_settings", "system_prompt", event.target.value)}
+                          placeholder="Optional instructions for this model in Chat." />
+                      </div>
+                      <div className="model-settings-grid">
+                        <div className="form-field">
+                          <label htmlFor="profile-temperature">Temperature</label>
+                          <input id="profile-temperature" type="number" min="0" max="1" step="0.05" value={profileDraft.generation_settings.temperature}
+                            onChange={(event) => updateProfileSetting("generation_settings", "temperature", event.target.value)} />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-top-p">Top-p</label>
+                          <input id="profile-top-p" type="number" min="0" max="1" step="0.05" value={profileDraft.generation_settings.top_p}
+                            onChange={(event) => updateProfileSetting("generation_settings", "top_p", event.target.value)} />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-top-k">Top-k</label>
+                          <input id="profile-top-k" type="number" min="1" max="1000" value={profileDraft.generation_settings.top_k ?? ""}
+                            onChange={(event) => updateProfileSetting("generation_settings", "top_k", optionalNumber(event.target.value))} placeholder="Runtime default" />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-min-p">Min-p</label>
+                          <input id="profile-min-p" type="number" min="0" max="1" step="0.01" value={profileDraft.generation_settings.min_p ?? ""}
+                            onChange={(event) => updateProfileSetting("generation_settings", "min_p", optionalNumber(event.target.value))} placeholder="Runtime default" />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-repeat">Repeat penalty</label>
+                          <input id="profile-repeat" type="number" min="0.5" max="2" step="0.05" value={profileDraft.generation_settings.repeat_penalty}
+                            onChange={(event) => updateProfileSetting("generation_settings", "repeat_penalty", event.target.value)} />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-output">Maximum response tokens</label>
+                          <input id="profile-output" type="number" min="1" max="32768" value={profileDraft.generation_settings.max_output_tokens}
+                            onChange={(event) => updateProfileSetting("generation_settings", "max_output_tokens", event.target.value)} />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="profile-reasoning">Reasoning mode</label>
+                          <select id="profile-reasoning" value={profileDraft.generation_settings.reasoning}
+                            onChange={(event) => updateProfileSetting("generation_settings", "reasoning", event.target.value)}>
+                            <option value="auto">Automatic</option><option value="off">Off</option><option value="low">Low</option>
+                            <option value="medium">Medium</option><option value="high">High</option><option value="on">On</option>
+                          </select>
+                          <small>Runtime/model dependent; not a numeric reasoning budget.</small>
+                        </div>
+                      </div>
+                    </div>
+
+                    {connection.api_mode === "openai_compatible" && (
+                      <div className="notice model-support-note">
+                        Compatibility mode only supports a subset of these controls. Advanced sampler and reasoning settings may be ignored by the runtime.
+                      </div>
+                    )}
+                    <div className="model-profile-actions">
+                      <button className="button primary" type="button" onClick={saveModelProfile} disabled={profileSaving || !currentModel}>
+                        {profileSaving ? "Saving…" : "Save model settings"}
+                      </button>
+                      <button className="button secondary" type="button" onClick={resetModelProfile} disabled={profileSaving || !modelProfiles[currentModel.id]}>
+                        Reset to defaults
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="empty-state">Select a model to configure its profile.</div>
+                )}
+              </section>
+            </div>
+
+            <section className="models-runtime-panel panel">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">RUNTIME CONTROLS</div>
+                  <h2>Model server</h2>
+                  <p>{connection.api_mode === "lm_studio_native" ? "Connected through LM Studio's native model API." : connection.api_mode === "openai_compatible" ? "Connected through an OpenAI-compatible API." : "No model runtime is currently connected."}</p>
+                </div>
+                <button className="button secondary" type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }}>Refresh library</button>
+              </div>
+              <div className="models-runtime-line">
+                <span className={"runtime-dot" + (connection.connected ? " online" : "")} />
+                <strong>{connection.connected ? "Server reachable" : "Server unavailable"}</strong>
+                <span>{connection.base_url || "http://127.0.0.1:1234"}</span>
+                <span>{loadedModels.length} loaded LLM(s)</span>
+              </div>
+              <p className="inline-hint">Starting or stopping the server is runtime-specific and is not exposed by the current model HTTP API. For this stage, start LM Studio's server externally. Server lifecycle controls belong to the Stage 2 runtime integration; this change does not migrate or replace LM Studio.</p>
+              {statusMessage && <p className="status-message">{statusMessage}</p>}
+            </section>
+          </div>
+        ) : tab === "lab" ? (
           <div className="lab-page">
             {!connection.connected && (
               <div className="notice error">
@@ -1115,88 +1338,18 @@ export default function App() {
               </div>
             )}
 
-            <section className="model-manager panel">
+            <section className="panel lab-model-shortcut">
               <div className="section-heading">
                 <div>
-                  <div className="eyebrow">MODEL MANAGEMENT</div>
-                  <h2>Local models</h2>
-                  <p>Choose a model from your LM Studio library and load it for testing.</p>
+                  <div className="eyebrow">MODEL SELECTION</div>
+                  <h2>{currentModel?.name || "No model selected"}</h2>
+                  <p>Model discovery, load/unload, and persistent per-model settings are managed from the Models area.</p>
                 </div>
-                <div className="model-count">{connection.models.length} found</div>
+                <button className="button secondary" type="button" onClick={() => setTab("models")}>Open Models</button>
               </div>
-              <div className="model-manager-body">
-                <div className="model-picker-wrap">
-                  <label htmlFor="model-picker">Selected model</label>
-                  <select id="model-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
-                    <option value="">Choose a model…</option>
-                    {connection.models.map((item) => (
-                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
-                    ))}
-                  </select>
-                  {currentModel && (
-                    <div className="selected-model-details">
-                      <ModelMeta model={currentModel} />
-                      <div className="model-detail-line">
-                        <span>{currentModel.publisher || "Local model"}</span>
-                        <span>Max context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
-                        <ModelStatus loaded={isLoaded} />
-                      </div>
-                      {connection.system_memory && (
-                        <div className="system-memory-summary">
-                          Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
-                          <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
-                        </div>
-                      )}
-                      {currentModel.size_bytes && (
-                        <p className="model-memory-note">
-                          Model files: {formatBytes(currentModel.size_bytes)}. Actual loading memory can be higher because of runtime overhead and context cache.
-                        </p>
-                      )}
-                      {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
-                      {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
-                      {currentModel.reasoning?.allowed_options?.length > 0 && (
-                        <span className="capability-tag">Reasoning controls available</span>
-                      )}
-                      {currentModel.type !== "llm" && (
-                        <span className="capability-tag">Not a text-generation model</span>
-                      )}
-                      {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
-                        <p className="load-result-note">
-                          Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
-                          {lastLoadInfo.resource_metrics?.system_ram_increase_gb != null
-                            ? " · RAM change: " + (lastLoadInfo.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + lastLoadInfo.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"
-                            : ""}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div className="model-actions">
-                  {nativeAvailable && (
-                    <div className="load-context">
-                      <label htmlFor="load-context">Context length when loading</label>
-                      <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
-                      {isLoaded && <small>Unload the model before changing its context length.</small>}
-                    </div>
-                  )}
-                  {isLoaded ? (
-                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !nativeAvailable}>
-                      {modelBusy ? "Working…" : "Unload model"}
-                    </button>
-                  ) : (
-                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !nativeAvailable}>
-                      {modelBusy ? "Loading…" : "Load model"}
-                    </button>
-                  )}
-                </div>
+              <div className="model-detail-line">
+                {currentModel ? <><span>{currentModel.parameters || "Local model"}</span><span>{currentModel.is_loaded ? "Loaded" : "Not loaded"}</span></> : <span>Select a model from the Models area.</span>}
               </div>
-              {currentModel?.loaded_instances?.length > 0 && (
-                <div className="loaded-config">
-                  {currentModel.loaded_instances.map((instance) => (
-                    <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
-                  ))}
-                </div>
-              )}
             </section>
 
             <div className="lab-grid">
@@ -1469,7 +1622,7 @@ export default function App() {
                   }
                 }}
                 rows={3}
-                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Model Lab first…"}
+                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Models first…"}
                 disabled={chatSending || !loadedModels.length}
               />
               <div className="composer-bottom">
