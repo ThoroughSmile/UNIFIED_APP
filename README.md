@@ -14,7 +14,7 @@
 - Save and reset model profiles. Copy the active load configuration from an already-loaded model when the runtime reports it. Import/export Workspace profile JSON, and import LM Studio preset JSON by mapping recognized system-prompt, sampling, response-limit, and legacy load fields into the selected model profile. Profiles are stored in Workspace's SQLite database; model files remain in the runtime's existing model library.
 - Chat automatically applies the selected model's saved generation profile. Model Lab loads the same values as its starting defaults, while individual test runs can still override them.
 
-Reasoning is configured as a runtime-supported mode (Automatic, Off, Low, Medium, High, or On). This is not a promise that every model exposes every mode, and it is not a numeric reasoning-token budget. The current milestone does not automatically read LM Studio's private per-model defaults or translate its named preset files; capture an active load configuration where available, or import/export the portable Workspace profile format.
+Reasoning is configured using the selected model's runtime-supported mode. Automatic, Off, Low, Medium, High, and On are common values; other runtime-defined labels are preserved when supplied or imported. This does not expose a numeric reasoning-token budget unless a future runtime adapter adds that separately. The current milestone does not automatically read LM Studio's private per-model defaults or translate its named preset files; capture an active load configuration where available, or import/export the portable Workspace profile format.
 
 ### Model Lab
 
