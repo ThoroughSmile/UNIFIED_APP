@@ -17,6 +17,9 @@ from pydantic import BaseModel, Field
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
+LMSTUDIO_MCP_CONFIG_PATH = Path(
+    os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
+).expanduser()
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
@@ -91,10 +94,23 @@ def initialize_database() -> None:
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                native_response_id TEXT,
+                native_model_id TEXT,
+                native_message_count INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        conversation_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(conversations)").fetchall()
+        }
+        for column, declaration in (
+            ("native_response_id", "TEXT"),
+            ("native_model_id", "TEXT"),
+            ("native_message_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in conversation_columns:
+                connection.execute(f"ALTER TABLE conversations ADD COLUMN {column} {declaration}")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -183,6 +199,79 @@ def model_server_headers() -> dict[str, str]:
 
 def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def list_lmstudio_integrations() -> list[str]:
+    """Return configured LM Studio MCP plugin IDs, without exposing credentials."""
+    try:
+        config = json.loads(LMSTUDIO_MCP_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    servers = config.get("mcpServers", {}) if isinstance(config, dict) else {}
+    if not isinstance(servers, dict):
+        return []
+    integrations = []
+    for label, definition in servers.items():
+        if not isinstance(definition, dict) or definition.get("enabled") is False:
+            continue
+        key = str(label).strip()
+        if key:
+            integrations.append(key if key.startswith("mcp/") else f"mcp/{key}")
+    return integrations
+
+
+def get_native_chat_state(conversation_id: str | None) -> dict:
+    if not conversation_id:
+        return {"response_id": None, "model_id": None, "message_count": 0}
+    with db_connection() as connection:
+        row = connection.execute(
+            "SELECT native_response_id, native_model_id, native_message_count FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {
+        "response_id": row["native_response_id"],
+        "model_id": row["native_model_id"],
+        "message_count": int(row["native_message_count"] or 0),
+    }
+
+
+def save_native_chat_state(
+    conversation_id: str | None, response_id: str, model_id: str, message_count: int
+) -> None:
+    if not conversation_id or not response_id:
+        return
+    with db_connection() as connection:
+        result = connection.execute(
+            """
+            UPDATE conversations
+            SET native_response_id = ?, native_model_id = ?, native_message_count = ?
+            WHERE id = ?
+            """,
+            (response_id, model_id, message_count, conversation_id),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+
+def format_native_chat_input(messages: list[ChatMessage], start_index: int = 0) -> str:
+    """Convert role-tagged history into native API text when a thread must be rebuilt."""
+    pending = messages[max(0, start_index):]
+    if not pending:
+        pending = messages[-1:]
+    if len(pending) == 1 and pending[0].role == "user":
+        return pending[0].content
+    return "\n\n".join(
+        f"{message.role.capitalize()}:\n{message.content}" for message in pending
+    )
+
+
+def is_stale_native_response_error(status_code: int, detail: str) -> bool:
+    lowered = detail.casefold()
+    return status_code in {400, 404} and "previous_response_id" in lowered and any(
+        marker in lowered for marker in ("not found", "not exist", "invalid", "unknown")
+    )
 
 
 def start_resource_tracking() -> dict:
@@ -283,6 +372,7 @@ async def get_runtime_snapshot() -> dict:
                     "api_mode": "lm_studio_native",
                     "base_url": MODEL_SERVER_URL,
                     "models": models,
+                    "integrations": list_lmstudio_integrations(),
                     "message": None,
                 }
         except (httpx.HTTPError, ValueError):
@@ -314,6 +404,7 @@ async def get_runtime_snapshot() -> dict:
                 "api_mode": "openai_compatible",
                 "base_url": MODEL_SERVER_URL,
                 "models": models,
+                "integrations": [],
                 "system_memory": system_memory_snapshot(),
                 "message": None,
             }
@@ -323,6 +414,7 @@ async def get_runtime_snapshot() -> dict:
                 "api_mode": "unavailable",
                 "base_url": MODEL_SERVER_URL,
                 "models": [],
+                "integrations": [],
                 "system_memory": system_memory_snapshot(),
                 "message": str(error) or "The model server did not return a readable model list.",
             }
@@ -374,6 +466,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[ChatMessage] = Field(min_length=1)
+    conversation_id: str | None = None
 
 
 class ConversationCreate(BaseModel):
@@ -956,56 +1049,299 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
+    snapshot = await get_runtime_snapshot()
+    if not snapshot["connected"]:
+        raise HTTPException(status_code=503, detail="The model server is not connected.")
+
     async def event_stream():
         request_started = perf_counter()
         first_generated_at = None
-        usage = None
-        body = {
-            "model": request.model,
-            "messages": [message.model_dump() for message in request.messages],
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        try:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        prompt_started_at = None
+        prompt_ended_at = None
+        usage = {}
+        response_text = ""
+        reasoning_text = ""
+        tool_calls: list[dict] = []
+        error_message = None
+        native_response_id = None
+        integration_ids = snapshot.get("integrations") or []
+
+        if snapshot["api_mode"] == "lm_studio_native":
+            state = get_native_chat_state(request.conversation_id)
+            continuing = bool(state["response_id"] and state["model_id"] == request.model)
+            start_index = state["message_count"] if continuing else 0
+            native_input = format_native_chat_input(request.messages, start_index)
+            body = {
+                "model": request.model,
+                "input": native_input,
+                "stream": True,
+                "store": True,
+            }
+            if continuing:
+                body["previous_response_id"] = state["response_id"]
+            if integration_ids:
+                body["integrations"] = integration_ids
+
+            async def native_events(client, payload):
+                # A server restart can invalidate LM Studio's in-memory response IDs.
+                # Retry once with the local transcript when the prior ID is explicitly stale.
                 async with client.stream(
-                    "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                    headers=model_server_headers(), json=body,
+                    "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
+                    headers=model_server_headers(), json=payload,
                 ) as response:
                     if response.is_error:
                         detail = (await response.aread()).decode("utf-8", errors="replace")
-                        yield make_event({"type": "error", "message": detail or f"Runtime returned HTTP {response.status_code}."})
-                    else:
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            raw = line.partition(":")[2].strip()
-                            if raw == "[DONE]":
-                                break
-                            if not raw:
-                                continue
-                            try:
-                                chunk = json.loads(raw)
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(chunk.get("usage"), dict):
-                                usage = chunk["usage"]
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            delta = choices[0].get("delta") or {}
-                            thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                            if thought:
+                        if payload.get("previous_response_id") and is_stale_native_response_error(response.status_code, detail):
+                            rebuilt = dict(payload)
+                            rebuilt.pop("previous_response_id", None)
+                            rebuilt["input"] = format_native_chat_input(request.messages, 0)
+                            async with client.stream(
+                                "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
+                                headers=model_server_headers(), json=rebuilt,
+                            ) as retry:
+                                if retry.is_error:
+                                    retry_detail = (await retry.aread()).decode("utf-8", errors="replace")
+                                    yield {"type": "error", "message": retry_detail or f"LM Studio returned HTTP {retry.status_code}."}
+                                    return
+                                async for line in retry.aiter_lines():
+                                    if line.startswith("data:"):
+                                        raw = line.partition(":")[2].strip()
+                                        if raw:
+                                            try:
+                                                yield json.loads(raw)
+                                            except json.JSONDecodeError:
+                                                continue
+                        else:
+                            yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
+                        return
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line.partition(":")[2].strip()
+                        if not raw:
+                            continue
+                        try:
+                            yield json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+
+            try:
+                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                    async for event in native_events(client, body):
+                        sample_resource_tracking(resource_tracking := resource_tracking if "resource_tracking" in locals() else start_resource_tracking())
+                        kind = event.get("type", "")
+
+                        if kind == "prompt_processing.start":
+                            prompt_started_at = perf_counter()
+                        elif kind == "prompt_processing.end":
+                            prompt_ended_at = perf_counter()
+                        elif kind == "reasoning.delta":
+                            fragment = event.get("content", "")
+                            if fragment:
                                 if first_generated_at is None:
                                     first_generated_at = perf_counter()
-                                yield make_event({"type": "reasoning", "content": thought})
-                            text_delta = delta.get("content") or ""
-                            if text_delta:
+                                reasoning_text += fragment
+                                yield make_event({"type": "reasoning", "content": fragment})
+                        elif kind == "message.delta":
+                            fragment = event.get("content", "")
+                            if fragment:
                                 if first_generated_at is None:
                                     first_generated_at = perf_counter()
-                                yield make_event({"type": "delta", "content": text_delta})
-        except httpx.HTTPError as error:
-            yield make_event({"type": "error", "message": f"Runtime request failed: {error}"})
+                                response_text += fragment
+                                yield make_event({"type": "delta", "content": fragment})
+                        elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            tool_name = event.get("tool") or (event.get("metadata") or {}).get("tool_name") or "Unknown tool"
+                            if kind == "tool_call.start":
+                                call = {
+                                    "call_id": str(len(tool_calls)),
+                                    "tool": tool_name,
+                                    "provider_info": event.get("provider_info") or {},
+                                    "status": "running",
+                                }
+                                tool_calls.append(call)
+                            else:
+                                call = next(
+                                    (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
+                                    None,
+                                )
+                                if call is None:
+                                    call = {
+                                        "call_id": str(len(tool_calls)),
+                                        "tool": tool_name,
+                                        "provider_info": event.get("provider_info") or {},
+                                        "status": "running",
+                                    }
+                                    tool_calls.append(call)
+                            if kind == "tool_call.arguments":
+                                call["arguments"] = event.get("arguments")
+                            elif kind == "tool_call.success":
+                                call["arguments"] = event.get("arguments", call.get("arguments"))
+                                call["output"] = str(event.get("output", ""))[:12000]
+                                call["status"] = "complete"
+                            elif kind == "tool_call.failure":
+                                call["reason"] = event.get("reason") or "The tool call failed."
+                                call["metadata"] = event.get("metadata") or {}
+                                call["status"] = "failed"
+                            yield make_event({"type": "tool_call", "call": call})
+                        elif kind == "error":
+                            error = event.get("error") or {}
+                            error_message = error.get("message") or event.get("message") or "The model reported an error."
+                            yield make_event({"type": "error", "message": error_message})
+                        elif kind == "chat.end":
+                            result = event.get("result") or {}
+                            usage = result.get("stats") or {}
+                            aggregate_message = "".join(
+                                output.get("content", "")
+                                for output in result.get("output") or []
+                                if output.get("type") == "message"
+                            )
+                            aggregate_reasoning = "".join(
+                                output.get("content", "")
+                                for output in result.get("output") or []
+                                if output.get("type") == "reasoning"
+                            )
+                            response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                            reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                            if missing_message:
+                                yield make_event({"type": "delta", "content": missing_message})
+                            if missing_reasoning:
+                                yield make_event({"type": "reasoning", "content": missing_reasoning})
+
+                            aggregate_tools = [
+                                {
+                                    "call_id": str(index),
+                                    "tool": item.get("tool") or "Unknown tool",
+                                    "arguments": item.get("arguments"),
+                                    "output": str(item.get("output", ""))[:12000],
+                                    "provider_info": item.get("provider_info") or {},
+                                    "status": "complete",
+                                }
+                                for index, item in enumerate(result.get("output") or [])
+                                if item.get("type") == "tool_call"
+                            ]
+                            if len(aggregate_tools) > len(tool_calls):
+                                tool_calls = aggregate_tools
+                                for call in tool_calls:
+                                    yield make_event({"type": "tool_call", "call": call})
+
+                            native_response_id = result.get("response_id")
+                            if native_response_id:
+                                save_native_chat_state(
+                                    request.conversation_id,
+                                    native_response_id,
+                                    request.model,
+                                    len(request.messages) + 1,
+                                )
+            except httpx.HTTPError as error:
+                error_message = f"LM Studio request failed: {error}"
+                yield make_event({"type": "error", "message": error_message})
+        else:
+            body = {
+                "model": request.model,
+                "messages": [message.model_dump() for message in request.messages],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            try:
+                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                    async with client.stream(
+                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
+                        headers=model_server_headers(), json=body,
+                    ) as response:
+                        if response.is_error:
+                            detail = (await response.aread()).decode("utf-8", errors="replace")
+                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
+                            yield make_event({"type": "error", "message": error_message})
+                        else:
+                            async for line in response.aiter_lines():
+                                if not line.startswith("data:"):
+                                    continue
+                                raw = line.partition(":")[2].strip()
+                                if raw == "[DONE]":
+                                    break
+                                if not raw:
+                                    continue
+                                try:
+                                    chunk = json.loads(raw)
+                                except json.JSONDecodeError:
+                                    continue
+                                if isinstance(chunk.get("usage"), dict):
+                                    usage = chunk["usage"]
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                                if thought:
+                                    if first_generated_at is None:
+                                        first_generated_at = perf_counter()
+                                    reasoning_text += thought
+                                    yield make_event({"type": "reasoning", "content": thought})
+                                text_delta = delta.get("content") or ""
+                                if text_delta:
+                                    if first_generated_at is None:
+                                        first_generated_at = perf_counter()
+                                    response_text += text_delta
+                                    yield make_event({"type": "delta", "content": text_delta})
+            except httpx.HTTPError as error:
+                error_message = f"Runtime request failed: {error}"
+                yield make_event({"type": "error", "message": error_message})
+
+        finished = perf_counter()
+        elapsed = finished - request_started
+        if snapshot["api_mode"] == "lm_studio_native":
+            prompt_tokens = usage.get("input_tokens")
+            completion_tokens = usage.get("total_output_tokens")
+            tokens_per_second = usage.get("tokens_per_second")
+            prompt_ms = (prompt_ended_at - prompt_started_at) * 1000 if prompt_started_at and prompt_ended_at else None
+            time_to_first_ms = (
+                round(float(usage["time_to_first_token_seconds"]) * 1000, 1)
+                if isinstance(usage.get("time_to_first_token_seconds"), (int, float))
+                else (round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None)
+            )
+            generation_ms = (
+                round((completion_tokens / tokens_per_second) * 1000, 1)
+                if isinstance(completion_tokens, (int, float)) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
+                else (round((finished - first_generated_at) * 1000, 1) if first_generated_at else None)
+            )
+        else:
+            completion_tokens = usage.get("completion_tokens") if usage else None
+            prompt_tokens = usage.get("prompt_tokens") if usage else None
+            tokens_per_second = (
+                round(completion_tokens / (finished - first_generated_at), 2)
+                if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
+                else None
+            )
+            prompt_ms = None
+            time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
+            generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
+
+        metrics = {
+            "input_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_output_tokens": completion_tokens,
+            "reasoning_output_tokens": usage.get("reasoning_output_tokens"),
+            "prompt_processing_ms": round(prompt_ms, 1) if prompt_ms is not None else None,
+            "time_to_first_token_ms": time_to_first_ms,
+            "generation_duration_ms": generation_ms,
+            "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
+            "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
+            "total_duration_ms": round(elapsed * 1000, 1),
+            "runtime_api": snapshot["api_mode"],
+            "integrations_available": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "tool_calls": tool_calls,
+            "usage_available": prompt_tokens is not None or completion_tokens is not None,
+        }
+        yield make_event({"type": "metrics", "metrics": metrics})
+        yield make_event({"type": "done", "error": error_message})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
         finished = perf_counter()
         elapsed = finished - request_started
