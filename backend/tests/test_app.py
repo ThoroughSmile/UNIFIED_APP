@@ -767,5 +767,165 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["system_ram_peak_percent"], 0)
 
 
+
+    def test_model_settings_profiles_persist_and_reset(self):
+        payload = {
+            "model_key": "publisher/qwen-2b",
+            "display_name": "Qwen 2B",
+            "load_settings": {
+                "context_length": 8192,
+                "eval_batch_size": 256,
+                "flash_attention": False,
+                "offload_kv_cache_to_gpu": False,
+                "num_experts": None,
+            },
+            "generation_settings": {
+                "system_prompt": "Be concise.",
+                "temperature": 0.25,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.05,
+                "repeat_penalty": 1.1,
+                "max_output_tokens": 384,
+                "reasoning": "off",
+            },
+        }
+        saved = self.client.put("/api/models/settings", json=payload)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        profile = saved.json()
+        self.assertEqual(profile["model_key"], "publisher/qwen-2b")
+        self.assertEqual(profile["load_settings"]["context_length"], 8192)
+        self.assertFalse(profile["load_settings"]["flash_attention"])
+        self.assertFalse(profile["load_settings"]["offload_kv_cache_to_gpu"])
+        self.assertEqual(profile["generation_settings"]["max_output_tokens"], 384)
+        self.assertEqual(profile["generation_settings"]["reasoning"], "off")
+
+        listed = self.client.get("/api/models/settings")
+        self.assertEqual(listed.status_code, 200)
+        stored = next(item for item in listed.json()["profiles"] if item["model_key"] == "publisher/qwen-2b")
+        self.assertEqual(stored["generation_settings"]["system_prompt"], "Be concise.")
+
+        reset = self.client.post("/api/models/settings/reset", json={"model_key": "publisher/qwen-2b"})
+        self.assertEqual(reset.status_code, 200)
+        self.assertTrue(reset.json()["removed"])
+        remaining = self.client.get("/api/models/settings").json()["profiles"]
+        self.assertFalse(any(item["model_key"] == "publisher/qwen-2b" for item in remaining))
+
+    def test_model_settings_reject_out_of_range_values(self):
+        response = self.client.put("/api/models/settings", json={
+            "model_key": "invalid/model",
+            "load_settings": {"context_length": 64},
+            "generation_settings": {"temperature": 5},
+        })
+        self.assertEqual(response.status_code, 422)
+
+    def test_native_chat_applies_persisted_model_generation_settings(self):
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": [],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/chat":
+                return httpx.Response(404, text="unexpected endpoint")
+            sent_requests.append(json.loads(outgoing.content))
+            event = {"type": "chat.end", "result": {
+                "response_id": "resp_settings",
+                "output": [{"type": "message", "content": "Settings applied."}],
+                "stats": {},
+            }}
+            return httpx.Response(
+                200, content="data: " + json.dumps(event) + "\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "messages": [{"role": "user", "content": "Use my saved settings."}],
+                "settings": {
+                    "system_prompt": "Follow the saved profile.",
+                    "temperature": 0.2,
+                    "top_p": 0.85,
+                    "top_k": 32,
+                    "min_p": 0.04,
+                    "repeat_penalty": 1.12,
+                    "max_output_tokens": 256,
+                    "reasoning": "low",
+                },
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Settings applied.", response.text)
+        self.assertEqual(len(sent_requests), 1)
+        body = sent_requests[0]
+        self.assertEqual(body["system_prompt"], "Follow the saved profile.")
+        self.assertEqual(body["temperature"], 0.2)
+        self.assertEqual(body["top_p"], 0.85)
+        self.assertEqual(body["top_k"], 32)
+        self.assertEqual(body["min_p"], 0.04)
+        self.assertEqual(body["repeat_penalty"], 1.12)
+        self.assertEqual(body["max_output_tokens"], 256)
+        self.assertEqual(body["reasoning"], "low")
+
+    def test_model_load_forwards_advanced_saved_load_settings(self):
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": False}],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/models/load":
+                return httpx.Response(404, text="unexpected endpoint")
+            sent_requests.append(json.loads(outgoing.content))
+            return httpx.Response(200, json={
+                "type": "llm",
+                "instance_id": "test/model",
+                "load_time_seconds": 1.0,
+                "status": "loaded",
+                "load_config": {"context_length": 8192, "num_experts": 2},
+            })
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/models/load", json={
+                "model": "test/model",
+                "context_length": 8192,
+                "eval_batch_size": 256,
+                "flash_attention": True,
+                "offload_kv_cache_to_gpu": False,
+                "num_experts": 2,
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 1)
+        self.assertEqual(sent_requests[0]["context_length"], 8192)
+        self.assertEqual(sent_requests[0]["eval_batch_size"], 256)
+        self.assertTrue(sent_requests[0]["flash_attention"])
+        self.assertFalse(sent_requests[0]["offload_kv_cache_to_gpu"])
+        self.assertEqual(sent_requests[0]["num_experts"], 2)
+
 if __name__ == "__main__":
     unittest.main()
