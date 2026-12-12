@@ -288,6 +288,13 @@ export default function App() {
   const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
 
   useEffect(() => {
+    const maxContext = currentModel?.max_context_length;
+    if (maxContext && Number(loadContext) > maxContext) {
+      setLoadContext(String(maxContext));
+    }
+  }, [currentModel?.id, currentModel?.max_context_length]);
+
+  useEffect(() => {
     if (activeRun) {
       setFeedbackRating(activeRun.rating || null);
       setFeedbackNotes(activeRun.notes || "");
@@ -385,7 +392,7 @@ export default function App() {
 
   async function runTest(event) {
     event?.preventDefault();
-    if (!currentModel || !isLoaded || running || !testPrompt.trim()) return;
+    if (!currentModel || currentModel.type !== "llm" || !isLoaded || running || !testPrompt.trim()) return;
 
     setRunning(true);
     setRunError("");
@@ -792,9 +799,20 @@ export default function App() {
                       <ModelMeta model={currentModel} />
                       <div className="model-detail-line">
                         <span>{currentModel.publisher || "Local model"}</span>
-                        <span>Context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
+                        <span>Max context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
                         <ModelStatus loaded={isLoaded} />
                       </div>
+                      {connection.system_memory && (
+                        <div className="system-memory-summary">
+                          Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
+                          <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
+                        </div>
+                      )}
+                      {currentModel.size_bytes && (
+                        <p className="model-memory-note">
+                          Model files: {formatBytes(currentModel.size_bytes)}. Actual loading memory can be higher because of runtime overhead and context cache.
+                        </p>
+                      )}
                       {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
                       {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
                       {currentModel.reasoning?.allowed_options?.length > 0 && (
@@ -818,7 +836,8 @@ export default function App() {
                   {nativeAvailable && (
                     <div className="load-context">
                       <label htmlFor="load-context">Context length when loading</label>
-                      <input id="load-context" type="number" min="256" max="1048576" value={loadContext} onChange={(event) => setLoadContext(event.target.value)} />
+                      <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
+                      {isLoaded && <small>Unload the model before changing its context length.</small>}
                     </div>
                   )}
                   {isLoaded ? (
