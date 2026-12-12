@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -85,6 +86,14 @@ def utc_now() -> str:
 @contextmanager
 def db_connection():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        database_info = DATABASE_PATH.lstat()
+    except FileNotFoundError:
+        database_info = None
+    if database_info is not None and (
+        stat.S_ISLNK(database_info.st_mode) or not stat.S_ISREG(database_info.st_mode)
+    ):
+        raise RuntimeError("Workspace database must be a regular file, not a symbolic link.")
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
