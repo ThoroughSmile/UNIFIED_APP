@@ -2,6 +2,12 @@ function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function displayText(value) {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
 function normalizeLoadedInstances(value) {
   if (Array.isArray(value)) {
     return value.filter(isRecord);
@@ -24,27 +30,45 @@ export function normalizeRuntimeSnapshot(value) {
       return null;
     }
 
-    const loadedInstances = normalizeLoadedInstances(model.loaded_instances);
+    const loadedInstances = normalizeLoadedInstances(model.loaded_instances).map((instance, index) => ({
+      ...instance,
+      id: displayText(instance.id ?? instance.instance_id ?? instance.key) || `instance-${index + 1}`,
+      config: isRecord(instance.config) ? instance.config : {},
+    }));
     const reasoning = isRecord(model.reasoning) ? model.reasoning : {};
     const capabilities = isRecord(model.capabilities) ? model.capabilities : {};
     const reasoningOptions = Array.isArray(reasoning.allowed_options)
       ? reasoning.allowed_options.filter((option) => typeof option === "string")
       : [];
+    const rawQuantization = model.quantization;
+    const quantization = typeof rawQuantization === "string"
+      ? rawQuantization
+      : isRecord(rawQuantization)
+        ? {
+          ...rawQuantization,
+          name: displayText(rawQuantization.name) || "Unspecified",
+          bits_per_weight: Number.isFinite(rawQuantization.bits_per_weight)
+            ? rawQuantization.bits_per_weight : null,
+        }
+        : null;
 
     return {
       ...model,
       id: String(id),
       key: String(model.key ?? id),
-      name: typeof model.name === "string" && model.name.trim()
-        ? model.name : String(model.display_name ?? id),
-      type: typeof model.type === "string" ? model.type : "llm",
+      name: displayText(model.name) || displayText(model.display_name) || String(id),
+      publisher: displayText(model.publisher),
+      type: displayText(model.type) || "llm",
+      architecture: displayText(model.architecture),
+      parameters: displayText(model.parameters),
+      size_bytes: Number.isFinite(model.size_bytes) ? model.size_bytes : null,
+      max_context_length: Number.isFinite(model.max_context_length) ? model.max_context_length : null,
       is_loaded: model.is_loaded === true || loadedInstances.length > 0,
       loaded_instances: loadedInstances,
       capabilities,
       reasoning: { ...reasoning, allowed_options: reasoningOptions },
-      quantization: typeof model.quantization === "string" || isRecord(model.quantization)
-        ? model.quantization : null,
-      format: typeof model.format === "string" ? model.format : null,
+      quantization,
+      format: displayText(model.format),
     };
   }).filter(Boolean);
 
