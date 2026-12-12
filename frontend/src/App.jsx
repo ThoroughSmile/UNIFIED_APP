@@ -694,7 +694,7 @@ export default function App() {
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      window.URL.revokeObjectURL(url);
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
       setChatError("Conversation export prepared.");
     } catch (error) {
       setChatError("Could not export conversation: " + error.message);
