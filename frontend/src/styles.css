@@ -86,3 +86,32 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: .5; }
   .controls select { max-width: 120px; min-width: 95px; }
   .composer-wrap, .message-list { width: calc(100% - 26px); }
 }
+
+
+.conversation-history { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; max-height: calc(100vh - 260px); }
+.conversation-item { width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer; min-width: 0; }
+.conversation-item:hover:not(:disabled) { background: #22232d; }
+.conversation-item:disabled { cursor: default; }
+.conversation-item > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.conversation-icon { flex: 0 0 auto; color: #aaa0e5; }
+.message-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.copy-button, .paste-button { border: 1px solid #393946; border-radius: 6px; background: #20212a; color: #aaa9b8; padding: 5px 9px; font-size: 10px; }
+.copy-button:hover, .paste-button:hover:not(:disabled) { background: #30303e; color: #efedf8; }
+.copy-button:disabled, .paste-button:disabled { opacity: .4; cursor: not-allowed; }
+.response-metrics { margin-top: 15px; padding: 11px 12px; border: 1px solid #30313b; border-radius: 8px; background: #191a21; }
+.metrics-heading { margin-bottom: 9px; color: #858594; font-size: 9px; font-weight: 700; letter-spacing: .13em; }
+.metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 10px 14px; }
+.metric span, .metric strong { display: block; }
+.metric span { color: #858594; font-size: 9px; }
+.metric strong { margin-top: 4px; color: #d9d7e5; font-size: 11px; font-weight: 600; }
+.metrics-note { margin-top: 9px; color: #8f8d9c; font-size: 10px; line-height: 1.5; }
+.composer-actions { display: flex; align-items: center; gap: 8px; }
+.clipboard-status { margin: 7px 4px 0; color: #aaa0e5; font-size: 10px; text-align: right; }
+@media (max-width: 760px) {
+  .conversation-history { max-height: calc(100vh - 240px); }
+  .conversation-item { font-size: 0; justify-content: center; padding: 10px 0; }
+  .conversation-item > span:last-child { display: none; }
+  .conversation-icon { font-size: 13px; }
+  .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .copy-button { padding: 4px 7px; }
+}
