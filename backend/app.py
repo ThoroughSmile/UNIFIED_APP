@@ -1397,6 +1397,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                     else:
                                         tool_calls.append(aggregate_call)
                                 for call in tool_calls:
+                                    if call.get("status") == "running":
+                                        call["status"] = "interrupted"
+                                        call.setdefault("reason", "The chat ended before this tool call returned a result.")
                                     yield make_event({"type": "tool_call", "call": call})
 
                             native_response_id = result.get("response_id")
