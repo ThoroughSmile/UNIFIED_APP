@@ -1130,6 +1130,12 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         yield make_event({"type": "run_saved", "run_id": run_id})
         yield make_event({"type": "done", "error": error_message})
 
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
 
 @app.patch("/api/lab/runs/{run_id}")
 def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
