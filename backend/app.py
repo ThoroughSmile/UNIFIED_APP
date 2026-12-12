@@ -83,6 +83,25 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def set_private_database_permissions() -> None:
+    """Keep Workspace's dedicated SQLite data private on POSIX systems."""
+    if os.name == "nt":
+        return
+    for candidate in (
+        DATABASE_PATH,
+        Path(f"{DATABASE_PATH}-wal"),
+        Path(f"{DATABASE_PATH}-shm"),
+        Path(f"{DATABASE_PATH}-journal"),
+    ):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Workspace database files and sidecars must remain regular files.")
+        candidate.chmod(0o600)
+
+
 @contextmanager
 def db_connection():
     try:
@@ -95,6 +114,8 @@ def db_connection():
         or not stat.S_ISDIR(database_directory_info.st_mode)
     ):
         raise RuntimeError("Workspace database directory must be a real directory, not a symbolic link.")
+    if os.name != "nt" and DATABASE_PATH.parent.resolve() == DEFAULT_DATA_DIR.resolve():
+        DATABASE_PATH.parent.chmod(0o700)
     for candidate in (
         DATABASE_PATH,
         Path(f"{DATABASE_PATH}-wal"),
@@ -112,6 +133,7 @@ def db_connection():
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     try:
+        set_private_database_permissions()
         yield connection
         connection.commit()
     except Exception:
@@ -119,6 +141,7 @@ def db_connection():
         raise
     finally:
         connection.close()
+        set_private_database_permissions()
 
 
 DEFAULT_TESTS = [
