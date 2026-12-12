@@ -49,6 +49,7 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Input", metrics.input_tokens ?? metrics.prompt_tokens],
     ["Output", metrics.total_output_tokens ?? metrics.completion_tokens],
     ["Reasoning", metrics.reasoning_output_tokens ?? metrics.reasoning_tokens],
+    ["Visible output", metrics.visible_output_tokens],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
     ["Prompt speed", formatRate(metrics.prompt_tokens_per_second)],
     ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
@@ -867,6 +868,10 @@ export default function App() {
                       <article className="comparison-card" key={run.id}>
                         <strong>{run.model_name}</strong>
                         <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
+                        <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
+                        <div className="comparison-settings">
+                          Temp {run.settings?.temperature ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning || "Automatic"}
+                        </div>
                         <p>{run.response_text || "(No response text)"}</p>
                         <ResponseMetrics metrics={run.metrics} compact />
                       </article>
