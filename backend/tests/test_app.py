@@ -61,13 +61,61 @@ ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 class WorkspaceApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client_context = TestClient(app)
+        cls.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
         cls.client = cls.client_context.__enter__()
 
     @classmethod
     def tearDownClass(cls):
         cls.client_context.__exit__(None, None, None)
         TEMP_DIR.cleanup()
+
+    def test_workspace_api_rejects_non_loopback_hosts_and_origins(self):
+        allowed = self.client.get("/api/health")
+        self.assertEqual(allowed.status_code, 200)
+
+        remote_host = self.client.get(
+            "/api/health",
+            headers={"Host": "attacker.example:8000"},
+        )
+        self.assertEqual(remote_host.status_code, 403)
+
+        remote_origin = self.client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://attacker.example:5173",
+            },
+        )
+        self.assertEqual(remote_origin.status_code, 403)
+
+        wrong_origin_port = self.client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://localhost:9999",
+            },
+        )
+        self.assertEqual(wrong_origin_port.status_code, 403)
+
+        frontend_origin = self.client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://127.0.0.1:5173",
+            },
+        )
+        self.assertEqual(frontend_origin.status_code, 200)
+
+    def test_local_workspace_request_validator_rejects_bad_hosts_and_origins(self):
+        validate = workspace_module.is_allowed_local_request
+        self.assertTrue(validate("127.0.0.1:8000"))
+        self.assertTrue(validate("localhost:8000", "http://127.0.0.1:5173"))
+        self.assertTrue(validate("[::1]:8000", "http://localhost:8000"))
+        self.assertFalse(validate("attacker.example:8000"))
+        self.assertFalse(validate("127.0.0.1:9999"))
+        self.assertFalse(validate("127.0.0.1:8000", "https://localhost:5173"))
+        self.assertFalse(validate("127.0.0.1:8000", "http://attacker.example:5173"))
+        self.assertFalse(validate("127.0.0.1:8000", "http://localhost:9999"))
 
     def test_existing_conversations_survive_schema_migration(self):
         response = self.client.get("/api/conversations/old-conversation")
