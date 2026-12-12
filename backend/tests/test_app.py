@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
