@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -30,12 +31,16 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def db_connection() -> sqlite3.Connection:
+@contextmanager
+def db_connection():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 def initialize_database() -> None:
