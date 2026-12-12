@@ -35,6 +35,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --no-audit --no-fund
+      - name: Test runtime snapshot normalization
+        working-directory: frontend
+        run: npm test
       - name: Build frontend
         working-directory: frontend
         run: npm run build
@@ -57,6 +60,9 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+      - name: Test runtime snapshot normalization
+        working-directory: frontend
+        run: npm test
       - name: Build frontend for the release package
         working-directory: frontend
         run: npm run build
