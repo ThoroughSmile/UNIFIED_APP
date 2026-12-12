@@ -101,12 +101,20 @@ def initialize_database() -> None:
                 conversation_id TEXT NOT NULL,
                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                 content TEXT NOT NULL,
+                reasoning_text TEXT NOT NULL DEFAULT '',
                 metrics_json TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             )
             """
         )
+        message_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "reasoning_text" not in message_columns:
+            connection.execute(
+                "ALTER TABLE messages ADD COLUMN reasoning_text TEXT NOT NULL DEFAULT ''"
+            )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at)"
         )
@@ -306,6 +314,7 @@ class ConversationCreate(BaseModel):
 class StoredMessageCreate(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1)
+    reasoning: str = ""
     metrics: dict | None = None
 
 
@@ -322,7 +331,7 @@ class LabRunRequest(BaseModel):
     model: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     system_prompt: str = ""
-    temperature: float = Field(default=0.7, ge=0, le=1.5)
+    temperature: float = Field(default=0.7, ge=0, le=1.0)
     max_output_tokens: int = Field(default=512, ge=1, le=32768)
     reasoning: Literal["auto", "off", "low", "medium", "high", "on"] = "auto"
     context_length: int | None = Field(default=None, ge=256, le=1048576)
@@ -423,7 +432,7 @@ def get_conversation(conversation_id: str) -> dict:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         rows = connection.execute(
             """
-            SELECT id, role, content, metrics_json, created_at
+            SELECT id, role, content, reasoning_text, metrics_json, created_at
             FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid
             """,
             (conversation_id,),
@@ -433,6 +442,7 @@ def get_conversation(conversation_id: str) -> dict:
             "id": row["id"],
             "role": row["role"],
             "content": row["content"],
+            "reasoning": row["reasoning_text"] or "",
             "metrics": decode_json(row["metrics_json"], None),
             "created_at": row["created_at"],
         }
@@ -453,11 +463,11 @@ def save_message(conversation_id: str, request: StoredMessageCreate) -> dict:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         connection.execute(
             """
-            INSERT INTO messages (id, conversation_id, role, content, metrics_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, conversation_id, role, content, reasoning_text, metrics_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                message_id, conversation_id, request.role, request.content,
+                message_id, conversation_id, request.role, request.content, request.reasoning,
                 json.dumps(request.metrics) if request.metrics is not None else None, now,
             ),
         )
@@ -667,13 +677,21 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                 elif kind == "chat.end":
                                     result = event.get("result") or {}
                                     stats = result.get("stats") or {}
-                                    # Use the final aggregate when a runtime omitted deltas.
-                                    if not response_text and not reasoning_text:
-                                        for output in result.get("output") or []:
-                                            if output.get("type") == "message":
-                                                response_text += output.get("content", "")
-                                            elif output.get("type") == "reasoning":
-                                                reasoning_text += output.get("content", "")
+                                    # Fill gaps from the final aggregate if a runtime omitted any deltas.
+                                    aggregate_message = "".join(
+                                        output.get("content", "")
+                                        for output in result.get("output") or []
+                                        if output.get("type") == "message"
+                                    )
+                                    aggregate_reasoning = "".join(
+                                        output.get("content", "")
+                                        for output in result.get("output") or []
+                                        if output.get("type") == "reasoning"
+                                    )
+                                    if not response_text:
+                                        response_text = aggregate_message
+                                    if not reasoning_text:
+                                        reasoning_text = aggregate_reasoning
             except httpx.HTTPError as error:
                 error_message = f"LM Studio request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
