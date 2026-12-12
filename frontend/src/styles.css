@@ -225,3 +225,5 @@ textarea { line-height: 1.6; resize: vertical; }
 .test-picker-row select { flex: 1; min-width: 0; }
 .test-picker-row .button { flex: 0 0 auto; }
 .load-result-note { margin: 7px 0 0; color: #71c6a1; font-size: 10px; }
+
+.result-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
