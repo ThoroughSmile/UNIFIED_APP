@@ -55,12 +55,16 @@ require("normalizeRuntimeSnapshot" in RUNTIME_NORMALIZER,
         "Runtime metadata normalizer is missing.")
 require("normalizeRuntimeSnapshot" in UI,
         "Model refresh does not normalize runtime metadata.")
+require("formatQuantization(item.quantization)" in UI,
+        "Structured quantization metadata is rendered directly instead of as text.")
 require("WorkspaceErrorBoundary" in MAIN and "workspace-fatal-error" in MAIN,
         "UI render errors do not have a visible recovery screen.")
 require('call "%~dp0setup.bat" /auto' in START,
         "start.bat no longer runs setup.bat automatically.")
-require('set "NEEDS_SETUP=0"' in START and "frontend\\\\node_modules" in START,
+require('set "NEEDS_SETUP=0"' in START and r"frontend\node_modules" in START,
         "Launcher does not detect incomplete frontend setup.")
+require('call npm --prefix frontend ls react react-dom vite @vitejs/plugin-react --depth=0' in START,
+        "Launcher does not detect an incomplete frontend dependency installation.")
 require('if /i "%~1"=="/auto" set "SETUP_AUTOMATED=1"' in SETUP,
         "setup.bat does not support noninteractive automatic mode.")
 require('if "%SETUP_AUTOMATED%"=="0" pause' in SETUP,
