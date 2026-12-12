@@ -241,6 +241,7 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
+  const [conversationSearch, setConversationSearch] = useState("");
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
@@ -289,9 +290,11 @@ export default function App() {
     }
   }, []);
 
-  const refreshConversations = useCallback(async () => {
+  const refreshConversations = useCallback(async (query = "") => {
     try {
-      const data = await apiJson("/api/conversations");
+      const search = String(query || "").trim();
+      const url = "/api/conversations" + (search ? "?q=" + encodeURIComponent(search) : "");
+      const data = await apiJson(url);
       const items = data.conversations || [];
       setConversations(items);
       if (!initialConversationRestoreRef.current) {
@@ -319,6 +322,27 @@ export default function App() {
     refreshLabData();
     refreshConversations();
   }, [refreshConnection, refreshLabData, refreshConversations]);
+
+  useEffect(() => {
+    if (!initialConversationRestoreRef.current) return undefined;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const query = conversationSearch.trim();
+        const url = "/api/conversations" + (query ? "?q=" + encodeURIComponent(query) : "");
+        const data = await apiJson(url, { signal: controller.signal });
+        setConversations(data.conversations || []);
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          setChatError("Could not search conversation history: " + error.message);
+        }
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [conversationSearch]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -606,10 +630,74 @@ export default function App() {
         content: item.content,
         reasoning: item.reasoning || "",
         metrics: item.metrics,
+        tool_calls: item.metrics?.tool_calls || [],
       })));
       setTab("chat");
     } catch (error) {
       setChatError("Could not open conversation: " + error.message);
+    }
+  }
+
+  async function renameConversation(item) {
+    if (chatSending) return;
+    const title = window.prompt("Rename conversation", item.title);
+    if (title === null) return;
+    if (!title.trim()) {
+      setChatError("Conversation title cannot be empty.");
+      return;
+    }
+    try {
+      await apiJson("/api/conversations/" + encodeURIComponent(item.id), {
+        method: "PATCH",
+        body: JSON.stringify({ title: title.trim() }),
+      });
+      await refreshConversations(conversationSearch);
+      setChatError("Conversation renamed.");
+    } catch (error) {
+      setChatError("Could not rename conversation: " + error.message);
+    }
+  }
+
+  async function deleteConversation(item) {
+    if (chatSending) return;
+    if (!window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
+    try {
+      await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
+      if (activeConversationId === item.id) {
+        setActiveConversationId(null);
+        setMessages([]);
+      }
+      await refreshConversations(conversationSearch);
+      setChatError("Conversation deleted.");
+    } catch (error) {
+      setChatError("Could not delete conversation: " + error.message);
+    }
+  }
+
+  async function exportConversation(item) {
+    try {
+      const data = await apiJson("/api/conversations/" + encodeURIComponent(item.id));
+      const payload = {
+        exported_at: new Date().toISOString(),
+        conversation: data.conversation,
+        messages: data.messages,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const safeTitle = String(item.title || "conversation")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "conversation";
+      anchor.href = url;
+      anchor.download = safeTitle + ".json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(url);
+      setChatError("Conversation export prepared.");
+    } catch (error) {
+      setChatError("Could not export conversation: " + error.message);
     }
   }
 
@@ -743,7 +831,7 @@ export default function App() {
               metrics: metrics ? { ...metrics, tool_calls: toolCalls } : { tool_calls: toolCalls },
             }),
           });
-          await refreshConversations();
+          await refreshConversations(conversationSearch);
         } catch (error) {
           setChatError("Response could not be saved: " + error.message);
         }
@@ -810,17 +898,34 @@ export default function App() {
           </div>
         ) : (
           <div className="conversation-history">
+            <input
+              className="conversation-search"
+              type="search"
+              value={conversationSearch}
+              onChange={(event) => setConversationSearch(event.target.value)}
+              placeholder="Search conversations…"
+              aria-label="Search conversations by title or message"
+              disabled={chatSending}
+            />
             {conversations.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={"conversation-item" + (activeConversationId === item.id ? " active" : "")}
-                onClick={() => openConversation(item.id)}
-                disabled={chatSending}
-                title={item.title}
-              >{item.title}</button>
+              <div className="conversation-row" key={item.id}>
+                <button
+                  type="button"
+                  className={"conversation-item" + (activeConversationId === item.id ? " active" : "")}
+                  onClick={() => openConversation(item.id)}
+                  disabled={chatSending}
+                  title={item.title}
+                >{item.title}</button>
+                <div className="conversation-actions">
+                  <button className="conversation-action" type="button" onClick={() => renameConversation(item)} disabled={chatSending} title="Rename conversation" aria-label={"Rename " + item.title}>✎</button>
+                  <button className="conversation-action" type="button" onClick={() => exportConversation(item)} title="Export conversation as JSON" aria-label={"Export " + item.title}>↓</button>
+                  <button className="conversation-action danger" type="button" onClick={() => deleteConversation(item)} disabled={chatSending} title="Delete conversation" aria-label={"Delete " + item.title}>×</button>
+                </div>
+              </div>
             ))}
-            {!conversations.length && <p className="sidebar-empty">No saved conversations yet.</p>}
+            {!conversations.length && (
+              <p className="sidebar-empty">{conversationSearch.trim() ? "No matching conversations." : "No saved conversations yet."}</p>
+            )}
           </div>
         )}
 
@@ -840,7 +945,7 @@ export default function App() {
             <span className={"connection-pill" + (connection.connected ? " online" : "")}>
               <i />{connection.connected ? "Connected" : "Disconnected"}
             </span>
-            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(); }} title="Refresh workspace">↻</button>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); }} title="Refresh workspace">↻</button>
           </div>
         </header>
 
