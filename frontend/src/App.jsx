@@ -449,6 +449,9 @@ export default function App() {
       ...current,
       [section]: { ...current[section], [key]: value },
     }) : current);
+    if (section === "load_settings" && key === "context_length") {
+      setLoadContext(String(value ?? ""));
+    }
   }
 
   async function saveModelProfile() {
