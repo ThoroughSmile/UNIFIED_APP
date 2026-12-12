@@ -16,6 +16,7 @@ A local-first AI workspace for model research and everyday use. The Model Lab is
 - Record model load time and whole-computer RAM before/after loading when a model is loaded from the workspace.
 - Track whole-computer RAM and CPU during each test, including starting RAM, peak RAM, RAM increase, and average/peak CPU. These figures include other running applications and are not model-process-only measurements.
 - Save each run with its exact prompt, generation settings, model metadata, response, reasoning, and metrics.
+- Stopping a streamed test preserves the partial response and captured metrics in history with a `cancelled` status.
 - Add a manual quality rating and notes.
 - Compare up to four saved runs side by side.
 
