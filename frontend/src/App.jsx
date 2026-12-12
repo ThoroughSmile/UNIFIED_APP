@@ -68,6 +68,8 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
+    ["MCP integrations", metrics.integrations_available],
+    ["Tool calls", metrics.tool_calls?.length],
     ["Model load", formatDuration(metrics.model_load_time_ms)],
     ["System RAM before", formatGb(metrics.system_ram_before_gb)],
     ["System RAM peak", metrics.system_ram_peak_gb == null
