@@ -255,7 +255,7 @@ def save_native_chat_state(
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
 
-def format_native_chat_input(messages: list[ChatMessage], start_index: int = 0) -> str:
+def format_native_chat_input(messages: list, start_index: int = 0) -> str:
     """Convert role-tagged history into native API text when a thread must be rebuilt."""
     pending = messages[max(0, start_index):]
     if not pending:
