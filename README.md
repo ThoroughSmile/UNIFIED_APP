@@ -23,9 +23,9 @@ The starter prompts are practical comparison probes, not a standardized benchmar
 
 ### Chat and workspace
 - Stream ordinary conversations with an OpenAI-compatible local model server.
-- Save and restore conversations in a local SQLite database.
+- Save conversations in a local SQLite database and automatically reopen the most recently updated conversation at startup.
 - Preserve separate reasoning text when the connected runtime exposes it.
-- Copy chat messages.
+- Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection in the composer.
 
 ## Runtime support
 
