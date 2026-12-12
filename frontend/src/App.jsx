@@ -1177,6 +1177,19 @@ export default function App() {
                           : ""}
                       </p>
                     )}
+                    <div className="models-model-actions">
+                      {isLoaded ? (
+                        <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !nativeAvailable}>
+                          {modelBusy ? "Working…" : "Unload model"}
+                        </button>
+                      ) : (
+                        <button className="button primary" type="button" onClick={loadSelectedModel} disabled={modelBusy || !nativeAvailable}>
+                          {modelBusy ? "Loading…" : "Load model"}
+                        </button>
+                      )}
+                      {!nativeAvailable && <span>Load/unload controls require the runtime's native API.</span>}
+                    </div>
+                    <p className="inline-hint">The current profile draft is used when loading. Save model settings to keep those values after closing Workspace.</p>
                   </>
                 ) : (
                   <div className="empty-state">No models are available from the connected runtime.</div>
@@ -1278,8 +1291,11 @@ export default function App() {
                           <label htmlFor="profile-reasoning">Reasoning mode</label>
                           <select id="profile-reasoning" value={profileDraft.generation_settings.reasoning}
                             onChange={(event) => updateProfileSetting("generation_settings", "reasoning", event.target.value)}>
-                            <option value="auto">Automatic</option><option value="off">Off</option><option value="low">Low</option>
-                            <option value="medium">Medium</option><option value="high">High</option><option value="on">On</option>
+                            <option value="auto">Automatic</option>
+                            {(currentModel.reasoning?.allowed_options?.length
+                              ? currentModel.reasoning.allowed_options
+                              : ["off", "low", "medium", "high", "on"]
+                            ).map((option) => <option key={option} value={option}>{option[0].toUpperCase() + option.slice(1)}</option>)}
                           </select>
                           <small>Runtime/model dependent; not a numeric reasoning budget.</small>
                         </div>
