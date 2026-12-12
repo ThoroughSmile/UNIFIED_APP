@@ -1164,6 +1164,8 @@ export default function App() {
 
   const nativeAvailable = connection.api_mode === "lm_studio_native";
   const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
+  const profileReasoningOptions = currentModel?.reasoning?.allowed_options?.length
+    ? currentModel.reasoning.allowed_options : ["off", "low", "medium", "high", "on"];
   const runCanStart = Boolean(currentModel && currentModel.type === "llm" && isLoaded && !running && testPrompt.trim());
 
   return (
@@ -1457,10 +1459,10 @@ export default function App() {
                           <select id="profile-reasoning" value={profileDraft.generation_settings.reasoning}
                             onChange={(event) => updateProfileSetting("generation_settings", "reasoning", event.target.value)}>
                             <option value="auto">Automatic</option>
-                            {(currentModel.reasoning?.allowed_options?.length
-                              ? currentModel.reasoning.allowed_options
-                              : ["off", "low", "medium", "high", "on"]
-                            ).map((option) => <option key={option} value={option}>{option[0].toUpperCase() + option.slice(1)}</option>)}
+                            {profileDraft.generation_settings.reasoning !== "auto"
+                              && !profileReasoningOptions.includes(profileDraft.generation_settings.reasoning)
+                              && <option value={profileDraft.generation_settings.reasoning}>Imported: {profileDraft.generation_settings.reasoning}</option>}
+                            {profileReasoningOptions.map((option) => <option key={option} value={option}>{option[0].toUpperCase() + option.slice(1)}</option>)}
                           </select>
                           <small>Runtime/model dependent; not a numeric reasoning budget.</small>
                         </div>
@@ -1602,6 +1604,9 @@ export default function App() {
                     <label htmlFor="reasoning-mode">Reasoning mode</label>
                     <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!nativeAvailable}>
                       <option value="auto">Automatic</option>
+                      {reasoning !== "auto" && !supportedReasoning.includes(reasoning) && (
+                        <option value={reasoning}>Saved: {reasoning}</option>
+                      )}
                       {supportedReasoning.map((option) => (
                         <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
                       ))}
