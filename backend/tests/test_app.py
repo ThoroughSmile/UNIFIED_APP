@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-TEMP_DIR = tempfile.TemporaryDirectory(prefix="workspace-tests-")
+TEMP_DIR = tempfile.TemporaryDirectory(prefix="workspace-tests-", ignore_cleanup_errors=True)
 DATABASE_FILE = Path(TEMP_DIR.name) / "workspace.sqlite3"
 
 # Seed the database in the previous release's format to verify automatic migration.
