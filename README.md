@@ -10,7 +10,7 @@ A local-first AI workspace for model research and everyday use. The Model Lab is
 - Load and unload models from the workspace instead of switching back to LM Studio for routine model management.
 - Load models with a chosen context length.
 - Use a small built-in prompt suite for speed, instruction following, reasoning, coding, and summarization checks.
-- Create and save custom test prompts with optional system prompts.
+- Create, edit, and delete custom test prompts with optional system prompts; built-in prompts remain read-only.
 - Control temperature, top-p, top-k, min-p, repeat penalty, maximum output tokens, and supported reasoning mode for each run.
 - See prompt-processing progress, model reasoning separately from the final answer, and performance metrics.
 - Record model load time and whole-computer RAM before/after loading when a model is loaded from the workspace.
