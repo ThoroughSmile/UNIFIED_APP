@@ -98,6 +98,65 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(message["reasoning"], "Separate reasoning text")
         self.assertEqual(message["metrics"]["total_output_tokens"], 22)
 
+    def test_conversations_can_be_searched_by_title_or_message_content(self):
+        first = self.client.post("/api/conversations", json={"title": "Research notes"})
+        second = self.client.post("/api/conversations", json={"title": "Game ideas"})
+        first_id = first.json()["id"]
+        second_id = second.json()["id"]
+        self.client.post(
+            f"/api/conversations/{second_id}/messages",
+            json={"role": "user", "content": "Find the cobalt dragon."},
+        )
+
+        by_title = self.client.get("/api/conversations", params={"q": "RESEARCH"})
+        self.assertEqual([item["id"] for item in by_title.json()["conversations"]], [first_id])
+        by_message = self.client.get("/api/conversations", params={"q": "cobalt dragon"})
+        self.assertEqual([item["id"] for item in by_message.json()["conversations"]], [second_id])
+        all_items = self.client.get("/api/conversations", params={"q": "  "})
+        self.assertGreaterEqual(len(all_items.json()["conversations"]), 2)
+
+    def test_conversation_can_be_renamed_and_blank_titles_are_rejected(self):
+        created = self.client.post("/api/conversations", json={"title": "Before rename"})
+        conversation_id = created.json()["id"]
+
+        renamed = self.client.patch(
+            f"/api/conversations/{conversation_id}",
+            json={"title": "  Better title  "},
+        )
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["title"], "Better title")
+
+        blank = self.client.patch(
+            f"/api/conversations/{conversation_id}",
+            json={"title": "   "},
+        )
+        self.assertEqual(blank.status_code, 422)
+
+        missing = self.client.patch(
+            "/api/conversations/not-a-real-id",
+            json={"title": "Missing"},
+        )
+        self.assertEqual(missing.status_code, 404)
+
+    def test_deleting_conversation_removes_its_messages(self):
+        created = self.client.post("/api/conversations", json={"title": "Delete me"})
+        conversation_id = created.json()["id"]
+        self.client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"role": "user", "content": "This message should cascade."},
+        )
+
+        deleted = self.client.delete(f"/api/conversations/{conversation_id}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["success"], True)
+        self.assertEqual(
+            self.client.get(f"/api/conversations/{conversation_id}").status_code,
+            404,
+        )
+
+        repeated = self.client.delete(f"/api/conversations/{conversation_id}")
+        self.assertEqual(repeated.status_code, 404)
+
     def test_builtin_test_suite_is_seeded(self):
         response = self.client.get("/api/lab/tests")
         self.assertEqual(response.status_code, 200)
