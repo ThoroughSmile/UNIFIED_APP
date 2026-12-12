@@ -768,6 +768,14 @@ class WorkspaceApiTests(unittest.TestCase):
 
 
 
+    def test_model_lab_accepts_runtime_specific_reasoning_mode(self):
+        request = workspace_module.LabRunRequest(
+            model="test/model",
+            prompt="Test runtime reasoning mode.",
+            reasoning="balanced",
+        )
+        self.assertEqual(request.reasoning, "balanced")
+
     def test_model_settings_profiles_persist_and_reset(self):
         payload = {
             "model_key": "publisher/qwen-2b",
