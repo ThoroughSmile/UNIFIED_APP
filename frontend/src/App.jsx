@@ -567,14 +567,93 @@ export default function App() {
     if (!file || !currentModel) return;
     try {
       const imported = JSON.parse(await file.text());
-      if (!imported || typeof imported !== "object"
-        || !imported.load_settings || !imported.generation_settings) {
-        throw new Error("This file is not a Workspace model profile export.");
+      if (!imported || typeof imported !== "object" || Array.isArray(imported)) {
+        throw new Error("The selected JSON file does not contain a model profile.");
       }
+
+      const base = makeModelProfile(currentModel, modelProfiles[currentModel.id]);
+      const isWorkspaceProfile = Boolean(imported.load_settings && imported.generation_settings);
+      const isLmStudioPreset = Boolean(imported.inference_params || imported.load_params
+        || imported.config?.load || imported.config?.operation);
+      if (!isWorkspaceProfile && !isLmStudioPreset) {
+        throw new Error("Expected a Workspace profile export or an LM Studio preset JSON file.");
+      }
+
+      let loadSettings = { ...base.load_settings };
+      let generationSettings = { ...base.generation_settings };
+      const copied = [];
+      const ignored = [];
+      const setNumber = (target, targetKey, source, sourceKeys) => {
+        for (const key of sourceKeys) {
+          if (source?.[key] !== undefined && source[key] !== null && source[key] !== "") {
+            const value = Number(source[key]);
+            if (Number.isFinite(value)) {
+              target[targetKey] = value;
+              copied.push(key);
+            }
+            return;
+          }
+        }
+      };
+
+      if (isWorkspaceProfile) {
+        loadSettings = { ...DEFAULT_MODEL_LOAD_SETTINGS, ...imported.load_settings };
+        generationSettings = { ...DEFAULT_MODEL_GENERATION_SETTINGS, ...imported.generation_settings };
+        copied.push("Workspace profile settings");
+      } else {
+        const inference = imported.inference_params || imported.generation_settings || {};
+        const load = imported.load_params || imported.load_settings || imported.config?.load || {};
+
+        setNumber(loadSettings, "context_length", load, ["context_length", "n_ctx"]);
+        setNumber(loadSettings, "eval_batch_size", load, ["eval_batch_size", "n_batch"]);
+        setNumber(loadSettings, "num_experts", load, ["num_experts", "num_experts_used"]);
+        for (const [sourceKey, targetKey] of [["flash_attention", "flash_attention"], ["flash_attn", "flash_attention"]]) {
+          if (typeof load[sourceKey] === "boolean") {
+            loadSettings[targetKey] = load[sourceKey];
+            copied.push(sourceKey);
+          }
+        }
+        if (typeof load.offload_kv_cache_to_gpu === "boolean") {
+          loadSettings.offload_kv_cache_to_gpu = load.offload_kv_cache_to_gpu;
+          copied.push("offload_kv_cache_to_gpu");
+        } else if (typeof load.no_kv_offload === "boolean") {
+          loadSettings.offload_kv_cache_to_gpu = !load.no_kv_offload;
+          copied.push("no_kv_offload");
+        }
+
+        setNumber(generationSettings, "temperature", inference, ["temperature", "temp"]);
+        setNumber(generationSettings, "top_p", inference, ["top_p"]);
+        setNumber(generationSettings, "top_k", inference, ["top_k"]);
+        setNumber(generationSettings, "min_p", inference, ["min_p"]);
+        setNumber(generationSettings, "repeat_penalty", inference, ["repeat_penalty"]);
+        setNumber(generationSettings, "max_output_tokens", inference, ["max_output_tokens", "max_tokens", "n_predict"]);
+        const systemPrompt = inference.system_prompt ?? inference.pre_prompt ?? inference.system;
+        if (typeof systemPrompt === "string") {
+          generationSettings.system_prompt = systemPrompt;
+          copied.push(inference.system_prompt !== undefined ? "system_prompt" : inference.pre_prompt !== undefined ? "pre_prompt" : "system");
+        }
+        if (typeof inference.reasoning === "string" && inference.reasoning.length <= 32) {
+          generationSettings.reasoning = inference.reasoning;
+          copied.push("reasoning");
+        }
+        const knownInference = new Set([
+          "temperature", "temp", "top_p", "top_k", "min_p", "repeat_penalty",
+          "max_output_tokens", "max_tokens", "n_predict", "system_prompt", "pre_prompt",
+          "system", "reasoning",
+        ]);
+        ignored.push(...Object.keys(inference).filter((key) => !knownInference.has(key)));
+        const knownLoad = new Set([
+          "context_length", "n_ctx", "eval_batch_size", "n_batch", "num_experts",
+          "num_experts_used", "flash_attention", "flash_attn", "offload_kv_cache_to_gpu",
+          "no_kv_offload",
+        ]);
+        ignored.push(...Object.keys(load).filter((key) => !knownLoad.has(key)));
+      }
+
       const profile = makeModelProfile(currentModel, {
         display_name: currentModel.name,
-        load_settings: imported.load_settings,
-        generation_settings: imported.generation_settings,
+        load_settings: loadSettings,
+        generation_settings: generationSettings,
       });
       setProfileDraft(profile);
       setLoadContext(String(profile.load_settings.context_length));
@@ -585,9 +664,18 @@ export default function App() {
       setRepeatPenalty(String(profile.generation_settings.repeat_penalty));
       setMaxOutputTokens(String(profile.generation_settings.max_output_tokens));
       setReasoning(profile.generation_settings.reasoning || "auto");
-      setStatusMessage("Imported settings into the draft for " + currentModel.name + ". Save to store this profile.");
+
+      const sourceLabel = isLmStudioPreset ? "LM Studio preset" : "Workspace profile";
+      const loadWasPresent = isWorkspaceProfile || Boolean(imported.load_params || imported.load_settings || imported.config?.load);
+      const parts = [sourceLabel + " imported for " + currentModel.name + ". Copied: " + copied.join(", ") + "."];
+      if (isLmStudioPreset && !loadWasPresent) {
+        parts.push("This preset has no load parameters; the existing model load profile was retained.");
+      }
+      if (ignored.length) parts.push("Unsupported source fields were not applied: " + [...new Set(ignored)].join(", ") + ".");
+      parts.push("Review and save the draft to store these settings.");
+      setStatusMessage(parts.join(" "));
     } catch (error) {
-      setStatusMessage("Could not import model profile: " + error.message);
+      setStatusMessage("Could not import model settings: " + error.message);
     } finally {
       event.target.value = "";
     }
