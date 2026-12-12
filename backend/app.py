@@ -27,7 +27,7 @@ DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-app = FastAPI(title=APP_NAME, version="0.3.0")
+app = FastAPI(title=APP_NAME, version="0.4.0")
 
 
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -1365,18 +1365,6 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-
-
-@app.patch("/api/lab/runs/{run_id}")
-def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
-    with db_connection() as connection:
-        result = connection.execute(
-            "UPDATE lab_runs SET rating = ?, notes = ? WHERE id = ?",
-            (request.rating, request.notes, run_id),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Test run not found.")
-    return {"success": True}
 
 
 @app.post("/api/chat/stream")
