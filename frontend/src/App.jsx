@@ -452,8 +452,13 @@ export default function App() {
     if (!testName.trim() || !testPrompt.trim() || testSaving) return;
     setTestSaving(true);
     try {
-      const created = await apiJson("/api/lab/tests", {
-        method: "POST",
+      const selected = tests.find((test) => test.id === selectedTestId);
+      const updating = Boolean(selected && !selected.is_builtin);
+      const url = updating
+        ? "/api/lab/tests/" + encodeURIComponent(selected.id)
+        : "/api/lab/tests";
+      const saved = await apiJson(url, {
+        method: updating ? "PATCH" : "POST",
         body: JSON.stringify({
           name: testName.trim(),
           category: testCategory.trim() || "Custom",
@@ -462,8 +467,8 @@ export default function App() {
         }),
       });
       await refreshLabData();
-      setSelectedTestId(created.id);
-      setStatusMessage("Test saved to your prompt library.");
+      setSelectedTestId(saved.id);
+      setStatusMessage(updating ? "Saved prompt changes." : "Test saved to your prompt library.");
     } catch (error) {
       setStatusMessage("Could not save test: " + error.message);
     } finally {
@@ -1125,7 +1130,7 @@ export default function App() {
                   <div className="save-test-controls">
                     <input value={testCategory} onChange={(event) => setTestCategory(event.target.value)} maxLength={40} aria-label="Test category" placeholder="Category" />
                     <button className="button secondary" type="button" onClick={saveCustomTest} disabled={!testName.trim() || !testPrompt.trim() || testSaving}>
-                      {testSaving ? "Saving…" : "Save as test"}
+                      {testSaving ? "Saving…" : tests.some((test) => test.id === selectedTestId && !test.is_builtin) ? "Save changes" : "Save as test"}
                     </button>
                   </div>
                   <button className="button primary run-button" type="button" onClick={runTest} disabled={!runCanStart}>
