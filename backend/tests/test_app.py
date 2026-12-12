@@ -1,9 +1,13 @@
+import json
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import httpx
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMP_DIR = tempfile.TemporaryDirectory(prefix="workspace-tests-", ignore_cleanup_errors=True)
@@ -47,7 +51,10 @@ os.environ["WORKSPACE_DB_PATH"] = str(DATABASE_FILE)
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
 from fastapi.testclient import TestClient
+import app as workspace_module
 from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
+
+ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 class WorkspaceApiTests(unittest.TestCase):
@@ -135,6 +142,209 @@ class WorkspaceApiTests(unittest.TestCase):
         merged, missing = merge_stream_aggregate("", "complete response")
         self.assertEqual(merged, "complete response")
         self.assertEqual(missing, "complete response")
+
+    def test_native_chat_uses_configured_integrations_and_persists_state(self):
+        created = self.client.post("/api/conversations", json={"title": "Native chat test"})
+        conversation_id = created.json()["id"]
+        self.client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"role": "user", "content": "Find the project readme."},
+        )
+        self.assertEqual(created.status_code, 201)
+
+        with tempfile.TemporaryDirectory(prefix="workspace-mcp-config-") as folder:
+            config_path = Path(folder) / "mcp.json"
+            config_path.write_text(json.dumps({
+                "mcpServers": {
+                    "project": {"command": "node", "args": ["server.mjs"]},
+                    "disabled": {"enabled": False, "command": "node", "args": ["disabled.mjs"]},
+                }
+            }), encoding="utf-8")
+            sent_requests = []
+
+            async def mock_handler(outgoing):
+                if outgoing.url.path == "/api/v1/models":
+                    return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
+                if outgoing.url.path == "/api/v1/chat":
+                    payload = json.loads(outgoing.content)
+                    sent_requests.append(payload)
+                    events = [
+                        {"type": "prompt_processing.start"},
+                        {"type": "prompt_processing.end"},
+                        {"type": "reasoning.delta", "content": "I will inspect the project."},
+                        {"type": "tool_call.start", "tool": "search", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
+                        {"type": "tool_call.arguments", "tool": "search", "arguments": {"query": "README"}, "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
+                        {"type": "tool_call.success", "tool": "search", "arguments": {"query": "README"}, "output": "README.md found", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
+                        {"type": "message.delta", "content": "I found README.md."},
+                        {"type": "chat.end", "result": {
+                            "response_id": "resp_native_1",
+                            "output": [
+                                {"type": "reasoning", "content": "I will inspect the project."},
+                                {"type": "tool_call", "tool": "search", "arguments": {"query": "README"}, "output": "README.md found", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
+                                {"type": "message", "content": "I found README.md."},
+                            ],
+                            "stats": {
+                                "input_tokens": 28, "total_output_tokens": 18,
+                                "reasoning_output_tokens": 7, "tokens_per_second": 9.0,
+                                "time_to_first_token_seconds": 0.42,
+                            },
+                        }},
+                    ]
+                    stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+                    return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+                return httpx.Response(404, text="unexpected endpoint")
+
+            def client_factory(*args, **kwargs):
+                return ORIGINAL_ASYNC_CLIENT(
+                    *args, transport=httpx.MockTransport(mock_handler), **kwargs
+                )
+
+            with (
+                patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
+                patch.object(workspace_module, "LMSTUDIO_MCP_CONFIG_PATH", config_path),
+                patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+            ):
+                response = self.client.post("/api/chat/stream", json={
+                    "model": "test/model",
+                    "conversation_id": conversation_id,
+                    "messages": [{"role": "user", "content": "Find the project readme."}],
+                })
+
+            self.assertEqual(response.status_code, 200)
+            events = [
+                json.loads(block.split("data:", 1)[1].strip())
+                for block in response.text.split("\n\n") if "data:" in block
+            ]
+            self.assertTrue(any(event.get("type") == "tool_call" for event in events))
+            self.assertTrue(any(event.get("type") == "reasoning" for event in events))
+            metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+            self.assertEqual(metrics["input_tokens"], 28)
+            self.assertEqual(metrics["tokens_per_second"], 9.0)
+            self.assertEqual(metrics["integrations_available"], 1)
+            self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
+
+            self.assertEqual(sent_requests[0]["input"], "Find the project readme.")
+            self.assertEqual(sent_requests[0]["integrations"], ["mcp/project"])
+            self.assertTrue(sent_requests[0]["store"])
+            self.assertNotIn("previous_response_id", sent_requests[0])
+
+            state = workspace_module.get_native_chat_state(conversation_id)
+            self.assertEqual(state["response_id"], "resp_native_1")
+            self.assertEqual(state["model_id"], "test/model")
+            self.assertEqual(state["message_count"], 2)
+
+    def test_native_chat_continues_previous_response_for_same_model(self):
+        created = self.client.post("/api/conversations", json={"title": "Continuation test"})
+        conversation_id = created.json()["id"]
+        self.client.post(f"/api/conversations/{conversation_id}/messages", json={
+            "role": "user", "content": "First question",
+        })
+        with workspace_module.db_connection() as connection:
+            connection.execute(
+                "UPDATE conversations SET native_response_id = ?, native_model_id = ?, native_message_count = 2 WHERE id = ?",
+                ("resp_previous", "test/model", conversation_id),
+            )
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path == "/api/v1/models":
+                return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
+            if outgoing.url.path == "/api/v1/chat":
+                payload = json.loads(outgoing.content)
+                self.assertEqual(payload["previous_response_id"], "resp_previous")
+                self.assertEqual(payload["input"], "Follow-up question")
+                event = {"type": "chat.end", "result": {
+                    "response_id": "resp_next",
+                    "output": [{"type": "message", "content": "Follow-up answer"}],
+                    "stats": {"input_tokens": 12, "total_output_tokens": 5, "tokens_per_second": 5},
+                }}
+                return httpx.Response(
+                    200, content="data: " + json.dumps(event) + "\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx.Response(404)
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"), patch.object(
+            workspace_module.httpx, "AsyncClient", client_factory
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [
+                    {"role": "user", "content": "First question"},
+                    {"role": "assistant", "content": "First answer"},
+                    {"role": "user", "content": "Follow-up question"},
+                ],
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Follow-up answer", response.text)
+        self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_next")
+
+    def test_native_chat_rebuilds_transcript_when_lm_studio_forgets_response_id(self):
+        created = self.client.post("/api/conversations", json={"title": "Stale response test"})
+        conversation_id = created.json()["id"]
+        with workspace_module.db_connection() as connection:
+            connection.execute(
+                "UPDATE conversations SET native_response_id = ?, native_model_id = ?, native_message_count = 1 WHERE id = ?",
+                ("resp_stale", "test/model", conversation_id),
+            )
+        sent = []
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path == "/api/v1/models":
+                return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
+            if outgoing.url.path == "/api/v1/chat":
+                payload = json.loads(outgoing.content)
+                sent.append(payload)
+                if payload.get("previous_response_id"):
+                    return httpx.Response(404, text='{"error":"previous_response_id not found"}')
+                event = {"type": "chat.end", "result": {
+                    "response_id": "resp_rebuilt",
+                    "output": [{"type": "message", "content": "Recovered context."}],
+                    "stats": {},
+                }}
+                return httpx.Response(
+                    200, content="data: " + json.dumps(event) + "\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx.Response(404)
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"), patch.object(
+            workspace_module.httpx, "AsyncClient", client_factory
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [
+                    {"role": "user", "content": "Earlier question"},
+                    {"role": "assistant", "content": "Earlier answer"},
+                    {"role": "user", "content": "Current question"},
+                ],
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["previous_response_id"], "resp_stale")
+        self.assertNotIn("previous_response_id", sent[1])
+        self.assertIn("Earlier answer", sent[1]["input"])
+        self.assertIn("Current question", sent[1]["input"])
+        self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_rebuilt")
+
+    def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
+            config_path = Path(folder) / "mcp.json"
+            config_path.write_text(json.dumps({
+                "mcpServers": {
+                    "project": {"command": "node", "env": {"TOKEN": "secret"}},
+                    "disabled": {"enabled": False, "command": "node"},
+                }
+            }), encoding="utf-8")
+            with patch.object(workspace_module, "LMSTUDIO_MCP_CONFIG_PATH", config_path):
+                self.assertEqual(workspace_module.list_lmstudio_integrations(), ["mcp/project"])
 
     def test_system_resource_metrics_are_returned(self):
         metrics = finish_resource_tracking(start_resource_tracking())
