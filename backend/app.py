@@ -769,6 +769,12 @@ def list_lab_tests() -> dict:
 
 @app.post("/api/lab/tests", status_code=201)
 def create_lab_test(request: LabTestCreate) -> dict:
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Test name cannot be empty.")
+    if not request.prompt.strip():
+        raise HTTPException(status_code=422, detail="Test prompt cannot be empty.")
+    category = request.category.strip() or "Custom"
     test_id = uuid.uuid4().hex
     now = utc_now()
     with db_connection() as connection:
@@ -777,10 +783,10 @@ def create_lab_test(request: LabTestCreate) -> dict:
             INSERT INTO lab_tests (id, name, category, prompt, system_prompt, is_builtin, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (test_id, request.name.strip(), request.category.strip() or "Custom", request.prompt, request.system_prompt, now, now),
+            (test_id, name[:80], category[:40], request.prompt, request.system_prompt, now, now),
         )
     return {
-        "id": test_id, "name": request.name.strip(), "category": request.category.strip() or "Custom",
+        "id": test_id, "name": name[:80], "category": category[:40],
         "prompt": request.prompt, "system_prompt": request.system_prompt, "is_builtin": 0,
         "created_at": now, "updated_at": now,
     }
@@ -791,6 +797,8 @@ def update_lab_test(test_id: str, request: LabTestCreate) -> dict:
     name = request.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Test name cannot be empty.")
+    if not request.prompt.strip():
+        raise HTTPException(status_code=422, detail="Test prompt cannot be empty.")
     category = request.category.strip() or "Custom"
     now = utc_now()
     with db_connection() as connection:
