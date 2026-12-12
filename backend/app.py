@@ -1,9 +1,14 @@
 import json
 import os
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -13,7 +18,61 @@ MODEL_SERVER_URL = os.getenv(
 ).rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
 
-app = FastAPI(title=APP_NAME, version="0.1.0")
+DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DATABASE_PATH = Path(
+    os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3"))
+)
+
+app = FastAPI(title=APP_NAME, version="0.2.0")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def db_connection() -> sqlite3.Connection:
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DATABASE_PATH, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def initialize_database() -> None:
+    with db_connection() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                metrics_json TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_conversation "
+            "ON messages(conversation_id, created_at)"
+        )
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    initialize_database()
 
 
 def model_server_headers() -> dict[str, str]:
@@ -35,6 +94,16 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[ChatMessage] = Field(min_length=1)
+
+
+class ConversationCreate(BaseModel):
+    title: str = "New conversation"
+
+
+class StoredMessageCreate(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1)
+    metrics: dict | None = None
 
 
 @app.get("/api/health")
@@ -73,13 +142,139 @@ async def status() -> dict:
         }
 
 
+@app.get("/api/conversations")
+def list_conversations() -> dict:
+    with db_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, title, created_at, updated_at
+            FROM conversations
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+    return {"conversations": [dict(row) for row in rows]}
+
+
+@app.post("/api/conversations", status_code=201)
+def create_conversation(request: ConversationCreate) -> dict:
+    conversation_id = uuid.uuid4().hex
+    now = utc_now()
+    title = request.title.strip()[:80] or "New conversation"
+
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO conversations (id, title, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (conversation_id, title, now, now),
+        )
+
+    return {
+        "id": conversation_id,
+        "title": title,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+@app.get("/api/conversations/{conversation_id}")
+def get_conversation(conversation_id: str) -> dict:
+    with db_connection() as connection:
+        conversation = connection.execute(
+            """
+            SELECT id, title, created_at, updated_at
+            FROM conversations WHERE id = ?
+            """,
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        rows = connection.execute(
+            """
+            SELECT id, role, content, metrics_json, created_at
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY created_at, rowid
+            """,
+            (conversation_id,),
+        ).fetchall()
+
+    messages = []
+    for row in rows:
+        metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else None
+        messages.append({
+            "id": row["id"],
+            "role": row["role"],
+            "content": row["content"],
+            "metrics": metrics,
+            "created_at": row["created_at"],
+        })
+
+    return {"conversation": dict(conversation), "messages": messages}
+
+
+@app.post("/api/conversations/{conversation_id}/messages", status_code=201)
+def save_message(conversation_id: str, request: StoredMessageCreate) -> dict:
+    message_id = uuid.uuid4().hex
+    now = utc_now()
+    metrics_json = json.dumps(request.metrics) if request.metrics is not None else None
+
+    with db_connection() as connection:
+        conversation = connection.execute(
+            "SELECT title FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        connection.execute(
+            """
+            INSERT INTO messages (
+                id, conversation_id, role, content, metrics_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (message_id, conversation_id, request.role, request.content, metrics_json, now),
+        )
+
+        title = conversation["title"]
+        if request.role == "user" and title == "New conversation":
+            first_line = request.content.strip().splitlines()[0]
+            title = first_line[:77] + "..." if len(first_line) > 80 else first_line
+            connection.execute(
+                "UPDATE conversations SET title = ? WHERE id = ?",
+                (title, conversation_id),
+            )
+
+        connection.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now, conversation_id),
+        )
+
+    return {
+        "id": message_id,
+        "role": request.role,
+        "content": request.content,
+        "metrics": request.metrics,
+        "created_at": now,
+    }
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     async def event_stream():
+        request_started = perf_counter()
+        first_generated_at = None
+        output_characters = 0
+        reasoning_characters = 0
+        usage = None
+
         body = {
             "model": request.model,
             "messages": [message.model_dump() for message in request.messages],
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
@@ -97,48 +292,101 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             "type": "error",
                             "message": detail.strip() or f"Model server returned HTTP {response.status_code}.",
                         })
-                        yield make_event({"type": "done"})
-                        return
+                    else:
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
 
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
+                            data = line.partition(":")[2].strip()
+                            if data == "[DONE]":
+                                break
+                            if not data:
+                                continue
 
-                        data = line.partition(":")[2].strip()
-                        if data == "[DONE]":
-                            break
-                        if not data:
-                            continue
+                            try:
+                                chunk = json.loads(data)
+                            except json.JSONDecodeError:
+                                continue
 
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
+                            if isinstance(chunk.get("usage"), dict):
+                                usage = chunk["usage"]
 
-                        if chunk.get("error"):
-                            error = chunk["error"]
-                            message = error.get("message", str(error)) if isinstance(error, dict) else str(error)
-                            yield make_event({"type": "error", "message": message})
-                            break
+                            if chunk.get("error"):
+                                error = chunk["error"]
+                                message = error.get("message", str(error)) if isinstance(error, dict) else str(error)
+                                yield make_event({"type": "error", "message": message})
+                                break
 
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content")
-                        if isinstance(content, str) and content:
-                            yield make_event({"type": "delta", "content": content})
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
 
-            yield make_event({"type": "done"})
+                            delta = choices[0].get("delta") or {}
+                            reasoning = delta.get("reasoning")
+                            if not isinstance(reasoning, str):
+                                reasoning = delta.get("reasoning_content")
+                            content = delta.get("content")
+
+                            if isinstance(reasoning, str) and reasoning:
+                                if first_generated_at is None:
+                                    first_generated_at = perf_counter()
+                                reasoning_characters += len(reasoning)
+
+                            if isinstance(content, str) and content:
+                                if first_generated_at is None:
+                                    first_generated_at = perf_counter()
+                                output_characters += len(content)
+                                yield make_event({"type": "delta", "content": content})
+
         except httpx.ConnectError:
             yield make_event({
                 "type": "error",
                 "message": "Could not reach the model server. Check that its local server is running.",
             })
-            yield make_event({"type": "done"})
         except httpx.HTTPError as error:
             yield make_event({"type": "error", "message": f"Model server connection failed: {error}"})
-            yield make_event({"type": "done"})
+
+        finished_at = perf_counter()
+        total_duration = finished_at - request_started
+        generation_duration = (
+            finished_at - first_generated_at
+            if first_generated_at is not None
+            else None
+        )
+
+        prompt_tokens = usage.get("prompt_tokens") if usage else None
+        completion_tokens = usage.get("completion_tokens") if usage else None
+        total_tokens = usage.get("total_tokens") if usage else None
+        completion_details = usage.get("completion_tokens_details") or {} if usage else {}
+        reasoning_tokens = completion_details.get("reasoning_tokens")
+
+        output_tokens_per_second = None
+        if isinstance(completion_tokens, (int, float)) and generation_duration and generation_duration > 0:
+            output_tokens_per_second = round(completion_tokens / generation_duration, 2)
+
+        yield make_event({
+            "type": "metrics",
+            "metrics": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "reasoning_tokens": reasoning_tokens,
+                "usage_available": usage is not None,
+                "time_to_first_token_ms": (
+                    round((first_generated_at - request_started) * 1000, 1)
+                    if first_generated_at is not None else None
+                ),
+                "generation_duration_ms": (
+                    round(generation_duration * 1000, 1)
+                    if generation_duration is not None else None
+                ),
+                "total_duration_ms": round(total_duration * 1000, 1),
+                "output_tokens_per_second": output_tokens_per_second,
+                "output_characters": output_characters,
+                "reasoning_characters": reasoning_characters,
+            },
+        })
+        yield make_event({"type": "done"})
 
     return StreamingResponse(
         event_stream(),
