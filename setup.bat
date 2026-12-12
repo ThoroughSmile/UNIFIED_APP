@@ -52,7 +52,11 @@ if errorlevel 1 goto :failed
 
 echo Installing frontend dependencies...
 pushd frontend
-call npm install
+if exist package-lock.json (
+    call npm ci
+) else (
+    call npm install
+)
 if errorlevel 1 (
     popd
     goto :failed
