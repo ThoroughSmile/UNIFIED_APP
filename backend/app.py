@@ -473,6 +473,10 @@ class ConversationCreate(BaseModel):
     title: str = "New conversation"
 
 
+class ConversationRename(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
 class StoredMessageCreate(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1)
@@ -576,10 +580,25 @@ async def unload_model(request: ModelUnloadRequest) -> dict:
 
 
 @app.get("/api/conversations")
-def list_conversations() -> dict:
+def list_conversations(q: str = "") -> dict:
+    query = q.strip()
+    if len(query) > 200:
+        raise HTTPException(status_code=422, detail="Conversation search is limited to 200 characters.")
     with db_connection() as connection:
         rows = connection.execute(
-            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC"
+            """
+            SELECT c.id, c.title, c.created_at, c.updated_at
+            FROM conversations AS c
+            WHERE ? = ''
+               OR instr(lower(c.title), lower(?)) > 0
+               OR EXISTS (
+                    SELECT 1 FROM messages AS m
+                    WHERE m.conversation_id = c.id
+                      AND instr(lower(m.content), lower(?)) > 0
+               )
+            ORDER BY c.updated_at DESC
+            """,
+            (query, query, query),
         ).fetchall()
     return {"conversations": [dict(row) for row in rows]}
 
@@ -595,6 +614,38 @@ def create_conversation(request: ConversationCreate) -> dict:
             (conversation_id, title, now, now),
         )
     return {"id": conversation_id, "title": title, "created_at": now, "updated_at": now}
+
+
+@app.patch("/api/conversations/{conversation_id}")
+def rename_conversation(conversation_id: str, request: ConversationRename) -> dict:
+    title = request.title.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="Conversation title cannot be empty.")
+    title = title[:80]
+    now = utc_now()
+    with db_connection() as connection:
+        cursor = connection.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+            (title, now, conversation_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        row = connection.execute(
+            "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str) -> dict:
+    with db_connection() as connection:
+        cursor = connection.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"success": True}
 
 
 @app.get("/api/conversations/{conversation_id}")
