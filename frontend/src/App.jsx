@@ -597,7 +597,16 @@ export default function App() {
   async function pasteChatText() {
     try {
       const clipboardText = await navigator.clipboard.readText();
-      if (clipboardText) setChatDraft((current) => current ? current + clipboardText : clipboardText);
+      if (clipboardText) {
+        const input = chatInputRef.current;
+        const start = input?.selectionStart ?? chatDraft.length;
+        const end = input?.selectionEnd ?? chatDraft.length;
+        setChatDraft(chatDraft.slice(0, start) + clipboardText + chatDraft.slice(end));
+        requestAnimationFrame(() => {
+          input?.focus();
+          input?.setSelectionRange(start + clipboardText.length, start + clipboardText.length);
+        });
+      }
       setChatError(clipboardText ? "Pasted from clipboard." : "Clipboard is empty.");
     } catch {
       setChatError("Clipboard access was blocked by the browser. Use the normal keyboard paste shortcut instead.");
