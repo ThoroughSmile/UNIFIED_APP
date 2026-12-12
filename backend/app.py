@@ -228,6 +228,17 @@ def finish_resource_tracking(state: dict) -> dict:
     }
 
 
+def system_memory_snapshot() -> dict:
+    memory = psutil.virtual_memory()
+    gb = 1024 ** 3
+    return {
+        "total_gb": round(memory.total / gb, 2),
+        "used_gb": round(memory.used / gb, 2),
+        "available_gb": round(memory.available / gb, 2),
+        "used_percent": round(memory.percent, 1),
+    }
+
+
 async def get_runtime_snapshot() -> dict:
     """Prefer LM Studio's native model inventory; fall back to OpenAI-compatible listing."""
     async with httpx.AsyncClient(timeout=5.0) as client:
@@ -303,6 +314,7 @@ async def get_runtime_snapshot() -> dict:
                 "api_mode": "openai_compatible",
                 "base_url": MODEL_SERVER_URL,
                 "models": models,
+                "system_memory": system_memory_snapshot(),
                 "message": None,
             }
         except (httpx.HTTPError, ValueError) as error:
@@ -311,6 +323,7 @@ async def get_runtime_snapshot() -> dict:
                 "api_mode": "unavailable",
                 "base_url": MODEL_SERVER_URL,
                 "models": [],
+                "system_memory": system_memory_snapshot(),
                 "message": str(error) or "The model server did not return a readable model list.",
             }
 
