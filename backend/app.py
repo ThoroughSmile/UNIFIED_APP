@@ -8,11 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 import psutil
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 APP_NAME = "Local AI Workspace API"
@@ -26,6 +27,55 @@ DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "work
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
 app = FastAPI(title=APP_NAME, version="0.3.0")
+
+
+LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LOCAL_API_PORT = 8000
+LOCAL_FRONTEND_PORT = 5173
+
+
+def is_allowed_local_request(host_header: str | None, origin: str | None = None) -> bool:
+    """Require loopback Host headers and reject browser requests from remote origins."""
+    try:
+        host = urlsplit(f"//{host_header or ''}")
+        if (
+            (host.hostname or "").casefold() not in LOCAL_API_HOSTS
+            or host.port != LOCAL_API_PORT
+            or host.username is not None
+            or host.password is not None
+            or host.path
+            or host.query
+            or host.fragment
+        ):
+            return False
+        if not origin:
+            return True
+        parsed_origin = urlsplit(origin)
+        return (
+            parsed_origin.scheme == "http"
+            and (parsed_origin.hostname or "").casefold() in LOCAL_API_HOSTS
+            and parsed_origin.port in {LOCAL_API_PORT, LOCAL_FRONTEND_PORT}
+            and parsed_origin.username is None
+            and parsed_origin.password is None
+            and parsed_origin.path in {"", "/"}
+            and not parsed_origin.query
+            and not parsed_origin.fragment
+        )
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def enforce_loopback_request_origin(request, call_next):
+    if not is_allowed_local_request(
+        request.headers.get("host"),
+        request.headers.get("origin"),
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Workspace API accepts requests only from its local loopback UI."},
+        )
+    return await call_next(request)
 
 
 def utc_now() -> str:
