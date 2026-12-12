@@ -375,6 +375,7 @@ class LabRunRequest(BaseModel):
     model: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     system_prompt: str = ""
+    model_load_metrics: dict | None = None
     temperature: float = Field(default=0.7, ge=0, le=1.0)
     top_p: float = Field(default=1.0, ge=0, le=1.0)
     top_k: int | None = Field(default=None, ge=1, le=1000)
@@ -432,8 +433,17 @@ async def load_model(request: ModelLoadRequest) -> dict:
         value = getattr(request, key)
         if value is not None:
             payload[key] = value
+    memory_before = psutil.virtual_memory()
     result = await native_api_request("POST", "/api/v1/models/load", payload)
-    return {"success": True, "result": result}
+    memory_after = psutil.virtual_memory()
+    gb = 1024 ** 3
+    resource_metrics = {
+        "system_ram_before_gb": round(memory_before.used / gb, 2),
+        "system_ram_after_gb": round(memory_after.used / gb, 2),
+        "system_ram_increase_gb": round((memory_after.used - memory_before.used) / gb, 2),
+        "system_ram_after_percent": round(memory_after.percent, 1),
+    }
+    return {"success": True, "result": result, "resource_metrics": resource_metrics}
 
 
 @app.post("/api/models/unload")
@@ -666,6 +676,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             "model_quantization": model_info.get("quantization"),
             "model_architecture": model_info.get("architecture"),
             "system_prompt": request.system_prompt,
+            "model_load_metrics": request.model_load_metrics,
         }
 
         if snapshot["api_mode"] == "lm_studio_native":
