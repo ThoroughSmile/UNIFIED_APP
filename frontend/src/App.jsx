@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { normalizeRuntimeSnapshot } from "./runtimeSnapshot.js";
 
 async function apiJson(url, options = {}) {
   const response = await fetch(url, {
@@ -240,6 +241,8 @@ export default function App() {
   const [connection, setConnection] = useState({
     connected: false, api_mode: "unavailable", models: [], message: "Checking model server…",
   });
+  const [connectionRefreshing, setConnectionRefreshing] = useState(true);
+  const connectionRefreshSequenceRef = useRef(0);
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
@@ -289,8 +292,11 @@ export default function App() {
   const initialConversationRestoreRef = useRef(false);
 
   const refreshConnection = useCallback(async () => {
+    const requestSequence = ++connectionRefreshSequenceRef.current;
+    setConnectionRefreshing(true);
     try {
-      const data = await apiJson("/api/status");
+      const data = normalizeRuntimeSnapshot(await apiJson("/api/status"));
+      if (requestSequence !== connectionRefreshSequenceRef.current) return data;
       setConnection(data);
       setSelectedModel((current) => current && data.models.some((item) => item.id === current)
         ? current
@@ -302,10 +308,22 @@ export default function App() {
         ));
       return data;
     } catch (error) {
-      setConnection({
-        connected: false, api_mode: "unavailable", models: [], message: error.message,
+      const offline = normalizeRuntimeSnapshot({
+        connected: false,
+        api_mode: "unavailable",
+        models: [],
+        integrations: [],
+        message: error instanceof Error ? error.message : String(error),
       });
-      return null;
+      if (requestSequence === connectionRefreshSequenceRef.current) {
+        setConnection(offline);
+        setSelectedModel("");
+      }
+      return offline;
+    } finally {
+      if (requestSequence === connectionRefreshSequenceRef.current) {
+        setConnectionRefreshing(false);
+      }
     }
   }, []);
 
@@ -1189,7 +1207,7 @@ export default function App() {
 
         <div className="sidebar-section-head">
           <span>{tab !== "chat" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
-          {tab !== "chat" && <button type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }} title="Refresh models">↻</button>}
+          {tab !== "chat" && <button type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }} title="Refresh models" disabled={connectionRefreshing}>↻</button>}
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
         </div>
 
@@ -1263,7 +1281,7 @@ export default function App() {
             <span className={"connection-pill" + (connection.connected ? " online" : "")}>
               <i />{connection.connected ? "Connected" : "Disconnected"}
             </span>
-            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); }} title="Refresh workspace">↻</button>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshModelProfiles(); refreshConversations(conversationSearch); }} title="Refresh workspace" disabled={connectionRefreshing}>↻</button>
           </div>
         </header>
 
@@ -1499,7 +1517,7 @@ export default function App() {
                   <h2>Model server</h2>
                   <p>{connection.api_mode === "lm_studio_native" ? "Connected through LM Studio's native model API." : connection.api_mode === "openai_compatible" ? "Connected through an OpenAI-compatible API." : "No model runtime is currently connected."}</p>
                 </div>
-                <button className="button secondary" type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }}>Refresh library</button>
+                <button className="button secondary" type="button" onClick={() => { refreshConnection(); refreshModelProfiles(); }} disabled={connectionRefreshing}>{connectionRefreshing ? "Refreshing…" : "Refresh library"}</button>
               </div>
               <div className="models-runtime-line">
                 <span className={"runtime-dot" + (connection.connected ? " online" : "")} />
