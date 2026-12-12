@@ -576,6 +576,8 @@ class WorkspaceApiTests(unittest.TestCase):
             self.assertEqual(state["message_count"], 2)
 
     def test_openai_compatible_chat_preserves_reasoning_and_nested_usage_metrics(self):
+        sent_payloads = []
+
         async def fake_snapshot():
             return {
                 "connected": True,
@@ -586,6 +588,7 @@ class WorkspaceApiTests(unittest.TestCase):
         async def mock_handler(outgoing):
             if outgoing.url.path != "/v1/chat/completions":
                 return httpx.Response(404, text="unexpected endpoint")
+            sent_payloads.append(json.loads(outgoing.content))
             chunks = [
                 {"choices": [{"delta": {"role": "assistant"}}]},
                 {"choices": [{"delta": {"reasoning": "First reasoning fragment. "}}]},
@@ -623,6 +626,16 @@ class WorkspaceApiTests(unittest.TestCase):
             response = self.client.post("/api/chat/stream", json={
                 "model": "test/model",
                 "messages": [{"role": "user", "content": "Explain your answer."}],
+                "settings": {
+                    "system_prompt": "Keep the response focused.",
+                    "temperature": 0.3,
+                    "top_p": 0.88,
+                    "top_k": 24,
+                    "min_p": 0.04,
+                    "repeat_penalty": 1.12,
+                    "max_output_tokens": 123,
+                    "reasoning": "balanced",
+                },
             })
 
         self.assertEqual(response.status_code, 200)
@@ -645,6 +658,15 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(metrics["reasoning_output_tokens"], 3)
         self.assertEqual(metrics["visible_output_tokens"], 4)
         self.assertTrue(metrics["usage_available"])
+        self.assertEqual(metrics["unsupported_settings"], ["top_k", "min_p", "repeat_penalty", "reasoning"])
+        self.assertEqual(len(sent_payloads), 1)
+        compatible_body = sent_payloads[0]
+        self.assertEqual(compatible_body["messages"][0], {
+            "role": "system", "content": "Keep the response focused.",
+        })
+        self.assertEqual(compatible_body["temperature"], 0.3)
+        self.assertEqual(compatible_body["top_p"], 0.88)
+        self.assertEqual(compatible_body["max_tokens"], 123)
 
     def test_native_chat_continues_previous_response_for_same_model(self):
         created = self.client.post("/api/conversations", json={"title": "Continuation test"})
