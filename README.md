@@ -8,9 +8,13 @@ A local-first AI workspace designed to grow beyond a model launcher. The first m
 - Select a model and chat with it.
 - Stream responses as they are generated.
 - Stop an active response and start a new conversation.
+- Save conversations and messages in a local SQLite database.
+- Restore conversation history after restarting the workspace or refreshing the browser.
+- Copy messages and paste clipboard contents into the composer.
+- Display per-response metrics when the model server reports them, including token usage, time to first token, generation time, and generation speed.
 - Keep the model server connection on the local machine by default.
 
-Conversations are currently kept in browser memory and are not saved after a page refresh. Projects, persistent conversations, memory, MCP tools, multi-model workflows, and performance analytics are planned for later milestones.
+Conversation data is stored in `data/workspace.sqlite3` and is ignored by Git. Projects, persistent memory, MCP tools, multi-model workflows, and visible reasoning are planned for later milestones. Exact prompt-processing throughput is not available from every compatible server, so unsupported measurements are shown as unavailable rather than estimated.
 
 ## Requirements
 
