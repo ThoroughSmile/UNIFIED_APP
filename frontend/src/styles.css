@@ -246,6 +246,7 @@ textarea { line-height: 1.6; resize: vertical; }
 .tool-call-status { flex: 0 0 auto; color: #aaa9b8; }
 .tool-call-status.complete { color: #8fcca6; }
 .tool-call-status.failed { color: #d49ba3; }
+.tool-call-status.interrupted { color: #d8b878; }
 .tool-call-provider { color: #878698; font-size: 9px; margin-top: 4px; }
 .tool-call-item pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #aaa9b8; font-size: 9px; line-height: 1.5; margin: 7px 0 0; }
 .tool-call-item p { color: #d49ba3; font-size: 10px; margin: 6px 0 0; }
