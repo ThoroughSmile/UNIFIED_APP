@@ -278,6 +278,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         output_characters = 0
         reasoning_characters = 0
         usage = None
+        server_stats = {}
 
         body = {
             "model": request.model,
@@ -319,6 +320,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 
                             if isinstance(chunk.get("usage"), dict):
                                 usage = chunk["usage"]
+                            for stats_key in ("stats", "metrics", "timings"):
+                                if isinstance(chunk.get(stats_key), dict):
+                                    server_stats.update(chunk[stats_key])
 
                             if chunk.get("error"):
                                 error = chunk["error"]
@@ -373,6 +377,60 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         if isinstance(completion_tokens, (int, float)) and generation_duration and generation_duration > 0:
             output_tokens_per_second = round(completion_tokens / generation_duration, 2)
 
+        def first_number(*values):
+            for value in values:
+                if isinstance(value, (int, float)):
+                    return float(value)
+            return None
+
+        server_ttft = first_number(
+            server_stats.get("time_to_first_token_ms"),
+            server_stats.get("time_to_first_token_seconds"),
+            server_stats.get("time_to_first_token"),
+        )
+        if server_stats.get("time_to_first_token_ms") is None and server_ttft is not None:
+            server_ttft *= 1000
+
+        server_generation = first_number(
+            server_stats.get("generation_duration_ms"),
+            server_stats.get("generation_time"),
+            server_stats.get("generation_time_seconds"),
+        )
+        if server_stats.get("generation_duration_ms") is None and server_generation is not None:
+            server_generation *= 1000
+
+        server_prompt = first_number(
+            server_stats.get("prompt_processing_ms"),
+            server_stats.get("prompt_eval_time_ms"),
+            server_stats.get("prompt_processing_time"),
+            server_stats.get("prompt_eval_time"),
+        )
+        if (
+            server_stats.get("prompt_processing_ms") is None
+            and server_stats.get("prompt_eval_time_ms") is None
+            and server_prompt is not None
+        ):
+            server_prompt *= 1000
+
+        server_rate = first_number(
+            server_stats.get("tokens_per_second"),
+            server_stats.get("output_tokens_per_second"),
+        )
+
+        if server_rate is not None:
+            output_tokens_per_second = round(server_rate, 2)
+
+        prompt_processing_ms = (
+            round(server_prompt, 1) if server_prompt is not None else None
+        )
+        prompt_tokens_per_second = None
+        if (
+            isinstance(prompt_tokens, (int, float))
+            and prompt_processing_ms is not None
+            and prompt_processing_ms > 0
+        ):
+            prompt_tokens_per_second = round(prompt_tokens / (prompt_processing_ms / 1000), 2)
+
         yield make_event({
             "type": "metrics",
             "metrics": {
@@ -382,12 +440,20 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 "reasoning_tokens": reasoning_tokens,
                 "usage_available": usage is not None,
                 "time_to_first_token_ms": (
-                    round((first_generated_at - request_started) * 1000, 1)
-                    if first_generated_at is not None else None
+                    round(server_ttft, 1) if server_ttft is not None
+                    else (
+                        round((first_generated_at - request_started) * 1000, 1)
+                        if first_generated_at is not None else None
+                    )
                 ),
+                "prompt_processing_ms": prompt_processing_ms,
+                "prompt_tokens_per_second": prompt_tokens_per_second,
                 "generation_duration_ms": (
-                    round(generation_duration * 1000, 1)
-                    if generation_duration is not None else None
+                    round(server_generation, 1) if server_generation is not None
+                    else (
+                        round(generation_duration * 1000, 1)
+                        if generation_duration is not None else None
+                    )
                 ),
                 "total_duration_ms": round(total_duration * 1000, 1),
                 "output_tokens_per_second": output_tokens_per_second,
