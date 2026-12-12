@@ -427,7 +427,6 @@ class WorkspaceApiTests(unittest.TestCase):
                         {"type": "reasoning.delta", "content": "I will inspect the project."},
                         {"type": "tool_call.start", "tool": "search", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
                         {"type": "tool_call.arguments", "tool": "search", "arguments": {"query": "README"}, "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                        {"type": "tool_call.success", "tool": "search", "arguments": {"query": "README"}, "output": "README.md found", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
                         {"type": "message.delta", "content": "I found README.md."},
                         {"type": "chat.end", "result": {
                             "response_id": "resp_native_1",
@@ -475,6 +474,7 @@ class WorkspaceApiTests(unittest.TestCase):
             self.assertEqual(metrics["tokens_per_second"], 9.0)
             self.assertEqual(metrics["integrations_available"], 1)
             self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
+            self.assertEqual(metrics["tool_calls"][0]["output"], "README.md found")
 
             self.assertEqual(sent_requests[0]["input"], "Find the project readme.")
             self.assertEqual(sent_requests[0]["integrations"], ["mcp/project"])
