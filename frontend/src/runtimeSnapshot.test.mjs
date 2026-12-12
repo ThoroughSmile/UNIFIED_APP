@@ -28,6 +28,8 @@ test("normalizes object-shaped loaded instances before rendering", () => {
       },
       reasoning: { allowed_options: ["off", "low", null, 7] },
       capabilities: ["vision"],
+      quantization: { name: "Q4_K_M", bits_per_weight: 4.8 },
+      parameters: { unexpected: "object" },
       format: 5,
     }],
   });
@@ -40,6 +42,8 @@ test("normalizes object-shaped loaded instances before rendering", () => {
   ]);
   assert.deepEqual(snapshot.models[0].reasoning.allowed_options, ["off", "low"]);
   assert.deepEqual(snapshot.models[0].capabilities, {});
+  assert.deepEqual(snapshot.models[0].quantization, { name: "Q4_K_M", bits_per_weight: 4.8 });
+  assert.equal(snapshot.models[0].parameters, "");
   assert.equal(snapshot.models[0].format, null);
 });
 
