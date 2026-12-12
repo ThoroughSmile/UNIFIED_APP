@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -236,6 +237,72 @@ class WorkspaceApiTests(unittest.TestCase):
     def test_builtin_tests_cannot_be_deleted(self):
         response = self.client.delete("/api/lab/tests/builtin-quick-response")
         self.assertEqual(response.status_code, 400)
+
+    def test_cancelled_model_lab_stream_saves_partial_run(self):
+        class FakeStreamResponse:
+            is_error = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def aiter_lines(self):
+                event = {"type": "message.delta", "content": "partial answer before stop"}
+                yield "data: " + json.dumps(event)
+
+        class FakeAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            def stream(self, *_args, **_kwargs):
+                return FakeStreamResponse()
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{
+                    "id": "test/model",
+                    "name": "Cancellation test model",
+                    "type": "llm",
+                    "is_loaded": True,
+                    "loaded_instances": [],
+                    "reasoning": {},
+                }],
+            }
+
+        async def consume_until_disconnect():
+            response = await workspace_module.run_lab_test(
+                workspace_module.LabRunRequest(
+                    model="test/model",
+                    prompt="Cancellation persistence test prompt",
+                )
+            )
+            iterator = response.body_iterator
+            first_event = await iterator.__anext__()
+            await iterator.aclose()
+            return first_event
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", FakeAsyncClient),
+        ):
+            first_event = asyncio.run(consume_until_disconnect())
+
+        self.assertIn("partial answer before stop", str(first_event))
+        runs = self.client.get("/api/lab/runs").json()["runs"]
+        saved = next(
+            run for run in runs
+            if run["prompt"] == "Cancellation persistence test prompt"
+        )
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertEqual(saved["response_text"], "partial answer before stop")
+        self.assertIn("total_duration_ms", saved["metrics"])
 
     def test_native_final_aggregate_fills_a_missing_stream_suffix(self):
         merged, missing = merge_stream_aggregate("partial", "partial response")
