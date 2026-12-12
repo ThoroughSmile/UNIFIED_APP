@@ -580,7 +580,7 @@ class ModelGenerationSettings(BaseModel):
     min_p: float | None = Field(default=None, ge=0, le=1.0)
     repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
     max_output_tokens: int = Field(default=512, ge=1, le=32768)
-    reasoning: Literal["auto", "off", "low", "medium", "high", "on"] = "auto"
+    reasoning: str = Field(default="auto", min_length=1, max_length=32)
 
 
 class ModelLoadSettings(BaseModel):
