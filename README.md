@@ -13,7 +13,8 @@ A local-first AI workspace for model research and everyday use. The Model Lab is
 - Create and save custom test prompts with optional system prompts.
 - Control temperature, top-p, top-k, min-p, repeat penalty, maximum output tokens, and supported reasoning mode for each run.
 - See prompt-processing progress, model reasoning separately from the final answer, and performance metrics.
-- Track whole-computer RAM and CPU use during each run, including starting RAM, peak RAM, RAM increase, and average/peak CPU. These figures include other running applications and are not model-process-only measurements.
+- Record model load time and whole-computer RAM before/after loading when a model is loaded from the workspace.
+- Track whole-computer RAM and CPU during each test, including starting RAM, peak RAM, RAM increase, and average/peak CPU. These figures include other running applications and are not model-process-only measurements.
 - Save each run with its exact prompt, generation settings, model metadata, response, reasoning, and metrics.
 - Add a manual quality rating and notes.
 - Compare up to four saved runs side by side.
