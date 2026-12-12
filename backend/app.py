@@ -272,7 +272,7 @@ async def get_runtime_snapshot() -> dict:
 
 
 async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.request(
             method,
             f"{MODEL_SERVER_URL}{endpoint}",
@@ -594,11 +594,19 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         reasoning_text = ""
         stats = {}
         error_message = None
+        loaded_instances = model_info.get("loaded_instances") or []
+        loaded_config = loaded_instances[0].get("config", {}) if loaded_instances else {}
+        model_reasoning = model_info.get("reasoning") or {}
         settings = {
             "temperature": request.temperature,
             "max_output_tokens": request.max_output_tokens,
-            "reasoning": request.reasoning,
-            "context_length": request.context_length,
+            "reasoning_requested": request.reasoning,
+            "reasoning_default": model_reasoning.get("default"),
+            "context_length": request.context_length or loaded_config.get("context_length"),
+            "loaded_model_config": loaded_config,
+            "model_parameters": model_info.get("parameters"),
+            "model_quantization": model_info.get("quantization"),
+            "model_architecture": model_info.get("architecture"),
             "system_prompt": request.system_prompt,
         }
 
