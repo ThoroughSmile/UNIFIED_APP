@@ -601,7 +601,7 @@ class WorkspaceApiTests(unittest.TestCase):
                     },
                 },
             ]
-            stream = "".join("data: " + json.dumps(chunk) + "\\n\\n" for chunk in chunks)
+            stream = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
             stream += "data: [DONE]\\n\\n"
             return httpx.Response(
                 200,
@@ -628,7 +628,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         events = [
             json.loads(block.split("data:", 1)[1].strip())
-            for block in response.text.split("\\n\\n") if "data:" in block
+            for block in response.text.split("\n\n") if "data:" in block
         ]
         reasoning = "".join(
             event["content"] for event in events if event.get("type") == "reasoning"
