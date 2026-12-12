@@ -268,7 +268,7 @@ async def get_runtime_snapshot() -> dict:
                         "publisher": item.get("publisher"),
                         "type": item.get("type", "llm"),
                         "architecture": item.get("architecture"),
-                        "quantization": quantization.get("name") if isinstance(quantization, dict) else quantization,
+                        "quantization": quantization if isinstance(quantization, dict) else quantization,
                         "parameters": item.get("params_string"),
                         "size_bytes": item.get("size_bytes"),
                         "max_context_length": item.get("max_context_length"),
@@ -352,6 +352,18 @@ def decode_json(value, fallback):
         return json.loads(value)
     except (TypeError, json.JSONDecodeError):
         return fallback
+
+
+def merge_stream_aggregate(streamed: str, aggregate: str) -> tuple[str, str]:
+    """Restore a missing streamed suffix from the runtime's final aggregate."""
+    if not aggregate:
+        return streamed, ""
+    if not streamed:
+        return aggregate, aggregate
+    if aggregate.startswith(streamed):
+        suffix = aggregate[len(streamed):]
+        return aggregate, suffix
+    return streamed, ""
 
 
 class ChatMessage(BaseModel):
@@ -674,7 +686,22 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         loaded_instances = model_info.get("loaded_instances") or []
         loaded_config = loaded_instances[0].get("config", {}) if loaded_instances else {}
         model_reasoning = model_info.get("reasoning") or {}
+        unsupported_settings = []
+        if snapshot["api_mode"] == "openai_compatible":
+            if request.top_k is not None:
+                unsupported_settings.append("top_k")
+            if request.min_p is not None:
+                unsupported_settings.append("min_p")
+            if request.repeat_penalty != 1.0:
+                unsupported_settings.append("repeat_penalty")
+            if request.reasoning != "auto":
+                unsupported_settings.append("reasoning")
+            if request.context_length is not None:
+                unsupported_settings.append("context_length")
+
         settings = {
+            "runtime_api": snapshot["api_mode"],
+            "unsupported_settings": unsupported_settings,
             "temperature": request.temperature,
             "top_p": request.top_p,
             "top_k": request.top_k,
@@ -785,10 +812,12 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                         for output in result.get("output") or []
                                         if output.get("type") == "reasoning"
                                     )
-                                    if not response_text:
-                                        response_text = aggregate_message
-                                    if not reasoning_text:
-                                        reasoning_text = aggregate_reasoning
+                                    response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                                    reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                                    if missing_message:
+                                        yield make_event({"type": "delta", "content": missing_message})
+                                    if missing_reasoning:
+                                        yield make_event({"type": "reasoning", "content": missing_reasoning})
             except httpx.HTTPError as error:
                 error_message = f"LM Studio request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
@@ -899,6 +928,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             "model_load_time_ms": round(model_load_time * 1000, 1) if isinstance(model_load_time, (int, float)) else None,
             "total_duration_ms": round((finished_at - started_at) * 1000, 1),
             "runtime_api": snapshot["api_mode"],
+            "unsupported_settings": unsupported_settings,
             "usage_available": input_tokens is not None or total_output_tokens is not None,
             **resource_metrics,
         }
