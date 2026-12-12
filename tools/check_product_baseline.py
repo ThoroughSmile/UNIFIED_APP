@@ -13,7 +13,7 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(1)
 
 require("Model Lab" in UI and 'setTab("lab")' in UI, "Model Lab navigation is missing.")
-require("> Chat</button>" in UI and 'setTab("chat")' in UI, "Chat navigation is missing.")
+require("</span> Chat</button>" in UI and 'setTab("chat")' in UI, "Chat navigation is missing.")
 require(not re.search(r"\b(?:workflows?|projects?)\b", UI, re.IGNORECASE),
         "Unrequested Projects or Workflows UI has appeared in App.jsx.")
 require("CREATE TABLE IF NOT EXISTS conversations" in BACKEND, "Conversation persistence table is missing.")
