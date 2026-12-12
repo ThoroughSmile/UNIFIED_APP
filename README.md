@@ -1,54 +1,88 @@
 # Local AI Workspace
 
-A local-first AI workspace designed to grow beyond a model launcher. The first milestone is a clean chat interface that connects to an OpenAI-compatible local model server. LM Studio is the initial server, but the connection is intentionally replaceable.
+A local-first AI workspace for model research and everyday use. The Model Lab is the primary development focus: it makes model tests repeatable, records the conditions and performance of each run, and lets you compare results. Chat remains available separately.
 
 ## Current milestone
 
-- Discover models exposed by the local model server.
-- Select a model and chat with it.
-- Stream responses as they are generated.
-- Stop an active response and start a new conversation.
-- Save conversations and messages in a local SQLite database.
-- Restore conversation history after restarting the workspace or refreshing the browser.
-- Copy messages from the conversation.
-- Display per-response metrics when the model server reports them, including token usage, time to first token, generation time, and generation speed.
-- Keep the model server connection on the local machine by default.
+### Model Lab
+- Discover downloaded models through LM Studio's native model library API.
+- See model family, architecture, parameter count, quantization, size, context limit, capabilities, and loaded state when supplied by the runtime.
+- Load and unload models from the workspace instead of switching back to LM Studio for routine model management.
+- Load models with a chosen context length.
+- Use a small built-in prompt suite for speed, instruction following, reasoning, coding, and summarization checks.
+- Create and save custom test prompts with optional system prompts.
+- Control temperature, maximum output tokens, and supported reasoning mode for each run.
+- See prompt-processing progress, model reasoning separately from the final answer, and performance metrics.
+- Save each run with its exact prompt, generation settings, model metadata, response, reasoning, and metrics.
+- Add a manual quality rating and notes.
+- Compare up to four saved runs side by side.
 
-Conversation data is stored in `data/workspace.sqlite3` and is ignored by Git. Projects, persistent memory, MCP tools, multi-model workflows, and visible reasoning are planned for later milestones. Exact prompt-processing throughput is not available from every compatible server, so unsupported measurements are shown as unavailable rather than estimated.
+The starter prompts are practical comparison probes, not a standardized benchmark or an objective quality score. For a fair comparison, use the same prompt and generation settings for each model and run models one at a time.
 
-## Requirements
+### Chat and workspace
+- Stream ordinary conversations with an OpenAI-compatible local model server.
+- Save and restore conversations in a local SQLite database.
+- Preserve separate reasoning text when the connected runtime exposes it.
+- Copy chat messages.
 
+## Runtime support
+
+LM Studio is the initial runtime.
+
+The app prefers LM Studio's native REST API (/api/v1/*). This is required for the full Model Lab experience, including the local model library, load/unload controls, detailed prompt-processing events, native reasoning stream, and richer metrics. LM Studio's native v1 API is documented for LM Studio 0.4.0 and newer.
+
+When the native API is unavailable, the app falls back to the OpenAI-compatible API. In fallback mode, chatting and basic prompt tests remain available for already-loaded models, but native model management and some measurements are unavailable.
+
+The runtime connection is separated from the workspace so another inference engine can be added later without rebuilding the product around LM Studio.
+
+## Run it on Windows
+
+Requirements:
 - Windows 10 or later
 - Python 3.11 or newer
 - Node.js 22.12 or newer
-- LM Studio or another OpenAI-compatible model server
+- LM Studio with its local Model Server enabled
 
-## Run it
+1. Start the Model Server in LM Studio.
+2. Update this repository to the latest main branch.
+3. Run start.bat. Run setup.bat only if the Python environment or frontend dependencies have not been installed yet.
+4. Open http://127.0.0.1:5173 if it does not open automatically.
+5. In Model Lab, select a downloaded model. Use Load model if it is not already loaded.
+6. Choose a prompt, confirm the generation settings, and run the test.
+7. Repeat the same test with another model. Select the saved runs in Test History to compare answers and metrics.
 
-1. Start the local server in LM Studio. The default address is http://127.0.0.1:1234.
-2. Load a model in LM Studio.
-3. Run setup.bat once to install the dependencies.
-4. Run start.bat to launch the backend and frontend.
-5. Open http://127.0.0.1:5173 in your browser.
+The default model load context is 10,240 tokens. It can be changed before loading a model. Loading a large model can take time and may exceed available system memory; only load one model at a time when comparing models on memory-limited hardware.
 
-Keep the two launched command windows open while using the application. Close them to stop it.
+## Local data
+
+Workspace data is stored under data/:
+- workspace.sqlite3 contains saved conversations, test prompts, test results, ratings, and notes.
+- The data/ directory and SQLite database files are excluded from Git.
+
+Existing conversation databases are migrated automatically when the backend starts. Existing conversation history is retained.
 
 ## Configuration
 
 The backend defaults to http://127.0.0.1:1234. Optional environment variables:
+- MODEL_SERVER_BASE_URL — base URL for the local model server.
+- MODEL_SERVER_API_KEY — optional API key for servers requiring authentication.
+- WORKSPACE_DB_PATH — optional alternate location for the SQLite database.
 
-- MODEL_SERVER_BASE_URL — base URL of the OpenAI-compatible server.
-- MODEL_SERVER_API_KEY — optional API key for servers that require authentication.
+## Development and verification
 
-## Project layout
-
-- backend/ — Python API and model-server connection.
-- frontend/ — React interface.
+- backend/ — FastAPI service, runtime adapter, SQLite storage, and backend tests.
+- frontend/ — React/Vite interface.
 - setup.bat — first-time dependency installation.
-- start.bat — starts both application parts.
+- start.bat — launches backend and frontend.
+- .github/workflows/ci.yml — backend tests and frontend production build on GitHub Actions.
 
-## Development direction
+Run backend tests from the repository root with:
 
-The workspace, not the model runner, is the product. The application should eventually coordinate projects, context, memory, tools, permissions, multiple models, and performance information. The inference engine should remain replaceable.
+    python -m unittest discover -s backend/tests -v
 
-This is an early development repository. No license has been selected.
+Build the frontend from the frontend/ directory with:
+
+    npm install
+    npm run build
+
+This remains an early development milestone. Persistent memory, project workspaces, MCP permission management, multi-model orchestration, and broader system resource monitoring are not implemented yet.
