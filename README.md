@@ -60,8 +60,8 @@ Requirements:
 - LM Studio with its local Model Server enabled for the current runtime
 
 1. Start the local Model Server in LM Studio.
-2. Run `setup.bat` to install or update dependencies.
-3. Run `start.bat`. It launches the backend and frontend and opens the local Workspace UI.
+2. Run `start.bat`. If the Python environment, backend packages, or frontend dependencies are missing, it automatically runs `setup.bat` in noninteractive mode before launching the backend and frontend.
+3. Run `setup.bat` manually when repairing dependencies or when automatic setup reports a prerequisite problem.
 4. Open the **Models** area, refresh the library, select a downloaded model, and configure its profile.
 5. Save the model settings. Use **Load model** when the model is not already loaded.
 6. Use **Chat** for normal interaction or **Model Lab** to compare repeatable tests.
@@ -94,7 +94,8 @@ The backend binds to loopback and validates request Host and browser Origin head
 
 - `backend/` — FastAPI service, runtime adapter, SQLite storage, and tests.
 - `frontend/` — React/Vite interface.
-- `tools/check_product_baseline.py` — checks the three product areas, model-profile persistence, and the LM Studio/llmster migration boundary.
+- `tools/check_product_baseline.py` — checks the three product areas, model-profile persistence, disconnected-runtime UI protections, automatic Windows setup, and the LM Studio/llmster migration boundary.
+- `frontend/src/runtimeSnapshot.test.mjs` — verifies disconnected and irregular model-server responses are normalized before rendering.
 - `tools/package_source.py` — creates a clean source package, excluding runtime data, secrets, environments, and installed dependencies.
 - `.github/workflows/ci.yml` — backend tests and frontend build on Windows and Ubuntu, followed by a canonical source artifact.
 - `.github/workflows/release-assessment.yml` — additional cross-platform release assessment.
@@ -109,6 +110,7 @@ Build the frontend from `frontend/`:
 
 ```powershell
 npm ci
+npm test
 npm run build
 ```
 
