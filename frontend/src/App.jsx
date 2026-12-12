@@ -9,12 +9,13 @@ async function apiJson(url, options = {}) {
     },
   });
   if (!response.ok) {
-    let detail = "";
+    const raw = await response.text();
+    let detail = raw;
     try {
-      const body = await response.json();
-      detail = body.detail || body.message || JSON.stringify(body);
+      const body = JSON.parse(raw);
+      detail = body.detail || body.message || raw;
     } catch {
-      detail = await response.text();
+      // Keep the plain-text response as the error detail.
     }
     throw new Error(detail || "Workspace API returned HTTP " + response.status);
   }
@@ -340,6 +341,21 @@ export default function App() {
       setStatusMessage("Could not unload model: " + error.message);
     } finally {
       setModelBusy(false);
+    }
+  }
+
+  async function deleteSelectedTest() {
+    const selected = tests.find((test) => test.id === selectedTestId);
+    if (!selected || selected.is_builtin) return;
+    if (!window.confirm("Delete the saved test '" + selected.name + "'? Previous test results will be kept.")) return;
+    try {
+      await apiJson("/api/lab/tests/" + encodeURIComponent(selected.id), { method: "DELETE" });
+      loadedTestIdRef.current = "";
+      setSelectedTestId("");
+      await refreshLabData();
+      setStatusMessage("Saved test deleted. Existing test results were kept.");
+    } catch (error) {
+      setStatusMessage("Could not delete test: " + error.message);
     }
   }
 
@@ -804,9 +820,14 @@ export default function App() {
                 </div>
                 <div className="form-field">
                   <label htmlFor="test-picker">Prompt library</label>
-                  <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
-                    {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
-                  </select>
+                  <div className="test-picker-row">
+                    <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
+                      {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
+                    </select>
+                    <button className="button secondary" type="button" onClick={deleteSelectedTest} disabled={!selectedTestId || tests.find((test) => test.id === selectedTestId)?.is_builtin}>
+                      Delete
+                    </button>
+                  </div>
                 </div>
                 <div className="form-field">
                   <label htmlFor="test-name">Test name</label>
@@ -825,11 +846,11 @@ export default function App() {
                 <div className="settings-grid">
                   <div className="form-field">
                     <label htmlFor="temperature">Temperature</label>
-                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} />
+                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} required />
                   </div>
                   <div className="form-field">
                     <label htmlFor="top-p">Top-p</label>
-                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} />
+                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} required />
                   </div>
                   <div className="form-field">
                     <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
@@ -841,11 +862,11 @@ export default function App() {
                   </div>
                   <div className="form-field">
                     <label htmlFor="repeat-penalty">Repeat penalty</label>
-                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!nativeAvailable} />
+                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!nativeAvailable} required />
                   </div>
                   <div className="form-field">
                     <label htmlFor="max-output">Maximum output tokens</label>
-                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} />
+                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} required />
                   </div>
                   <div className="form-field">
                     <label htmlFor="reasoning-mode">Reasoning mode</label>
