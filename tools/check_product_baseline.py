@@ -30,6 +30,11 @@ require('@app.put("/api/models/settings")' in BACKEND,
         "Model profile save endpoint is missing.")
 require('@app.post("/api/models/settings/reset")' in BACKEND,
         "Model profile reset endpoint is missing.")
+require('tab === "models" ? (' in UI,
+        "Dedicated Models page is missing.")
+for feature in ("saveModelProfile", "loadSelectedModel", "unloadSelectedModel",
+                "importModelProfile", "exportModelProfile", "captureLoadedLoadSettings"):
+    require(feature in UI, f"Models page feature is missing: {feature}.")
 require('settings: ModelGenerationSettings' in BACKEND,
         "Chat requests do not accept model generation settings.")
 require('chat_settings.temperature' in BACKEND and 'chat_settings.max_output_tokens' in BACKEND,
