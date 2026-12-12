@@ -182,6 +182,7 @@ export default function App() {
   const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
+  const loadedTestIdRef = useRef("");
 
   const refreshConnection = useCallback(async () => {
     try {
@@ -236,7 +237,8 @@ export default function App() {
 
   useEffect(() => {
     const test = tests.find((item) => item.id === selectedTestId);
-    if (test) {
+    if (test && loadedTestIdRef.current !== selectedTestId) {
+      loadedTestIdRef.current = selectedTestId;
       setTestName(test.name);
       setTestCategory(test.category || "Custom");
       setTestPrompt(test.prompt);
@@ -379,8 +381,14 @@ export default function App() {
         if (event.type === "progress") {
           setRunProgress(event);
         } else if (event.type === "delta") {
+          setRunProgress((current) => current?.stage === "generating"
+            ? current
+            : { stage: "generating", progress: null, label: "Generating response" });
           setLiveResponse((current) => current + event.content);
         } else if (event.type === "reasoning") {
+          setRunProgress((current) => current?.stage === "generating"
+            ? current
+            : { stage: "generating", progress: null, label: "Generating response" });
           setLiveReasoning((current) => current + event.content);
         } else if (event.type === "metrics") {
           setLiveMetrics(event.metrics || null);
@@ -388,8 +396,9 @@ export default function App() {
           setActiveRunId(event.run_id);
         } else if (event.type === "error") {
           setRunError(event.message || "The model reported an error.");
-        } else if (event.type === "done" && event.error) {
-          setRunError(event.error);
+        } else if (event.type === "done") {
+          if (event.error) setRunError(event.error);
+          else setRunProgress({ stage: "complete", progress: 1, label: "Test complete" });
         }
       }
 
@@ -811,7 +820,7 @@ export default function App() {
                 {runProgress && (
                   <div className="progress-block">
                     <div className="progress-label"><span>{runProgress.label}</span>{runProgress.progress != null ? <span>{Math.round(runProgress.progress * 100)}%</span> : null}</div>
-                    <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, (runProgress.progress || 0) * 100)) + "%" }} /></div>
+                    {runProgress.progress != null && <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, runProgress.progress * 100)) + "%" }} /></div>}
                   </div>
                 )}
                 {runError && <div className="notice error">{runError}</div>}
