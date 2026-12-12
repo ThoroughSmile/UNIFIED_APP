@@ -24,6 +24,7 @@ The starter prompts are practical comparison probes, not a standardized benchmar
 ### Chat and workspace
 - Prefer LM Studio's native stateful chat API, while retaining OpenAI-compatible chat as a fallback for other compatible runtimes.
 - Save conversations in a local SQLite database and automatically reopen the most recently updated conversation at startup. Native response IDs are stored per conversation and model; the local transcript rebuilds context when the model changes or the runtime loses its stored thread.
+- Search conversation titles and message text, rename or delete conversations, and export complete conversation transcripts as JSON. Deleting a conversation also removes its stored messages.
 - Preserve model reasoning separately from the final answer.
 - Use MCP servers already registered in LM Studio, and show tool activity, arguments, results, and failures separately from the assistant's response.
 - Record native token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
