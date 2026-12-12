@@ -48,6 +48,14 @@ function formatBytes(value) {
   return number.toFixed(unit > 1 ? 1 : 0) + " " + units[unit];
 }
 
+function formatQuantization(value) {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return "Unspecified";
+  const parts = [value.name];
+  if (value.bits_per_weight != null) parts.push(value.bits_per_weight + " bpw");
+  return parts.filter(Boolean).join(" · ") || "Unspecified";
+}
+
 function ResponseMetrics({ metrics, compact = false }) {
   if (!metrics) return null;
   const items = [
@@ -1055,7 +1063,7 @@ export default function App() {
                         <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
                         <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
                         <div className="comparison-settings">
-                          {run.settings?.model_parameters || "—"} · {run.settings?.model_quantization || "Unspecified"} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
+                          {run.settings?.model_parameters || "—"} · {formatQuantization(run.settings?.model_quantization)} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
                           Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}<br />
                           Model load: {run.settings?.model_load_metrics?.load_time_seconds == null
                             ? "Not measured in workspace"
