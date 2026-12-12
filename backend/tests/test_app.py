@@ -117,6 +117,25 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertFalse(validate("127.0.0.1:8000", "http://attacker.example:5173"))
         self.assertFalse(validate("127.0.0.1:8000", "http://localhost:9999"))
 
+    @unittest.skipIf(os.name == "nt", "Windows uses inherited account ACLs.")
+    def test_workspace_database_files_use_private_posix_permissions(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-private-db-permissions-") as folder:
+            data_dir = Path(folder) / "data"
+            data_dir.mkdir()
+            data_dir.chmod(0o755)
+            database_path = data_dir / "workspace.sqlite3"
+            with (
+                patch.object(workspace_module, "DATABASE_PATH", database_path),
+                patch.object(workspace_module, "DEFAULT_DATA_DIR", data_dir),
+            ):
+                with workspace_module.db_connection() as connection:
+                    connection.execute("CREATE TABLE IF NOT EXISTS permission_test (id INTEGER)")
+                self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode) & 0o077, 0)
+                self.assertEqual(stat.S_IMODE(database_path.stat().st_mode) & 0o077, 0)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = Path(f"{database_path}{suffix}")
+                    if sidecar.exists():
+                        self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode) & 0o077, 0)
     def test_workspace_database_rejects_symlinks_without_touching_target(self):
         with tempfile.TemporaryDirectory(prefix="workspace-database-symlink-") as folder:
             root = Path(folder)
