@@ -602,7 +602,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 },
             ]
             stream = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
-            stream += "data: [DONE]\\n\\n"
+            stream += "data: [DONE]\n\n"
             return httpx.Response(
                 200,
                 content=stream,
