@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -893,224 +894,238 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             "model_load_metrics": request.model_load_metrics,
         }
 
-        if snapshot["api_mode"] == "lm_studio_native":
-            body = {
-                "model": request.model,
-                "input": request.prompt,
-                "stream": True,
-                "store": False,
-                "temperature": request.temperature,
-                "top_p": request.top_p,
-                "repeat_penalty": request.repeat_penalty,
-                "max_output_tokens": request.max_output_tokens,
-            }
-            if request.top_k is not None:
-                body["top_k"] = request.top_k
-            if request.min_p is not None:
-                body["min_p"] = request.min_p
-            if request.system_prompt.strip():
-                body["system_prompt"] = request.system_prompt
-            if request.reasoning != "auto":
-                body["reasoning"] = request.reasoning
-            if request.context_length is not None:
-                body["context_length"] = request.context_length
+        cancelled = False
+        try:
+            if snapshot["api_mode"] == "lm_studio_native":
+                body = {
+                    "model": request.model,
+                    "input": request.prompt,
+                    "stream": True,
+                    "store": False,
+                    "temperature": request.temperature,
+                    "top_p": request.top_p,
+                    "repeat_penalty": request.repeat_penalty,
+                    "max_output_tokens": request.max_output_tokens,
+                }
+                if request.top_k is not None:
+                    body["top_k"] = request.top_k
+                if request.min_p is not None:
+                    body["min_p"] = request.min_p
+                if request.system_prompt.strip():
+                    body["system_prompt"] = request.system_prompt
+                if request.reasoning != "auto":
+                    body["reasoning"] = request.reasoning
+                if request.context_length is not None:
+                    body["context_length"] = request.context_length
 
-            try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async with client.stream(
-                        "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                        headers=model_server_headers(), json=body,
-                    ) as response:
-                        if response.is_error:
-                            detail = (await response.aread()).decode("utf-8", errors="replace")
-                            error_message = detail or f"LM Studio returned HTTP {response.status_code}."
-                            yield make_event({"type": "error", "message": error_message})
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line.partition(":")[2].strip()
-                                if not raw:
-                                    continue
-                                try:
-                                    event = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                sample_resource_tracking(resource_tracking)
-                                kind = event.get("type", "")
+                try:
+                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                        async with client.stream(
+                            "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
+                            headers=model_server_headers(), json=body,
+                        ) as response:
+                            if response.is_error:
+                                detail = (await response.aread()).decode("utf-8", errors="replace")
+                                error_message = detail or f"LM Studio returned HTTP {response.status_code}."
+                                yield make_event({"type": "error", "message": error_message})
+                            else:
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    raw = line.partition(":")[2].strip()
+                                    if not raw:
+                                        continue
+                                    try:
+                                        event = json.loads(raw)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    sample_resource_tracking(resource_tracking)
+                                    kind = event.get("type", "")
 
-                                if kind == "model_load.start":
-                                    yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
-                                elif kind == "model_load.progress":
-                                    yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
-                                elif kind == "model_load.end":
-                                    model_load_time = event.get("load_time_seconds")
-                                    yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
-                                elif kind == "prompt_processing.start":
-                                    prompt_started_at = perf_counter()
-                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
-                                elif kind == "prompt_processing.progress":
-                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
-                                elif kind == "prompt_processing.end":
-                                    prompt_ended_at = perf_counter()
-                                    yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
-                                elif kind == "reasoning.delta":
-                                    fragment = event.get("content", "")
-                                    if fragment:
-                                        if first_output_at is None:
-                                            first_output_at = perf_counter()
-                                        reasoning_text += fragment
-                                        yield make_event({"type": "reasoning", "content": fragment})
-                                elif kind == "message.delta":
-                                    fragment = event.get("content", "")
-                                    if fragment:
-                                        if first_output_at is None:
-                                            first_output_at = perf_counter()
-                                        response_text += fragment
-                                        yield make_event({"type": "delta", "content": fragment})
-                                elif kind == "error":
-                                    error = event.get("error") or {}
-                                    error_message = error.get("message") or event.get("message") or "The model reported an error."
-                                    yield make_event({"type": "error", "message": error_message})
-                                elif kind == "chat.end":
-                                    result = event.get("result") or {}
-                                    stats = result.get("stats") or {}
-                                    # Fill gaps from the final aggregate if a runtime omitted any deltas.
-                                    aggregate_message = "".join(
-                                        output.get("content", "")
-                                        for output in result.get("output") or []
-                                        if output.get("type") == "message"
-                                    )
-                                    aggregate_reasoning = "".join(
-                                        output.get("content", "")
-                                        for output in result.get("output") or []
-                                        if output.get("type") == "reasoning"
-                                    )
-                                    response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                                    reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                                    if missing_message:
-                                        yield make_event({"type": "delta", "content": missing_message})
-                                    if missing_reasoning:
-                                        yield make_event({"type": "reasoning", "content": missing_reasoning})
-            except httpx.HTTPError as error:
-                error_message = f"LM Studio request failed: {error}"
-                yield make_event({"type": "error", "message": error_message})
-        else:
-            body = {
-                "model": request.model,
-                "messages": (
-                    ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
-                    + [{"role": "user", "content": request.prompt}]
+                                    if kind == "model_load.start":
+                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
+                                    elif kind == "model_load.progress":
+                                        yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
+                                    elif kind == "model_load.end":
+                                        model_load_time = event.get("load_time_seconds")
+                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
+                                    elif kind == "prompt_processing.start":
+                                        prompt_started_at = perf_counter()
+                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
+                                    elif kind == "prompt_processing.progress":
+                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
+                                    elif kind == "prompt_processing.end":
+                                        prompt_ended_at = perf_counter()
+                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
+                                    elif kind == "reasoning.delta":
+                                        fragment = event.get("content", "")
+                                        if fragment:
+                                            if first_output_at is None:
+                                                first_output_at = perf_counter()
+                                            reasoning_text += fragment
+                                            yield make_event({"type": "reasoning", "content": fragment})
+                                    elif kind == "message.delta":
+                                        fragment = event.get("content", "")
+                                        if fragment:
+                                            if first_output_at is None:
+                                                first_output_at = perf_counter()
+                                            response_text += fragment
+                                            yield make_event({"type": "delta", "content": fragment})
+                                    elif kind == "error":
+                                        error = event.get("error") or {}
+                                        error_message = error.get("message") or event.get("message") or "The model reported an error."
+                                        yield make_event({"type": "error", "message": error_message})
+                                    elif kind == "chat.end":
+                                        result = event.get("result") or {}
+                                        stats = result.get("stats") or {}
+                                        # Fill gaps from the final aggregate if a runtime omitted any deltas.
+                                        aggregate_message = "".join(
+                                            output.get("content", "")
+                                            for output in result.get("output") or []
+                                            if output.get("type") == "message"
+                                        )
+                                        aggregate_reasoning = "".join(
+                                            output.get("content", "")
+                                            for output in result.get("output") or []
+                                            if output.get("type") == "reasoning"
+                                        )
+                                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                                        if missing_message:
+                                            yield make_event({"type": "delta", "content": missing_message})
+                                        if missing_reasoning:
+                                            yield make_event({"type": "reasoning", "content": missing_reasoning})
+                except httpx.HTTPError as error:
+                    error_message = f"LM Studio request failed: {error}"
+                    yield make_event({"type": "error", "message": error_message})
+            else:
+                body = {
+                    "model": request.model,
+                    "messages": (
+                        ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
+                        + [{"role": "user", "content": request.prompt}]
+                    ),
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "temperature": request.temperature,
+                    "top_p": request.top_p,
+                    "max_tokens": request.max_output_tokens,
+                }
+                try:
+                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                        async with client.stream(
+                            "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
+                            headers=model_server_headers(), json=body,
+                        ) as response:
+                            if response.is_error:
+                                detail = (await response.aread()).decode("utf-8", errors="replace")
+                                error_message = detail or f"Runtime returned HTTP {response.status_code}."
+                                yield make_event({"type": "error", "message": error_message})
+                            else:
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    raw = line.partition(":")[2].strip()
+                                    if raw == "[DONE]":
+                                        break
+                                    if not raw:
+                                        continue
+                                    try:
+                                        chunk = json.loads(raw)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    sample_resource_tracking(resource_tracking)
+                                    if isinstance(chunk.get("usage"), dict):
+                                        usage = chunk["usage"]
+                                        stats = {
+                                            "input_tokens": usage.get("prompt_tokens"),
+                                            "total_output_tokens": usage.get("completion_tokens"),
+                                            "tokens_per_second": None,
+                                            "time_to_first_token_seconds": None,
+                                        }
+                                    choices = chunk.get("choices") or []
+                                    if choices:
+                                        delta = choices[0].get("delta") or {}
+                                        thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                                        text_delta = delta.get("content") or ""
+                                        if thought:
+                                            if first_output_at is None:
+                                                first_output_at = perf_counter()
+                                            reasoning_text += thought
+                                            yield make_event({"type": "reasoning", "content": thought})
+                                        if text_delta:
+                                            if first_output_at is None:
+                                                first_output_at = perf_counter()
+                                            response_text += text_delta
+                                            yield make_event({"type": "delta", "content": text_delta})
+                except httpx.HTTPError as error:
+                    error_message = f"Runtime request failed: {error}"
+                    yield make_event({"type": "error", "message": error_message})
+
+
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except GeneratorExit:
+            cancelled = True
+            raise
+        except Exception as error:
+            error_message = f"Test stream failed: {error}"
+            raise
+        finally:
+            finished_at = perf_counter()
+            resource_metrics = finish_resource_tracking(resource_tracking)
+            prompt_processing_ms = (
+                round((prompt_ended_at - prompt_started_at) * 1000, 1)
+                if prompt_started_at is not None and prompt_ended_at is not None else None
+            )
+            elapsed_after_first_output = (
+                finished_at - first_output_at if first_output_at is not None else None
+            )
+            total_output_tokens = stats.get("total_output_tokens")
+            reasoning_output_tokens = stats.get("reasoning_output_tokens")
+            input_tokens = stats.get("input_tokens")
+            tokens_per_second = stats.get("tokens_per_second")
+            if not isinstance(tokens_per_second, (int, float)) or tokens_per_second <= 0:
+                tokens_per_second = None
+            ttft_seconds = stats.get("time_to_first_token_seconds")
+            if not isinstance(ttft_seconds, (int, float)) and first_output_at is not None:
+                ttft_seconds = first_output_at - started_at
+
+            metrics = {
+                "input_tokens": input_tokens,
+                "total_output_tokens": total_output_tokens,
+                "reasoning_output_tokens": reasoning_output_tokens,
+                "visible_output_tokens": (
+                    max(0, total_output_tokens - reasoning_output_tokens)
+                    if isinstance(total_output_tokens, int) and isinstance(reasoning_output_tokens, int)
+                    else None
                 ),
-                "stream": True,
-                "stream_options": {"include_usage": True},
-                "temperature": request.temperature,
-                "top_p": request.top_p,
-                "max_tokens": request.max_output_tokens,
+                "tokens_per_second": tokens_per_second,
+                "time_to_first_token_ms": round(ttft_seconds * 1000, 1) if isinstance(ttft_seconds, (int, float)) else None,
+                "prompt_processing_ms": prompt_processing_ms,
+                "prompt_tokens_per_second": (
+                    round(input_tokens / (prompt_processing_ms / 1000), 2)
+                    if isinstance(input_tokens, int) and prompt_processing_ms else None
+                ),
+                "generation_duration_ms": (
+                    round((total_output_tokens / tokens_per_second) * 1000, 1)
+                    if isinstance(total_output_tokens, int) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
+                    else (round(elapsed_after_first_output * 1000, 1) if elapsed_after_first_output is not None else None)
+                ),
+                "model_load_time_ms": round(model_load_time * 1000, 1) if isinstance(model_load_time, (int, float)) else None,
+                "total_duration_ms": round((finished_at - started_at) * 1000, 1),
+                "runtime_api": snapshot["api_mode"],
+                "unsupported_settings": unsupported_settings,
+                "usage_available": input_tokens is not None or total_output_tokens is not None,
+                **resource_metrics,
             }
-            try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async with client.stream(
-                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                        headers=model_server_headers(), json=body,
-                    ) as response:
-                        if response.is_error:
-                            detail = (await response.aread()).decode("utf-8", errors="replace")
-                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                            yield make_event({"type": "error", "message": error_message})
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line.partition(":")[2].strip()
-                                if raw == "[DONE]":
-                                    break
-                                if not raw:
-                                    continue
-                                try:
-                                    chunk = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                sample_resource_tracking(resource_tracking)
-                                if isinstance(chunk.get("usage"), dict):
-                                    usage = chunk["usage"]
-                                    stats = {
-                                        "input_tokens": usage.get("prompt_tokens"),
-                                        "total_output_tokens": usage.get("completion_tokens"),
-                                        "tokens_per_second": None,
-                                        "time_to_first_token_seconds": None,
-                                    }
-                                choices = chunk.get("choices") or []
-                                if choices:
-                                    delta = choices[0].get("delta") or {}
-                                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                    text_delta = delta.get("content") or ""
-                                    if thought:
-                                        if first_output_at is None:
-                                            first_output_at = perf_counter()
-                                        reasoning_text += thought
-                                        yield make_event({"type": "reasoning", "content": thought})
-                                    if text_delta:
-                                        if first_output_at is None:
-                                            first_output_at = perf_counter()
-                                        response_text += text_delta
-                                        yield make_event({"type": "delta", "content": text_delta})
-            except httpx.HTTPError as error:
-                error_message = f"Runtime request failed: {error}"
-                yield make_event({"type": "error", "message": error_message})
 
-        finished_at = perf_counter()
-        resource_metrics = finish_resource_tracking(resource_tracking)
-        prompt_processing_ms = (
-            round((prompt_ended_at - prompt_started_at) * 1000, 1)
-            if prompt_started_at is not None and prompt_ended_at is not None else None
-        )
-        elapsed_after_first_output = (
-            finished_at - first_output_at if first_output_at is not None else None
-        )
-        total_output_tokens = stats.get("total_output_tokens")
-        reasoning_output_tokens = stats.get("reasoning_output_tokens")
-        input_tokens = stats.get("input_tokens")
-        tokens_per_second = stats.get("tokens_per_second")
-        if not isinstance(tokens_per_second, (int, float)) or tokens_per_second <= 0:
-            tokens_per_second = None
-        ttft_seconds = stats.get("time_to_first_token_seconds")
-        if not isinstance(ttft_seconds, (int, float)) and first_output_at is not None:
-            ttft_seconds = first_output_at - started_at
+            status = "cancelled" if cancelled else ("error" if error_message else "complete")
+            run_id = store_lab_run(
+                request, model_info["name"], response_text, reasoning_text, settings, metrics, status
+            )
 
-        metrics = {
-            "input_tokens": input_tokens,
-            "total_output_tokens": total_output_tokens,
-            "reasoning_output_tokens": reasoning_output_tokens,
-            "visible_output_tokens": (
-                max(0, total_output_tokens - reasoning_output_tokens)
-                if isinstance(total_output_tokens, int) and isinstance(reasoning_output_tokens, int)
-                else None
-            ),
-            "tokens_per_second": tokens_per_second,
-            "time_to_first_token_ms": round(ttft_seconds * 1000, 1) if isinstance(ttft_seconds, (int, float)) else None,
-            "prompt_processing_ms": prompt_processing_ms,
-            "prompt_tokens_per_second": (
-                round(input_tokens / (prompt_processing_ms / 1000), 2)
-                if isinstance(input_tokens, int) and prompt_processing_ms else None
-            ),
-            "generation_duration_ms": (
-                round((total_output_tokens / tokens_per_second) * 1000, 1)
-                if isinstance(total_output_tokens, int) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
-                else (round(elapsed_after_first_output * 1000, 1) if elapsed_after_first_output is not None else None)
-            ),
-            "model_load_time_ms": round(model_load_time * 1000, 1) if isinstance(model_load_time, (int, float)) else None,
-            "total_duration_ms": round((finished_at - started_at) * 1000, 1),
-            "runtime_api": snapshot["api_mode"],
-            "unsupported_settings": unsupported_settings,
-            "usage_available": input_tokens is not None or total_output_tokens is not None,
-            **resource_metrics,
-        }
-
-        status = "error" if error_message else "complete"
-        run_id = store_lab_run(
-            request, model_info["name"], response_text, reasoning_text, settings, metrics, status
-        )
         yield make_event({"type": "metrics", "metrics": metrics})
         yield make_event({"type": "run_saved", "run_id": run_id})
         yield make_event({"type": "done", "error": error_message})
