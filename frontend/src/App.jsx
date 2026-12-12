@@ -1,8 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-
-function makeId() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2);
-}
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 async function apiJson(url, options = {}) {
   const response = await fetch(url, {
@@ -13,7 +9,13 @@ async function apiJson(url, options = {}) {
     },
   });
   if (!response.ok) {
-    const detail = await response.text();
+    let detail = "";
+    try {
+      const body = await response.json();
+      detail = body.detail || body.message || JSON.stringify(body);
+    } catch {
+      detail = await response.text();
+    }
     throw new Error(detail || "Workspace API returned HTTP " + response.status);
   }
   return response.status === 204 ? null : response.json();
@@ -29,76 +31,186 @@ function formatRate(value) {
   return value == null || !Number.isFinite(value) ? "—" : value.toFixed(2) + " tok/s";
 }
 
-function ResponseMetrics({ metrics }) {
-  if (!metrics) return null;
+function formatBytes(value) {
+  if (!value || !Number.isFinite(value)) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let number = value;
+  let unit = 0;
+  while (number >= 1024 && unit < units.length - 1) {
+    number /= 1024;
+    unit += 1;
+  }
+  return number.toFixed(unit > 1 ? 1 : 0) + " " + units[unit];
+}
 
-  const entries = [
-    ["Prompt tokens", metrics.prompt_tokens],
-    ["Output tokens", metrics.completion_tokens],
+function ResponseMetrics({ metrics, compact = false }) {
+  if (!metrics) return null;
+  const items = [
+    ["Input", metrics.input_tokens ?? metrics.prompt_tokens],
+    ["Output", metrics.total_output_tokens ?? metrics.completion_tokens],
+    ["Reasoning", metrics.reasoning_output_tokens ?? metrics.reasoning_tokens],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
     ["Prompt speed", formatRate(metrics.prompt_tokens_per_second)],
     ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
     ["Generation", formatDuration(metrics.generation_duration_ms)],
-    ["Generation speed", formatRate(metrics.output_tokens_per_second)],
-    ["Total time", formatDuration(metrics.total_duration_ms)],
+    ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
+    ["Model load", formatDuration(metrics.model_load_time_ms)],
+    ["Total", formatDuration(metrics.total_duration_ms)],
   ];
-
   return (
-    <div className="response-metrics">
+    <div className={"response-metrics" + (compact ? " compact" : "")}>
       <div className="metrics-heading">PERFORMANCE</div>
       <div className="metrics-grid">
-        {entries.map(([label, value]) => (
+        {items.map(([label, value]) => (
           <div className="metric" key={label}>
             <span>{label}</span>
-            <strong>{value == null ? "Not reported" : value}</strong>
+            <strong>{value == null ? "—" : value}</strong>
           </div>
         ))}
       </div>
-      {metrics.reasoning_tokens != null && metrics.reasoning_tokens > 0 && (
-        <div className="metrics-note">
-          {metrics.reasoning_tokens} reasoning tokens reported by the model server.
-        </div>
+      {metrics.runtime_api === "openai_compatible" && (
+        <p className="metrics-note">This runtime does not expose all native timing measurements.</p>
       )}
-      {metrics.usage_available === false && (
-        <div className="metrics-note">
-          This server did not report token usage. Timing and character counts are still available where measurable.
-        </div>
-      )}
-      {metrics.aborted && <div className="metrics-note">Response stopped before completion.</div>}
     </div>
   );
 }
 
+function ReasoningPanel({ text }) {
+  if (!text) return null;
+  return (
+    <details className="reasoning-panel">
+      <summary>Model reasoning</summary>
+      <div className="reasoning-content">{text}</div>
+    </details>
+  );
+}
+
+function ModelMeta({ model }) {
+  const parts = [
+    model.parameters,
+    model.quantization,
+    model.architecture,
+    model.format?.toUpperCase(),
+  ].filter(Boolean);
+  return (
+    <div className="model-meta">
+      {parts.map((part, index) => <span key={index}>{part}</span>)}
+      {model.size_bytes ? <span>{formatBytes(model.size_bytes)}</span> : null}
+    </div>
+  );
+}
+
+function ModelStatus({ loaded }) {
+  return (
+    <span className={"model-state " + (loaded ? "loaded" : "unloaded")}>
+      <i />{loaded ? "Loaded" : "Not loaded"}
+    </span>
+  );
+}
+
+function RunCard({ run, active, comparing, onOpen, onCompare }) {
+  const date = new Date(run.created_at);
+  const output = run.metrics?.total_output_tokens ?? run.metrics?.completion_tokens;
+  const speed = run.metrics?.tokens_per_second ?? run.metrics?.output_tokens_per_second;
+  return (
+    <article className={"run-card" + (active ? " active" : "")}>
+      <button className="run-open" type="button" onClick={onOpen}>
+        <div className="run-card-top">
+          <strong>{run.model_name || run.model_key}</strong>
+          <span>{date.toLocaleString()}</span>
+        </div>
+        <div className="run-card-subtitle">{run.test_name} · {run.status}</div>
+        <p>{run.prompt}</p>
+        <div className="run-card-stats">
+          {output != null ? output + " output tokens" : "Token count unavailable"}
+          <span>·</span>
+          {formatRate(speed)}
+          {run.rating ? <span>· {run.rating}/5</span> : null}
+        </div>
+      </button>
+      <button
+        className={"compare-toggle" + (comparing ? " selected" : "")}
+        type="button"
+        onClick={onCompare}
+        title={comparing ? "Remove from comparison" : "Add to comparison"}
+      >
+        {comparing ? "✓ Comparing" : "Compare"}
+      </button>
+    </article>
+  );
+}
+
 export default function App() {
-  const [connection, setConnection] = useState({ state: "checking", models: [], message: "" });
-  const [model, setModel] = useState("");
+  const [tab, setTab] = useState("lab");
+  const [connection, setConnection] = useState({
+    connected: false, api_mode: "unavailable", models: [], message: "Checking model server…",
+  });
+  const [selectedModel, setSelectedModel] = useState("");
+  const [modelBusy, setModelBusy] = useState(false);
+  const [loadContext, setLoadContext] = useState("10240");
+  const [tests, setTests] = useState([]);
+  const [runs, setRuns] = useState([]);
+  const [selectedTestId, setSelectedTestId] = useState("");
+  const [testName, setTestName] = useState("");
+  const [testCategory, setTestCategory] = useState("Custom");
+  const [testPrompt, setTestPrompt] = useState("");
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [temperature, setTemperature] = useState("0.7");
+  const [maxOutputTokens, setMaxOutputTokens] = useState("512");
+  const [reasoning, setReasoning] = useState("auto");
+  const [testSaving, setTestSaving] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [runProgress, setRunProgress] = useState(null);
+  const [liveResponse, setLiveResponse] = useState("");
+  const [liveReasoning, setLiveReasoning] = useState("");
+  const [liveMetrics, setLiveMetrics] = useState(null);
+  const [runError, setRunError] = useState("");
+  const [activeRunId, setActiveRunId] = useState("");
+  const [compareIds, setCompareIds] = useState([]);
+  const [feedbackRating, setFeedbackRating] = useState(null);
+  const [feedbackNotes, setFeedbackNotes] = useState("");
+  const [feedbackSaving, setFeedbackSaving] = useState(false);
+  const [statusMessage, setStatusMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [clipboardMessage, setClipboardMessage] = useState("");
-  const abortRef = useRef(null);
-  const bottomRef = useRef(null);
-  const inputRef = useRef(null);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatSending, setChatSending] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const chatAbortRef = useRef(null);
+  const runAbortRef = useRef(null);
+  const chatBottomRef = useRef(null);
+  const chatInputRef = useRef(null);
 
   const refreshConnection = useCallback(async () => {
-    setChecking(true);
     try {
       const data = await apiJson("/api/status");
-      const models = Array.isArray(data.models) ? data.models : [];
-      setConnection({
-        state: data.connected ? "connected" : "offline",
-        models,
-        message: data.message || "",
-      });
-      setModel((current) => current && models.some((item) => item.id === current)
-        ? current : (models[0]?.id || ""));
+      setConnection(data);
+      setSelectedModel((current) => current && data.models.some((item) => item.id === current)
+        ? current
+        : (data.models.find((item) => item.is_loaded)?.id || data.models[0]?.id || ""));
+      return data;
     } catch (error) {
-      setConnection({ state: "unavailable", models: [], message: error.message });
-    } finally {
-      setChecking(false);
+      setConnection({
+        connected: false, api_mode: "unavailable", models: [], message: error.message,
+      });
+      return null;
+    }
+  }, []);
+
+  const refreshLabData = useCallback(async () => {
+    try {
+      const [testData, runData] = await Promise.all([
+        apiJson("/api/lab/tests"),
+        apiJson("/api/lab/runs"),
+      ]);
+      setTests(testData.tests || []);
+      setRuns(runData.runs || []);
+      setSelectedTestId((current) => current && (testData.tests || []).some((test) => test.id === current)
+        ? current
+        : (testData.tests?.[0]?.id || ""));
+    } catch (error) {
+      setStatusMessage("Could not load Model Lab data: " + error.message);
     }
   }, []);
 
@@ -106,120 +218,152 @@ export default function App() {
     try {
       const data = await apiJson("/api/conversations");
       setConversations(data.conversations || []);
-      return data.conversations || [];
     } catch (error) {
-      setClipboardMessage("Could not load conversation history: " + error.message);
-      return [];
+      setChatError("Could not load conversation history: " + error.message);
     }
   }, []);
 
-  const openConversation = useCallback(async (conversationId) => {
-    if (sending) return;
-    try {
-      const data = await apiJson("/api/conversations/" + encodeURIComponent(conversationId));
-      setActiveConversationId(data.conversation.id);
-      setMessages((data.messages || []).map((message) => ({
-        id: message.id,
-        role: message.role,
-        content: message.content,
-        metrics: message.metrics,
-      })));
-      setDraft("");
-    } catch (error) {
-      setClipboardMessage("Could not open conversation: " + error.message);
-    }
-  }, [sending]);
-
-  useEffect(() => { refreshConnection(); }, [refreshConnection]);
+  useEffect(() => {
+    refreshConnection();
+    refreshLabData();
+    refreshConversations();
+  }, [refreshConnection, refreshLabData, refreshConversations]);
 
   useEffect(() => {
-    let cancelled = false;
-    async function restoreHistory() {
-      const items = await refreshConversations();
-      if (!cancelled && items.length > 0) {
-        const data = await apiJson("/api/conversations/" + encodeURIComponent(items[0].id));
-        if (!cancelled) {
-          setActiveConversationId(data.conversation.id);
-          setMessages((data.messages || []).map((message) => ({
-            id: message.id,
-            role: message.role,
-            content: message.content,
-            metrics: message.metrics,
-          })));
-        }
-      }
-    }
-    restoreHistory().catch((error) => {
-      if (!cancelled) setClipboardMessage("Could not restore conversation: " + error.message);
-    });
-    return () => { cancelled = true; };
-  }, [refreshConversations]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  async function copyText(text) {
+  useEffect(() => {
+    const test = tests.find((item) => item.id === selectedTestId);
+    if (test) {
+      setTestName(test.name);
+      setTestCategory(test.category || "Custom");
+      setTestPrompt(test.prompt);
+      setSystemPrompt(test.system_prompt || "");
+    }
+  }, [selectedTestId, tests]);
+
+  const currentModel = useMemo(
+    () => connection.models.find((item) => item.id === selectedModel) || null,
+    [connection.models, selectedModel],
+  );
+  const isLoaded = Boolean(currentModel?.is_loaded);
+  const loadedModels = connection.models.filter((item) => item.is_loaded);
+  const activeRun = runs.find((run) => run.id === activeRunId) || null;
+  const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
+
+  useEffect(() => {
+    if (activeRun) {
+      setFeedbackRating(activeRun.rating || null);
+      setFeedbackNotes(activeRun.notes || "");
+    }
+  }, [activeRunId, runs]);
+
+  async function loadSelectedModel() {
+    if (!currentModel || modelBusy) return;
+    setModelBusy(true);
+    setStatusMessage("");
     try {
-      await navigator.clipboard.writeText(text);
-      setClipboardMessage("Copied to clipboard.");
-    } catch {
-      setClipboardMessage("Clipboard access was blocked by the browser.");
+      await apiJson("/api/models/load", {
+        method: "POST",
+        body: JSON.stringify({
+          model: currentModel.id,
+          context_length: loadContext ? Number(loadContext) : undefined,
+        }),
+      });
+      await refreshConnection();
+      setStatusMessage("Model loaded.");
+    } catch (error) {
+      setStatusMessage("Could not load model: " + error.message);
+    } finally {
+      setModelBusy(false);
     }
   }
 
-  function updateAssistant(id, changes) {
-    setMessages((current) => current.map((item) =>
-      item.id === id ? { ...item, ...changes } : item
-    ));
+  async function unloadSelectedModel() {
+    if (!currentModel || modelBusy) return;
+    const instance = currentModel.loaded_instances?.[0];
+    if (!instance?.id) {
+      setStatusMessage("The runtime did not provide a loaded model instance ID.");
+      return;
+    }
+    setModelBusy(true);
+    setStatusMessage("");
+    try {
+      await apiJson("/api/models/unload", {
+        method: "POST",
+        body: JSON.stringify({ instance_id: instance.id }),
+      });
+      await refreshConnection();
+      setStatusMessage("Model unloaded.");
+    } catch (error) {
+      setStatusMessage("Could not unload model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
   }
 
-  async function sendMessage(event) {
-    event?.preventDefault();
-    const content = draft.trim();
-    if (!content || !model || sending || connection.state !== "connected") return;
+  async function saveCustomTest() {
+    if (!testName.trim() || !testPrompt.trim() || testSaving) return;
+    setTestSaving(true);
+    try {
+      const created = await apiJson("/api/lab/tests", {
+        method: "POST",
+        body: JSON.stringify({
+          name: testName.trim(),
+          category: testCategory.trim() || "Custom",
+          prompt: testPrompt,
+          system_prompt: systemPrompt,
+        }),
+      });
+      await refreshLabData();
+      setSelectedTestId(created.id);
+      setStatusMessage("Test saved to your prompt library.");
+    } catch (error) {
+      setStatusMessage("Could not save test: " + error.message);
+    } finally {
+      setTestSaving(false);
+    }
+  }
 
-    const userMessage = { id: makeId(), role: "user", content };
-    const assistantMessage = { id: makeId(), role: "assistant", content: "", metrics: null };
-    setMessages((current) => [...current, userMessage, assistantMessage]);
-    setDraft("");
-    setSending(true);
-    setClipboardMessage("");
+  async function runTest(event) {
+    event?.preventDefault();
+    if (!currentModel || !isLoaded || running || !testPrompt.trim()) return;
+
+    setRunning(true);
+    setRunError("");
+    setStatusMessage("");
+    setRunProgress({ stage: "starting", progress: 0, label: "Starting test" });
+    setLiveResponse("");
+    setLiveReasoning("");
+    setLiveMetrics(null);
+    setActiveRunId("");
 
     const controller = new AbortController();
-    abortRef.current = controller;
-    const startedAt = performance.now();
-    let assistantContent = "";
-    let responseMetrics = null;
-    let targetConversationId = activeConversationId;
+    runAbortRef.current = controller;
 
     try {
-      if (!targetConversationId) {
-        const created = await apiJson("/api/conversations", {
-          method: "POST",
-          body: JSON.stringify({ title: "New conversation" }),
-        });
-        targetConversationId = created.id;
-        setActiveConversationId(created.id);
-      }
-
-      await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
-        method: "POST",
-        body: JSON.stringify({ role: "user", content }),
-      });
-      await refreshConversations();
-
-      const response = await fetch("/api/chat/stream", {
+      const response = await fetch("/api/lab/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model,
-          messages: [...messages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
+          test_id: selectedTestId || null,
+          test_name: testName.trim() || "Custom test",
+          model: currentModel.id,
+          prompt: testPrompt,
+          system_prompt: systemPrompt,
+          temperature: Number(temperature),
+          max_output_tokens: Number(maxOutputTokens),
+          reasoning,
         }),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error("Workspace API returned HTTP " + response.status);
-      if (!response.body) throw new Error("The server did not return a response stream.");
+      if (!response.ok) {
+        let detail = await response.text();
+        try { detail = JSON.parse(detail).detail || detail; } catch {}
+        throw new Error(detail || "Test request failed.");
+      }
+      if (!response.body) throw new Error("The model server did not return a response stream.");
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -230,15 +374,21 @@ export default function App() {
         if (!line) return;
         const raw = line.slice(5).trim();
         if (!raw) return;
-        const message = JSON.parse(raw);
-        if (message.type === "delta" && message.content) {
-          assistantContent += message.content;
-          updateAssistant(assistantMessage.id, { content: assistantContent });
-        } else if (message.type === "metrics") {
-          responseMetrics = message.metrics || null;
-          updateAssistant(assistantMessage.id, { metrics: responseMetrics });
-        } else if (message.type === "error") {
-          throw new Error(message.message || "The model server reported an error.");
+        const event = JSON.parse(raw);
+        if (event.type === "progress") {
+          setRunProgress(event);
+        } else if (event.type === "delta") {
+          setLiveResponse((current) => current + event.content);
+        } else if (event.type === "reasoning") {
+          setLiveReasoning((current) => current + event.content);
+        } else if (event.type === "metrics") {
+          setLiveMetrics(event.metrics || null);
+        } else if (event.type === "run_saved") {
+          setActiveRunId(event.run_id);
+        } else if (event.type === "error") {
+          setRunError(event.message || "The model reported an error.");
+        } else if (event.type === "done" && event.error) {
+          setRunError(event.error);
         }
       }
 
@@ -251,173 +401,569 @@ export default function App() {
         if (done) break;
       }
       if (buffer.trim()) processBlock(buffer);
+      await refreshLabData();
     } catch (error) {
-      if (error.name !== "AbortError") {
-        assistantContent = assistantContent
-          ? assistantContent + "\n\n[Connection error: " + error.message + "]"
-          : "I couldn't complete that request. " + error.message;
-        updateAssistant(assistantMessage.id, { content: assistantContent });
-      } else {
-        responseMetrics = {
-          aborted: true,
-          total_duration_ms: performance.now() - startedAt,
-          usage_available: false,
-        };
-        updateAssistant(assistantMessage.id, { metrics: responseMetrics });
-      }
+      if (error.name !== "AbortError") setRunError(error.message);
+      else setRunProgress({ stage: "stopped", progress: 0, label: "Test stopped" });
     } finally {
-      if (targetConversationId && assistantContent) {
+      runAbortRef.current = null;
+      setRunning(false);
+      await refreshLabData();
+    }
+  }
+
+  async function saveFeedback() {
+    if (!activeRun || feedbackSaving) return;
+    setFeedbackSaving(true);
+    try {
+      await apiJson("/api/lab/runs/" + encodeURIComponent(activeRun.id), {
+        method: "PATCH",
+        body: JSON.stringify({ rating: feedbackRating, notes: feedbackNotes }),
+      });
+      await refreshLabData();
+      setStatusMessage("Evaluation saved.");
+    } catch (error) {
+      setStatusMessage("Could not save evaluation: " + error.message);
+    } finally {
+      setFeedbackSaving(false);
+    }
+  }
+
+  function toggleCompare(runId) {
+    setCompareIds((current) => current.includes(runId)
+      ? current.filter((id) => id !== runId)
+      : current.length < 4 ? [...current, runId] : current);
+  }
+
+  async function openConversation(conversationId) {
+    if (chatSending) return;
+    try {
+      const data = await apiJson("/api/conversations/" + encodeURIComponent(conversationId));
+      setActiveConversationId(data.conversation.id);
+      setMessages((data.messages || []).map((item) => ({
+        id: item.id,
+        role: item.role,
+        content: item.content,
+        reasoning: item.reasoning || "",
+        metrics: item.metrics,
+      })));
+      setTab("chat");
+    } catch (error) {
+      setChatError("Could not open conversation: " + error.message);
+    }
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setChatError("Copied to clipboard.");
+    } catch {
+      setChatError("Clipboard access was blocked by the browser.");
+    }
+  }
+
+  function updateChatMessage(id, changes) {
+    setMessages((current) => current.map((item) => item.id === id ? { ...item, ...changes } : item));
+  }
+
+  async function sendChatMessage(event) {
+    event?.preventDefault();
+    const content = chatDraft.trim();
+    if (!content || !loadedModels.length || chatSending) return;
+    const chatModel = selectedModel && loadedModels.some((item) => item.id === selectedModel)
+      ? selectedModel : loadedModels[0].id;
+    const userMessage = { id: "user-" + Date.now(), role: "user", content };
+    const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null };
+    const previousMessages = messages;
+    setMessages([...previousMessages, userMessage, assistantMessage]);
+    setChatDraft("");
+    setChatSending(true);
+    setChatError("");
+
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    let targetConversationId = activeConversationId;
+    let answer = "";
+    let thought = "";
+    let metrics = null;
+
+    try {
+      if (!targetConversationId) {
+        const created = await apiJson("/api/conversations", {
+          method: "POST",
+          body: JSON.stringify({ title: "New conversation" }),
+        });
+        targetConversationId = created.id;
+        setActiveConversationId(created.id);
+      }
+      await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
+        method: "POST",
+        body: JSON.stringify({ role: "user", content }),
+      });
+
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: chatModel,
+          messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      function processBlock(block) {
+        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
+        if (!line) return;
+        const event = JSON.parse(line.slice(5).trim());
+        if (event.type === "delta") {
+          answer += event.content || "";
+          updateChatMessage(assistantMessage.id, { content: answer });
+        } else if (event.type === "reasoning") {
+          thought += event.content || "";
+          updateChatMessage(assistantMessage.id, { reasoning: thought });
+        } else if (event.type === "metrics") {
+          metrics = event.metrics;
+          updateChatMessage(assistantMessage.id, { metrics });
+        } else if (event.type === "error") {
+          throw new Error(event.message || "Model server error.");
+        }
+      }
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || "";
+        blocks.forEach(processBlock);
+        if (done) break;
+      }
+      if (buffer.trim()) processBlock(buffer);
+    } catch (error) {
+      if (error.name !== "AbortError") setChatError(error.message);
+    } finally {
+      if (targetConversationId && (answer || thought)) {
         try {
           await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
             method: "POST",
             body: JSON.stringify({
               role: "assistant",
-              content: assistantContent,
-              metrics: responseMetrics,
+              content: answer || "(No visible response)",
+              reasoning: thought,
+              metrics,
             }),
           });
           await refreshConversations();
         } catch (error) {
-          setClipboardMessage("Response displayed but could not be saved: " + error.message);
+          setChatError("Response could not be saved: " + error.message);
         }
       }
-      abortRef.current = null;
-      setSending(false);
-      inputRef.current?.focus();
+      chatAbortRef.current = null;
+      setChatSending(false);
+      chatInputRef.current?.focus();
     }
   }
 
   function newConversation() {
-    if (sending) return;
+    if (chatSending) return;
     setActiveConversationId(null);
     setMessages([]);
-    setDraft("");
-    inputRef.current?.focus();
+    setChatDraft("");
   }
 
-  const connected = connection.state === "connected";
-  const modelCount = connection.models.length;
+  const nativeAvailable = connection.api_mode === "lm_studio_native";
+  const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
+  const runCanStart = Boolean(currentModel && isLoaded && !running && testPrompt.trim());
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
+    <div className="workspace-shell">
+      <aside className="workspace-sidebar">
         <div className="brand">
           <div className="brand-mark">◈</div>
-          <div><strong>WORKSPACE</strong><span>LOCAL AI</span></div>
+          <div><strong>LOCAL AI</strong><span>WORKSPACE</span></div>
+        </div>
+        <div className="primary-nav">
+          <button className={tab === "lab" ? "active" : ""} type="button" onClick={() => setTab("lab")}>
+            <span>◫</span> Model Lab
+          </button>
+          <button className={tab === "chat" ? "active" : ""} type="button" onClick={() => setTab("chat")}>
+            <span>▤</span> Chat
+          </button>
         </div>
 
-        <button className="new-chat" onClick={newConversation} type="button" disabled={sending}>
-          <span>＋</span> New conversation
-        </button>
+        <div className="sidebar-section-head">
+          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
+          {tab === "lab" && <button type="button" onClick={refreshConnection} title="Refresh models">↻</button>}
+          {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
+        </div>
 
-        <div className="section-label">CONVERSATIONS</div>
-        {conversations.length > 0 ? (
+        {tab === "lab" ? (
+          <div className="sidebar-model-list">
+            {connection.models.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={"sidebar-model" + (selectedModel === item.id ? " active" : "")}
+                onClick={() => setSelectedModel(item.id)}
+              >
+                <span className="model-dot" />
+                <span className="sidebar-model-text">
+                  <strong>{item.name}</strong>
+                  <small>{item.parameters || item.quantization || item.type}</small>
+                </span>
+                <span className={"mini-state" + (item.is_loaded ? " loaded" : "")} />
+              </button>
+            ))}
+            {!connection.models.length && (
+              <p className="sidebar-empty">{connection.connected ? "No models found." : "Model server unavailable."}</p>
+            )}
+          </div>
+        ) : (
           <div className="conversation-history">
             {conversations.map((item) => (
               <button
-                className={"conversation-item" + (item.id === activeConversationId ? " active" : "")}
                 key={item.id}
-                onClick={() => openConversation(item.id)}
                 type="button"
-                disabled={sending}
+                className={"conversation-item" + (activeConversationId === item.id ? " active" : "")}
+                onClick={() => openConversation(item.id)}
+                disabled={chatSending}
                 title={item.title}
-              >
-                <span className="conversation-icon">▤</span>
-                <span>{item.title}</span>
-              </button>
+              >{item.title}</button>
             ))}
+            {!conversations.length && <p className="sidebar-empty">No saved conversations yet.</p>}
           </div>
-        ) : (
-          <p className="empty-sidebar">Your conversations will appear here.</p>
         )}
 
-        <div className="sidebar-bottom">
-          <div className={"runtime " + (connected ? "online" : "")}>
-            <span className="status-light" />
-            <div><strong>Local runtime</strong><small>{connected ? modelCount + " model" + (modelCount === 1 ? "" : "s") + " available" : "Not connected"}</small></div>
-          </div>
-          <small className="tagline">A workspace built around your AI.</small>
+        <div className="sidebar-runtime">
+          <div className={"runtime-dot" + (connection.connected ? " online" : "")} />
+          <div><strong>{connection.connected ? "Runtime connected" : "Runtime offline"}</strong><small>{connection.api_mode === "lm_studio_native" ? "LM Studio native API" : connection.api_mode === "openai_compatible" ? "OpenAI-compatible API" : "Not connected"}</small></div>
         </div>
       </aside>
 
-      <main className="main-panel">
-        <header className="topbar">
-          <div className="breadcrumb"><span>Conversations</span><b>/</b><strong>{conversations.find((item) => item.id === activeConversationId)?.title || "New conversation"}</strong></div>
-          <div className="controls">
-            <div className={"connection " + (connected ? "connected" : "")}>
-              <span />{connected ? "Connected" : checking ? "Checking" : "Offline"}
-            </div>
-            <button className="refresh" onClick={refreshConnection} disabled={checking} title="Refresh connection" aria-label="Refresh connection">↻</button>
-            <select value={model} onChange={(event) => setModel(event.target.value)} disabled={!connected || !modelCount || sending}>
-              {modelCount === 0 && <option value="">No models available</option>}
-              {connection.models.map((item) => <option key={item.id} value={item.id}>{item.id}</option>)}
-            </select>
+      <main className="workspace-main">
+        <header className="workspace-topbar">
+          <div>
+            <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
+            <h1>{tab === "lab" ? "Model Lab" : "Chat"}</h1>
+          </div>
+          <div className="topbar-right">
+            <span className={"connection-pill" + (connection.connected ? " online" : "")}>
+              <i />{connection.connected ? "Connected" : "Disconnected"}
+            </span>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(); }} title="Refresh workspace">↻</button>
           </div>
         </header>
 
-        <section className="chat-area">
-          {messages.length === 0 ? (
-            <div className="welcome">
-              <div className="welcome-mark">◈</div>
-              <p className="eyebrow">YOUR LOCAL AI WORKSPACE</p>
-              <h1>What are we working on?</h1>
-              <p className="welcome-copy">Start a conversation with a model running on your computer.</p>
-              {!connected && (
-                <div className="connection-help">
-                  <strong>Model server not connected</strong>
-                  <p>Start the local server in LM Studio, then refresh the connection.</p>
-                  {connection.message && <small>{connection.message}</small>}
+        {tab === "lab" ? (
+          <div className="lab-page">
+            {!connection.connected && (
+              <div className="notice error">
+                <strong>LM Studio is not reachable.</strong>
+                <span>Start the Model Server in LM Studio, then refresh the workspace.</span>
+                {connection.message && <small>{connection.message}</small>}
+              </div>
+            )}
+            {connection.connected && !nativeAvailable && (
+              <div className="notice">
+                <strong>Basic compatibility mode.</strong>
+                <span>Chat and simple tests work, but model loading, detailed prompt metrics, and native reasoning streams require LM Studio's native API.</span>
+              </div>
+            )}
+
+            <section className="model-manager panel">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">MODEL MANAGEMENT</div>
+                  <h2>Local models</h2>
+                  <p>Choose a model from your LM Studio library and load it for testing.</p>
+                </div>
+                <div className="model-count">{connection.models.length} found</div>
+              </div>
+              <div className="model-manager-body">
+                <div className="model-picker-wrap">
+                  <label htmlFor="model-picker">Selected model</label>
+                  <select id="model-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
+                    <option value="">Choose a model…</option>
+                    {connection.models.map((item) => (
+                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
+                    ))}
+                  </select>
+                  {currentModel && (
+                    <div className="selected-model-details">
+                      <ModelMeta model={currentModel} />
+                      <div className="model-detail-line">
+                        <span>{currentModel.publisher || "Local model"}</span>
+                        <span>Context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
+                        <ModelStatus loaded={isLoaded} />
+                      </div>
+                      {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
+                      {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
+                      {currentModel.reasoning?.allowed_options?.length > 0 && (
+                        <span className="capability-tag">Reasoning controls available</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="model-actions">
+                  {nativeAvailable && (
+                    <div className="load-context">
+                      <label htmlFor="load-context">Context length when loading</label>
+                      <input id="load-context" type="number" min="256" max="1048576" value={loadContext} onChange={(event) => setLoadContext(event.target.value)} />
+                    </div>
+                  )}
+                  {isLoaded ? (
+                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !nativeAvailable}>
+                      {modelBusy ? "Working…" : "Unload model"}
+                    </button>
+                  ) : (
+                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !nativeAvailable}>
+                      {modelBusy ? "Loading…" : "Load model"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {currentModel?.loaded_instances?.length > 0 && (
+                <div className="loaded-config">
+                  {currentModel.loaded_instances.map((instance) => (
+                    <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
+                  ))}
                 </div>
               )}
-            </div>
-          ) : (
-            <div className="message-list">
-              {messages.map((item) => (
-                <article className={"message " + item.role} key={item.id}>
-                  <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
-                  <div className="message-body">
-                    <div className="message-heading">
-                      <div className="message-author">{item.role === "user" ? "You" : "Assistant"}</div>
-                      <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
-                    </div>
-                    <div className="message-content">{item.content || (sending && item.role === "assistant" ? "Waiting for response…" : "")}</div>
-                    {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} />}
-                  </div>
-                </article>
-              ))}
-              <div ref={bottomRef} />
-            </div>
-          )}
-        </section>
+            </section>
 
-        <form className="composer-wrap" onSubmit={sendMessage}>
-          <div className="composer">
-            <textarea
-              ref={inputRef}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  sendMessage();
-                }
-              }}
-              placeholder="Message your local AI…"
-              rows={2}
-              disabled={sending}
-            />
-            <div className="composer-footer">
-              <span>Enter to send · Shift + Enter for a new line</span>
-              <div className="composer-actions">
-                {sending
-                  ? <button className="send-button stop" type="button" onClick={() => abortRef.current?.abort()} title="Stop response">■</button>
-                  : <button className="send-button" type="submit" disabled={!draft.trim() || !connected || !model} title="Send message">↑</button>}
-              </div>
+            <div className="lab-grid">
+              <section className="test-setup panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">REPEATABLE TESTS</div>
+                    <h2>Test setup</h2>
+                    <p>Use the same prompt and settings across models for a fair comparison.</p>
+                  </div>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-picker">Prompt library</label>
+                  <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
+                    {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-name">Test name</label>
+                  <input id="test-name" value={testName} onChange={(event) => setTestName(event.target.value)} maxLength={80} />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-prompt">User prompt</label>
+                  <textarea id="test-prompt" value={testPrompt} onChange={(event) => setTestPrompt(event.target.value)} rows={6} />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="system-prompt">System prompt <span className="optional">Optional</span></label>
+                  <textarea id="system-prompt" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} placeholder="No system prompt" />
+                </div>
+
+                <div className="settings-heading">GENERATION SETTINGS</div>
+                <div className="settings-grid">
+                  <div className="form-field">
+                    <label htmlFor="temperature">Temperature</label>
+                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="max-output">Maximum output tokens</label>
+                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="reasoning-mode">Reasoning mode</label>
+                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!nativeAvailable}>
+                      <option value="auto">Automatic</option>
+                      {["off", "low", "medium", "high", "on"].filter((option) => !supportedReasoning.length || supportedReasoning.includes(option)).map((option) => (
+                        <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
+                      ))}
+                    </select>
+                    {!nativeAvailable && <small>Requires native LM Studio API.</small>}
+                  </div>
+                </div>
+
+                <div className="test-actions">
+                  <div className="save-test-controls">
+                    <input value={testCategory} onChange={(event) => setTestCategory(event.target.value)} maxLength={40} aria-label="Test category" placeholder="Category" />
+                    <button className="button secondary" type="button" onClick={saveCustomTest} disabled={!testName.trim() || !testPrompt.trim() || testSaving}>
+                      {testSaving ? "Saving…" : "Save as test"}
+                    </button>
+                  </div>
+                  <button className="button primary run-button" type="button" onClick={runTest} disabled={!runCanStart}>
+                    {running ? "Running test…" : "Run test"}
+                  </button>
+                </div>
+                {!currentModel && <p className="inline-hint">Select a local model to begin.</p>}
+                {currentModel && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
+                {statusMessage && <p className="status-message">{statusMessage}</p>}
+              </section>
+
+              <section className="test-result panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">LIVE OUTPUT</div>
+                    <h2>Test result</h2>
+                    <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
+                  </div>
+                  {running && <span className="running-indicator"><i /> Running</span>}
+                </div>
+                {runProgress && (
+                  <div className="progress-block">
+                    <div className="progress-label"><span>{runProgress.label}</span>{runProgress.progress != null ? <span>{Math.round(runProgress.progress * 100)}%</span> : null}</div>
+                    <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, (runProgress.progress || 0) * 100)) + "%" }} /></div>
+                  </div>
+                )}
+                {runError && <div className="notice error">{runError}</div>}
+                <div className="result-text">
+                  {liveResponse || (running && !liveReasoning ? "Waiting for the model…" : "") || (activeRun?.response_text || "")}
+                  {!liveResponse && !running && !activeRun && !runError && <span className="placeholder-text">Run a test to see the model's answer here.</span>}
+                </div>
+                {(liveReasoning || activeRun?.reasoning_text) && (
+                  <ReasoningPanel text={liveReasoning || activeRun?.reasoning_text} />
+                )}
+                {liveMetrics && <ResponseMetrics metrics={liveMetrics} />}
+                {activeRun && !liveMetrics && <ResponseMetrics metrics={activeRun.metrics} />}
+                {running && (
+                  <button className="button stop-button" type="button" onClick={() => runAbortRef.current?.abort()}>
+                    Stop test
+                  </button>
+                )}
+                {activeRun && (
+                  <div className="evaluation-box">
+                    <div className="settings-heading">YOUR QUALITY EVALUATION</div>
+                    <div className="rating-row">
+                      <span>Quality</span>
+                      {[1, 2, 3, 4, 5].map((value) => (
+                        <button key={value} type="button" className={feedbackRating === value ? "rating active" : "rating"} onClick={() => setFeedbackRating(value)}>{value}</button>
+                      ))}
+                      <span className="rating-caption">1 = poor · 5 = excellent</span>
+                    </div>
+                    <textarea value={feedbackNotes} onChange={(event) => setFeedbackNotes(event.target.value)} rows={2} placeholder="Notes: accuracy, instruction following, style, mistakes…" />
+                    <button className="button secondary" type="button" onClick={saveFeedback} disabled={feedbackSaving}>
+                      {feedbackSaving ? "Saving…" : "Save evaluation"}
+                    </button>
+                  </div>
+                )}
+              </section>
             </div>
+
+            <section className="run-history panel">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">SAVED RESULTS</div>
+                  <h2>Test history</h2>
+                  <p>Each run preserves its prompt, model, settings, reasoning, response, and metrics.</p>
+                </div>
+                <div className="history-actions">
+                  <span>{runs.length} runs saved</span>
+                  {compareIds.length > 0 && <button className="button secondary" type="button" onClick={() => setCompareIds([])}>Clear comparison</button>}
+                </div>
+              </div>
+              {compareIds.length > 1 && (
+                <div className="comparison-section">
+                  <div className="comparison-title">Side-by-side comparison ({compareIds.length})</div>
+                  <div className="comparison-grid">
+                    {selectedComparisons.map((run) => (
+                      <article className="comparison-card" key={run.id}>
+                        <strong>{run.model_name}</strong>
+                        <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
+                        <p>{run.response_text || "(No response text)"}</p>
+                        <ResponseMetrics metrics={run.metrics} compact />
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="run-list">
+                {runs.map((run) => (
+                  <RunCard
+                    key={run.id}
+                    run={run}
+                    active={run.id === activeRunId}
+                    comparing={compareIds.includes(run.id)}
+                    onOpen={() => {
+                      setActiveRunId(run.id);
+                      setLiveResponse("");
+                      setLiveReasoning("");
+                      setLiveMetrics(null);
+                    }}
+                    onCompare={() => toggleCompare(run.id)}
+                  />
+                ))}
+                {!runs.length && <div className="empty-state">No test runs saved yet. Run your first prompt above.</div>}
+              </div>
+              <p className="comparison-hint">Select Compare on two or more runs to compare their answers and measurements. Runs are performed one at a time to avoid competing for your system memory.</p>
+            </section>
           </div>
-          {clipboardMessage && <p className="clipboard-status">{clipboardMessage}</p>}
-          <p className="privacy-note">Your messages are sent to the model server running on your own machine. Conversations are saved locally.</p>
-        </form>
+        ) : (
+          <div className="chat-page">
+            <div className="chat-top-controls">
+              <div className="chat-model-select">
+                <label htmlFor="chat-model">Loaded model</label>
+                <select
+                  id="chat-model"
+                  value={loadedModels.some((item) => item.id === selectedModel) ? selectedModel : (loadedModels[0]?.id || "")}
+                  onChange={(event) => setSelectedModel(event.target.value)}
+                  disabled={!loadedModels.length || chatSending}
+                >
+                  {!loadedModels.length && <option value="">No loaded models</option>}
+                  {loadedModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
+                </select>
+              </div>
+              <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
+            </div>
+            <section className="chat-area">
+              {messages.length === 0 ? (
+                <div className="chat-welcome">
+                  <div className="brand-mark">◈</div>
+                  <h2>Chat with your model</h2>
+                  <p>Use the Model Lab for repeatable tests and saved comparisons.</p>
+                </div>
+              ) : (
+                <div className="chat-message-list">
+                  {messages.map((item) => (
+                    <article className={"message " + item.role} key={item.id}>
+                      <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
+                      <div className="message-body">
+                        <div className="message-heading">
+                          <div className="message-author">{item.role === "user" ? "You" : "Assistant"}</div>
+                          <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
+                        </div>
+                        <div className="message-content">{item.content}</div>
+                        <ReasoningPanel text={item.reasoning} />
+                        {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
+                      </div>
+                    </article>
+                  ))}
+                  <div ref={chatBottomRef} />
+                </div>
+              )}
+            </section>
+            {chatError && <div className="chat-error">{chatError}</div>}
+            <form className="chat-composer" onSubmit={sendChatMessage}>
+              <textarea
+                ref={chatInputRef}
+                value={chatDraft}
+                onChange={(event) => setChatDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendChatMessage();
+                  }
+                }}
+                rows={3}
+                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Model Lab first…"}
+                disabled={chatSending || !loadedModels.length}
+              />
+              <div className="composer-bottom">
+                <span>Enter to send · Shift + Enter for a new line</span>
+                {chatSending
+                  ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
+                  : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
+              </div>
+            </form>
+          </div>
+        )}
       </main>
     </div>
   );
