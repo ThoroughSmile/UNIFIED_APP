@@ -249,3 +249,34 @@ textarea { line-height: 1.6; resize: vertical; }
 .tool-call-provider { color: #878698; font-size: 9px; margin-top: 4px; }
 .tool-call-item pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #aaa9b8; font-size: 9px; line-height: 1.5; margin: 7px 0 0; }
 .tool-call-item p { color: #d49ba3; font-size: 10px; margin: 6px 0 0; }
+
+
+.conversation-search {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #30313d;
+  border-radius: 7px;
+  background: #12131a;
+  color: #e8e7f0;
+  padding: 8px 9px;
+  font-size: 11px;
+  outline: none;
+}
+.conversation-search:focus { border-color: #756bb4; }
+.conversation-search::placeholder { color: #777786; }
+.conversation-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.conversation-row .conversation-item { flex: 1; width: auto; min-width: 0; }
+.conversation-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 1px; }
+.conversation-action {
+  width: 22px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #89889a;
+  font-size: 13px;
+  line-height: 1;
+}
+.conversation-action:hover { background: #292735; color: #f0eff8; }
+.conversation-action.danger:hover { background: #42272c; color: #ffadb6; }
