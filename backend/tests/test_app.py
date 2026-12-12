@@ -282,6 +282,32 @@ class WorkspaceApiTests(unittest.TestCase):
         )
         self.assertEqual(missing.status_code, 404)
 
+    def test_custom_test_rejects_whitespace_only_names_and_prompts(self):
+        empty_name = self.client.post(
+            "/api/lab/tests",
+            json={"name": "   ", "category": "Custom", "prompt": "Valid prompt", "system_prompt": ""},
+        )
+        self.assertEqual(empty_name.status_code, 422)
+
+        empty_prompt = self.client.post(
+            "/api/lab/tests",
+            json={"name": "Valid name", "category": "Custom", "prompt": "   ", "system_prompt": ""},
+        )
+        self.assertEqual(empty_prompt.status_code, 422)
+
+        created = self.client.post(
+            "/api/lab/tests",
+            json={"name": "Editable", "category": "Custom", "prompt": "A valid prompt", "system_prompt": ""},
+        )
+        self.assertEqual(created.status_code, 201)
+        test_id = created.json()["id"]
+
+        updated = self.client.patch(
+            f"/api/lab/tests/{test_id}",
+            json={"name": "Editable", "category": "Custom", "prompt": "   ", "system_prompt": ""},
+        )
+        self.assertEqual(updated.status_code, 422)
+
     def test_builtin_tests_cannot_be_deleted(self):
         response = self.client.delete("/api/lab/tests/builtin-quick-response")
         self.assertEqual(response.status_code, 400)
