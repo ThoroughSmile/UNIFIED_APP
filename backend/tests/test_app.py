@@ -140,6 +140,29 @@ class WorkspaceApiTests(unittest.TestCase):
 
             self.assertEqual(outside.read_bytes(), b"external database must remain untouched")
 
+    def test_workspace_database_sidecars_reject_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-database-sidecar-") as folder:
+            root = Path(folder)
+            outside = root / "external-sidecar"
+            outside.write_bytes(b"external sidecar must remain untouched")
+            database_path = root / "workspace.sqlite3"
+            linked_sidecars = [Path(f"{database_path}{suffix}") for suffix in ("-wal", "-shm", "-journal")]
+            try:
+                for sidecar in linked_sidecars:
+                    sidecar.symlink_to(outside)
+            except OSError as exc:
+                for sidecar in linked_sidecars:
+                    sidecar.unlink(missing_ok=True)
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+
+            with patch.object(workspace_module, "DATABASE_PATH", database_path):
+                with self.assertRaisesRegex(RuntimeError, "database sidecar"):
+                    with workspace_module.db_connection():
+                        pass
+            self.assertEqual(outside.read_bytes(), b"external sidecar must remain untouched")
+
     def test_existing_conversations_survive_schema_migration(self):
         response = self.client.get("/api/conversations/old-conversation")
         self.assertEqual(response.status_code, 200)
