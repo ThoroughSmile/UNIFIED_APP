@@ -22,6 +22,38 @@ async function apiJson(url, options = {}) {
   return response.status === 204 ? null : response.json();
 }
 
+const DEFAULT_MODEL_LOAD_SETTINGS = {
+  context_length: 10240,
+  eval_batch_size: null,
+  flash_attention: null,
+  offload_kv_cache_to_gpu: null,
+  num_experts: null,
+};
+
+const DEFAULT_MODEL_GENERATION_SETTINGS = {
+  system_prompt: "",
+  temperature: 0.7,
+  top_p: 1,
+  top_k: null,
+  min_p: null,
+  repeat_penalty: 1,
+  max_output_tokens: 512,
+  reasoning: "auto",
+};
+
+function makeModelProfile(model, savedProfile) {
+  return {
+    model_key: model?.id || savedProfile?.model_key || "",
+    display_name: model?.name || savedProfile?.display_name || savedProfile?.model_key || "",
+    load_settings: { ...DEFAULT_MODEL_LOAD_SETTINGS, ...(savedProfile?.load_settings || {}) },
+    generation_settings: { ...DEFAULT_MODEL_GENERATION_SETTINGS, ...(savedProfile?.generation_settings || {}) },
+  };
+}
+
+function optionalNumber(value) {
+  return value === "" || value == null ? null : Number(value);
+}
+
 function formatDuration(milliseconds) {
   if (milliseconds == null || !Number.isFinite(milliseconds)) return "—";
   if (milliseconds < 1000) return Math.round(milliseconds) + " ms";
@@ -211,6 +243,9 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
+  const [modelProfiles, setModelProfiles] = useState({});
+  const [profileDraft, setProfileDraft] = useState(null);
+  const [profileSaving, setProfileSaving] = useState(false);
   const [lastLoadInfo, setLastLoadInfo] = useState(null);
   const [tests, setTests] = useState([]);
   const [runs, setRuns] = useState([]);
@@ -274,6 +309,18 @@ export default function App() {
     }
   }, []);
 
+  const refreshModelProfiles = useCallback(async () => {
+    try {
+      const data = await apiJson("/api/models/settings");
+      const profiles = Object.fromEntries((data.profiles || []).map((profile) => [profile.model_key, profile]));
+      setModelProfiles(profiles);
+      return profiles;
+    } catch (error) {
+      setStatusMessage("Could not load model settings: " + error.message);
+      return {};
+    }
+  }, []);
+
   const refreshLabData = useCallback(async () => {
     try {
       const [testData, runData] = await Promise.all([
@@ -320,8 +367,9 @@ export default function App() {
   useEffect(() => {
     refreshConnection();
     refreshLabData();
+    refreshModelProfiles();
     refreshConversations();
-  }, [refreshConnection, refreshLabData, refreshConversations]);
+  }, [refreshConnection, refreshLabData, refreshModelProfiles, refreshConversations]);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -369,11 +417,25 @@ export default function App() {
   const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
 
   useEffect(() => {
-    const maxContext = currentModel?.max_context_length;
-    if (maxContext && Number(loadContext) > maxContext) {
-      setLoadContext(String(maxContext));
+    if (!currentModel) {
+      setProfileDraft(null);
+      return;
     }
-  }, [currentModel?.id, currentModel?.max_context_length]);
+    const profile = makeModelProfile(currentModel, modelProfiles[currentModel.id]);
+    const maxContext = currentModel.max_context_length;
+    if (maxContext && profile.load_settings.context_length > maxContext) {
+      profile.load_settings.context_length = maxContext;
+    }
+    setProfileDraft(profile);
+    setLoadContext(String(profile.load_settings.context_length));
+    setTemperature(String(profile.generation_settings.temperature));
+    setTopP(String(profile.generation_settings.top_p));
+    setTopK(profile.generation_settings.top_k == null ? "" : String(profile.generation_settings.top_k));
+    setMinP(profile.generation_settings.min_p == null ? "" : String(profile.generation_settings.min_p));
+    setRepeatPenalty(String(profile.generation_settings.repeat_penalty));
+    setMaxOutputTokens(String(profile.generation_settings.max_output_tokens));
+    setReasoning(profile.generation_settings.reasoning || "auto");
+  }, [currentModel?.id, modelProfiles]);
 
   useEffect(() => {
     if (activeRun) {
@@ -382,17 +444,93 @@ export default function App() {
     }
   }, [activeRunId, runs]);
 
+  function updateProfileSetting(section, key, value) {
+    setProfileDraft((current) => current ? ({
+      ...current,
+      [section]: { ...current[section], [key]: value },
+    }) : current);
+  }
+
+  async function saveModelProfile() {
+    if (!profileDraft || !currentModel || profileSaving) return;
+    setProfileSaving(true);
+    setStatusMessage("");
+    const load = profileDraft.load_settings;
+    const generation = profileDraft.generation_settings;
+    const payload = {
+      model_key: currentModel.id,
+      display_name: currentModel.name,
+      load_settings: {
+        context_length: Number(load.context_length || 10240),
+        eval_batch_size: optionalNumber(load.eval_batch_size),
+        flash_attention: load.flash_attention,
+        offload_kv_cache_to_gpu: load.offload_kv_cache_to_gpu,
+        num_experts: optionalNumber(load.num_experts),
+      },
+      generation_settings: {
+        system_prompt: generation.system_prompt || "",
+        temperature: Number(generation.temperature),
+        top_p: Number(generation.top_p),
+        top_k: optionalNumber(generation.top_k),
+        min_p: optionalNumber(generation.min_p),
+        repeat_penalty: Number(generation.repeat_penalty),
+        max_output_tokens: Number(generation.max_output_tokens),
+        reasoning: generation.reasoning || "auto",
+      },
+    };
+    try {
+      const saved = await apiJson("/api/models/settings", { method: "PUT", body: JSON.stringify(payload) });
+      setModelProfiles((current) => ({ ...current, [saved.model_key]: saved }));
+      setProfileDraft(makeModelProfile(currentModel, saved));
+      setLoadContext(String(saved.load_settings.context_length));
+      setTemperature(String(saved.generation_settings.temperature));
+      setTopP(String(saved.generation_settings.top_p));
+      setTopK(saved.generation_settings.top_k == null ? "" : String(saved.generation_settings.top_k));
+      setMinP(saved.generation_settings.min_p == null ? "" : String(saved.generation_settings.min_p));
+      setRepeatPenalty(String(saved.generation_settings.repeat_penalty));
+      setMaxOutputTokens(String(saved.generation_settings.max_output_tokens));
+      setReasoning(saved.generation_settings.reasoning || "auto");
+      setStatusMessage("Settings saved for " + saved.display_name + ".");
+    } catch (error) {
+      setStatusMessage("Could not save model settings: " + error.message);
+    } finally {
+      setProfileSaving(false);
+    }
+  }
+
+  async function resetModelProfile() {
+    if (!currentModel || profileSaving) return;
+    setProfileSaving(true);
+    setStatusMessage("");
+    try {
+      await apiJson("/api/models/settings/reset", { method: "POST", body: JSON.stringify({ model_key: currentModel.id }) });
+      setModelProfiles((current) => { const next = { ...current }; delete next[currentModel.id]; return next; });
+      const defaults = makeModelProfile(currentModel, null);
+      setProfileDraft(defaults);
+      setLoadContext(String(defaults.load_settings.context_length));
+      setTemperature("0.7"); setTopP("1"); setTopK(""); setMinP("");
+      setRepeatPenalty("1"); setMaxOutputTokens("512"); setReasoning("auto");
+      setStatusMessage("Saved settings reset to Workspace defaults.");
+    } catch (error) {
+      setStatusMessage("Could not reset model settings: " + error.message);
+    } finally {
+      setProfileSaving(false);
+    }
+  }
+
   async function loadSelectedModel() {
     if (!currentModel || modelBusy) return;
     setModelBusy(true);
     setStatusMessage("");
     try {
+      const load = profileDraft?.load_settings || DEFAULT_MODEL_LOAD_SETTINGS;
+      const loadPayload = { model: currentModel.id, context_length: Number(load.context_length || loadContext || 10240) };
+      for (const key of ["eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu", "num_experts"]) {
+        if (load[key] !== null && load[key] !== undefined && load[key] !== "") loadPayload[key] = load[key];
+      }
       const loadResult = await apiJson("/api/models/load", {
         method: "POST",
-        body: JSON.stringify({
-          model: currentModel.id,
-          context_length: loadContext ? Number(loadContext) : undefined,
-        }),
+        body: JSON.stringify(loadPayload),
       });
       setLastLoadInfo({
         model_id: currentModel.id,
@@ -783,6 +921,7 @@ export default function App() {
           model: chatModel,
           conversation_id: targetConversationId,
           messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
+          settings: modelProfiles[chatModel]?.generation_settings || DEFAULT_MODEL_GENERATION_SETTINGS,
         }),
         signal: controller.signal,
       });
