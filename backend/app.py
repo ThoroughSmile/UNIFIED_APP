@@ -1540,11 +1540,23 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
             generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
 
+        completion_details = usage.get("completion_tokens_details")
+        if not isinstance(completion_details, dict):
+            completion_details = {}
+        reasoning_output_tokens = usage.get("reasoning_output_tokens")
+        if reasoning_output_tokens is None:
+            reasoning_output_tokens = completion_details.get("reasoning_tokens")
+
         metrics = {
             "input_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_output_tokens": completion_tokens,
-            "reasoning_output_tokens": usage.get("reasoning_output_tokens"),
+            "reasoning_output_tokens": reasoning_output_tokens,
+            "visible_output_tokens": (
+                max(0, completion_tokens - reasoning_output_tokens)
+                if isinstance(completion_tokens, int) and isinstance(reasoning_output_tokens, int)
+                else None
+            ),
             "prompt_processing_ms": round(prompt_ms, 1) if prompt_ms is not None else None,
             "time_to_first_token_ms": time_to_first_ms,
             "generation_duration_ms": generation_ms,
