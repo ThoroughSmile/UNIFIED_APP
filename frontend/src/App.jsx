@@ -521,6 +521,78 @@ export default function App() {
     }
   }
 
+  function captureLoadedLoadSettings() {
+    if (!currentModel || !profileDraft) return;
+    const instance = currentModel.loaded_instances?.find((item) => item.config);
+    const config = instance?.config || {};
+    const nextLoad = { ...profileDraft.load_settings };
+    for (const key of ["context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu", "num_experts"]) {
+      if (Object.prototype.hasOwnProperty.call(config, key) && config[key] != null) {
+        nextLoad[key] = config[key];
+      }
+    }
+    if (!Object.keys(config).some((key) => ["context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu", "num_experts"].includes(key))) {
+      setStatusMessage("The runtime did not expose the active load configuration for this model.");
+      return;
+    }
+    setProfileDraft((current) => current ? ({ ...current, load_settings: nextLoad }) : current);
+    if (nextLoad.context_length != null) setLoadContext(String(nextLoad.context_length));
+    setStatusMessage("Copied the active load configuration into the profile draft. Save model settings to keep it.");
+  }
+
+  function exportModelProfile() {
+    if (!profileDraft || !currentModel) return;
+    const exported = {
+      format: "local-ai-workspace-model-profile",
+      format_version: 1,
+      exported_at: new Date().toISOString(),
+      display_name: currentModel.name,
+      load_settings: profileDraft.load_settings,
+      generation_settings: profileDraft.generation_settings,
+    };
+    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = currentModel.id.replace(/[^a-z0-9._-]+/gi, "_") + ".workspace-model-profile.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setStatusMessage("Model profile exported.");
+  }
+
+  async function importModelProfile(event) {
+    const file = event.target.files?.[0];
+    if (!file || !currentModel) return;
+    try {
+      const imported = JSON.parse(await file.text());
+      if (!imported || typeof imported !== "object"
+        || !imported.load_settings || !imported.generation_settings) {
+        throw new Error("This file is not a Workspace model profile export.");
+      }
+      const profile = makeModelProfile(currentModel, {
+        display_name: currentModel.name,
+        load_settings: imported.load_settings,
+        generation_settings: imported.generation_settings,
+      });
+      setProfileDraft(profile);
+      setLoadContext(String(profile.load_settings.context_length));
+      setTemperature(String(profile.generation_settings.temperature));
+      setTopP(String(profile.generation_settings.top_p));
+      setTopK(profile.generation_settings.top_k == null ? "" : String(profile.generation_settings.top_k));
+      setMinP(profile.generation_settings.min_p == null ? "" : String(profile.generation_settings.min_p));
+      setRepeatPenalty(String(profile.generation_settings.repeat_penalty));
+      setMaxOutputTokens(String(profile.generation_settings.max_output_tokens));
+      setReasoning(profile.generation_settings.reasoning || "auto");
+      setStatusMessage("Imported settings into the draft for " + currentModel.name + ". Save to store this profile.");
+    } catch (error) {
+      setStatusMessage("Could not import model profile: " + error.message);
+    } finally {
+      event.target.value = "";
+    }
+  }
+
   async function loadSelectedModel() {
     if (!currentModel || modelBusy) return;
     setModelBusy(true);
@@ -1188,6 +1260,11 @@ export default function App() {
                         </button>
                       )}
                       {!nativeAvailable && <span>Load/unload controls require the runtime's native API.</span>}
+                      {isLoaded && (
+                        <button className="button secondary" type="button" onClick={captureLoadedLoadSettings}>
+                          Copy active load settings
+                        </button>
+                      )}
                     </div>
                     <p className="inline-hint">The current profile draft is used when loading. Save model settings to keep those values after closing Workspace.</p>
                   </>
@@ -1314,6 +1391,9 @@ export default function App() {
                       <button className="button secondary" type="button" onClick={resetModelProfile} disabled={profileSaving || !modelProfiles[currentModel.id]}>
                         Reset to defaults
                       </button>
+                      <button className="button secondary" type="button" onClick={exportModelProfile}>Export profile</button>
+                      <label className="button secondary import-profile-button" htmlFor="import-model-profile">Import profile</label>
+                      <input id="import-model-profile" className="profile-file-input" type="file" accept=".json,application/json" onChange={importModelProfile} />
                     </div>
                   </>
                 ) : (
