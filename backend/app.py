@@ -85,7 +85,16 @@ def utc_now() -> str:
 
 @contextmanager
 def db_connection():
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        database_directory_info = DATABASE_PATH.parent.lstat()
+    except FileNotFoundError:
+        DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        database_directory_info = DATABASE_PATH.parent.lstat()
+    if (
+        stat.S_ISLNK(database_directory_info.st_mode)
+        or not stat.S_ISDIR(database_directory_info.st_mode)
+    ):
+        raise RuntimeError("Workspace database directory must be a real directory, not a symbolic link.")
     for candidate in (
         DATABASE_PATH,
         Path(f"{DATABASE_PATH}-wal"),
