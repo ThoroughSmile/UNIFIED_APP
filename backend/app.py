@@ -774,7 +774,7 @@ async def load_model(request: ModelLoadRequest) -> dict:
             detail="Model loading requires LM Studio's native API. The compatible chat API can still be used for loaded models.",
         )
     payload = {"model": request.model, "echo_load_config": True}
-    for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
+    for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu", "num_experts"):
         value = getattr(request, key)
         if value is not None:
             payload[key] = value
