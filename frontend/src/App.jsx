@@ -126,7 +126,7 @@ function ToolCallsPanel({ toolCalls }) {
             <div className="tool-call-heading">
               <strong>{call.tool}</strong>
               <span className={"tool-call-status " + (call.status || "running")}>
-                {call.status === "complete" ? "Completed" : call.status === "failed" ? "Failed" : "Running"}
+                {call.status === "complete" ? "Completed" : call.status === "failed" ? "Failed" : call.status === "interrupted" ? "Interrupted" : "Running"}
               </span>
             </div>
             {call.provider_info?.plugin_id && <div className="tool-call-provider">{call.provider_info.plugin_id}</div>}
@@ -823,6 +823,12 @@ export default function App() {
       }
       if (buffer.trim()) processBlock(buffer);
     } catch (error) {
+      if (toolCalls.length) {
+        toolCalls = toolCalls.map((call) => call.status === "running"
+          ? { ...call, status: "interrupted", reason: call.reason || "The response ended before this tool call returned." }
+          : call);
+        updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
+      }
       if (error.name !== "AbortError") setChatError(error.message);
     } finally {
       if (targetConversationId && (answer || thought || toolCalls.length)) {
