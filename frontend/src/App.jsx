@@ -467,8 +467,10 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(text);
       setChatError("Copied to clipboard.");
+      setStatusMessage("Copied to clipboard.");
     } catch {
       setChatError("Clipboard access was blocked by the browser.");
+      setStatusMessage("Clipboard access was blocked by the browser.");
     }
   }
 
@@ -784,7 +786,7 @@ export default function App() {
                     <label htmlFor="reasoning-mode">Reasoning mode</label>
                     <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!nativeAvailable}>
                       <option value="auto">Automatic</option>
-                      {["off", "low", "medium", "high", "on"].filter((option) => !supportedReasoning.length || supportedReasoning.includes(option)).map((option) => (
+                      {supportedReasoning.map((option) => (
                         <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
                       ))}
                     </select>
@@ -815,6 +817,9 @@ export default function App() {
                     <h2>Test result</h2>
                     <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
                   </div>
+                  {(liveResponse || activeRun?.response_text) && (
+                    <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
+                  )}
                   {running && <span className="running-indicator"><i /> Running</span>}
                 </div>
                 {runProgress && (
@@ -882,6 +887,7 @@ export default function App() {
                           Temp {run.settings?.temperature ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning || "Automatic"}
                         </div>
                         <p>{run.response_text || "(No response text)"}</p>
+                        <ReasoningPanel text={run.reasoning_text} />
                         <ResponseMetrics metrics={run.metrics} compact />
                       </article>
                     ))}
