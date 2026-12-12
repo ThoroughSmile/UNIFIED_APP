@@ -253,6 +253,9 @@ class WorkspaceApiTests(unittest.TestCase):
                 yield "data: " + json.dumps(event)
 
         class FakeAsyncClient:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
             async def __aenter__(self):
                 return self
 
