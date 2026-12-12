@@ -825,7 +825,7 @@ export default function App() {
     } catch (error) {
       if (error.name !== "AbortError") setChatError(error.message);
     } finally {
-      if (targetConversationId && (answer || thought)) {
+      if (targetConversationId && (answer || thought || toolCalls.length)) {
         try {
           await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
             method: "POST",
