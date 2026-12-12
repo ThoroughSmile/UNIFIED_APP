@@ -270,6 +270,18 @@ def initialize_database() -> None:
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_lab_runs_created ON lab_runs(created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_lab_runs_test ON lab_runs(test_id)")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS model_settings (
+                model_key TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                load_settings_json TEXT NOT NULL,
+                generation_settings_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         now = utc_now()
         for test in DEFAULT_TESTS:
             connection.execute(
@@ -560,10 +572,41 @@ class ChatMessage(BaseModel):
     content: str = Field(min_length=1)
 
 
+class ModelGenerationSettings(BaseModel):
+    system_prompt: str = ""
+    temperature: float = Field(default=0.7, ge=0, le=1.0)
+    top_p: float = Field(default=1.0, ge=0, le=1.0)
+    top_k: int | None = Field(default=None, ge=1, le=1000)
+    min_p: float | None = Field(default=None, ge=0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
+    max_output_tokens: int = Field(default=512, ge=1, le=32768)
+    reasoning: Literal["auto", "off", "low", "medium", "high", "on"] = "auto"
+
+
+class ModelLoadSettings(BaseModel):
+    context_length: int = Field(default=10240, ge=256, le=1048576)
+    eval_batch_size: int | None = Field(default=None, ge=1, le=8192)
+    flash_attention: bool | None = None
+    offload_kv_cache_to_gpu: bool | None = None
+    num_experts: int | None = Field(default=None, ge=1, le=4096)
+
+
+class ModelSettingsRequest(BaseModel):
+    model_key: str = Field(min_length=1, max_length=300)
+    display_name: str = Field(default="", max_length=200)
+    load_settings: ModelLoadSettings = Field(default_factory=ModelLoadSettings)
+    generation_settings: ModelGenerationSettings = Field(default_factory=ModelGenerationSettings)
+
+
+class ModelSettingsResetRequest(BaseModel):
+    model_key: str = Field(min_length=1, max_length=300)
+
+
 class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[ChatMessage] = Field(min_length=1)
     conversation_id: str | None = None
+    settings: ModelGenerationSettings = Field(default_factory=ModelGenerationSettings)
 
 
 class ConversationCreate(BaseModel):
@@ -611,6 +654,7 @@ class ModelLoadRequest(BaseModel):
     eval_batch_size: int | None = Field(default=None, ge=1, le=8192)
     flash_attention: bool | None = None
     offload_kv_cache_to_gpu: bool | None = None
+    num_experts: int | None = Field(default=None, ge=1, le=4096)
 
 
 class ModelUnloadRequest(BaseModel):
@@ -634,7 +678,89 @@ async def status() -> dict:
 
 @app.get("/api/models")
 async def list_models() -> dict:
-    return await get_runtime_snapshot()
+    snapshot = await get_runtime_snapshot()
+    snapshot["model_profiles"] = list_model_profiles()
+    return snapshot
+
+
+def list_model_profiles() -> list[dict]:
+    with db_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT model_key, display_name, load_settings_json, generation_settings_json,
+                   created_at, updated_at
+            FROM model_settings ORDER BY lower(display_name), model_key
+            """
+        ).fetchall()
+    return [
+        {
+            "model_key": row["model_key"],
+            "display_name": row["display_name"],
+            "load_settings": decode_json(row["load_settings_json"], {}),
+            "generation_settings": decode_json(row["generation_settings_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
+@app.get("/api/models/settings")
+def get_model_settings() -> dict:
+    return {"profiles": list_model_profiles()}
+
+
+@app.put("/api/models/settings")
+def save_model_settings(request: ModelSettingsRequest) -> dict:
+    model_key = request.model_key.strip()
+    if not model_key:
+        raise HTTPException(status_code=422, detail="Model key cannot be empty.")
+    display_name = request.display_name.strip() or model_key
+    load_settings = request.load_settings.model_dump()
+    generation_settings = request.generation_settings.model_dump()
+    now = utc_now()
+    with db_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO model_settings
+                (model_key, display_name, load_settings_json, generation_settings_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(model_key) DO UPDATE SET
+                display_name = excluded.display_name,
+                load_settings_json = excluded.load_settings_json,
+                generation_settings_json = excluded.generation_settings_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                model_key, display_name, json.dumps(load_settings),
+                json.dumps(generation_settings), now, now,
+            ),
+        )
+        row = connection.execute(
+            """
+            SELECT model_key, display_name, load_settings_json, generation_settings_json,
+                   created_at, updated_at
+            FROM model_settings WHERE model_key = ?
+            """,
+            (model_key,),
+        ).fetchone()
+    return {
+        "model_key": row["model_key"],
+        "display_name": row["display_name"],
+        "load_settings": decode_json(row["load_settings_json"], {}),
+        "generation_settings": decode_json(row["generation_settings_json"], {}),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.post("/api/models/settings/reset")
+def reset_model_settings(request: ModelSettingsResetRequest) -> dict:
+    with db_connection() as connection:
+        result = connection.execute(
+            "DELETE FROM model_settings WHERE model_key = ?", (request.model_key.strip(),)
+        )
+    return {"success": True, "removed": result.rowcount > 0, "model_key": request.model_key}
 
 
 @app.post("/api/models/load")
@@ -1271,6 +1397,17 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         error_message = None
         native_response_id = None
         integration_ids = snapshot.get("integrations") or []
+        chat_settings = request.settings
+        unsupported_settings = []
+        if snapshot["api_mode"] == "openai_compatible":
+            if chat_settings.top_k is not None:
+                unsupported_settings.append("top_k")
+            if chat_settings.min_p is not None:
+                unsupported_settings.append("min_p")
+            if chat_settings.repeat_penalty != 1.0:
+                unsupported_settings.append("repeat_penalty")
+            if chat_settings.reasoning != "auto":
+                unsupported_settings.append("reasoning")
 
         if snapshot["api_mode"] == "lm_studio_native":
             state = get_native_chat_state(request.conversation_id)
@@ -1282,7 +1419,19 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 "input": native_input,
                 "stream": True,
                 "store": True,
+                "temperature": chat_settings.temperature,
+                "top_p": chat_settings.top_p,
+                "repeat_penalty": chat_settings.repeat_penalty,
+                "max_output_tokens": chat_settings.max_output_tokens,
             }
+            if chat_settings.system_prompt.strip():
+                body["system_prompt"] = chat_settings.system_prompt
+            if chat_settings.top_k is not None:
+                body["top_k"] = chat_settings.top_k
+            if chat_settings.min_p is not None:
+                body["min_p"] = chat_settings.min_p
+            if chat_settings.reasoning != "auto":
+                body["reasoning"] = chat_settings.reasoning
             if continuing:
                 body["previous_response_id"] = state["response_id"]
             if integration_ids:
@@ -1460,11 +1609,17 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 error_message = f"LM Studio request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
         else:
+            chat_messages = [message.model_dump() for message in request.messages]
+            if chat_settings.system_prompt.strip():
+                chat_messages.insert(0, {"role": "system", "content": chat_settings.system_prompt})
             body = {
                 "model": request.model,
-                "messages": [message.model_dump() for message in request.messages],
+                "messages": chat_messages,
                 "stream": True,
                 "stream_options": {"include_usage": True},
+                "temperature": chat_settings.temperature,
+                "top_p": chat_settings.top_p,
+                "max_tokens": chat_settings.max_output_tokens,
             }
             try:
                 async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
@@ -1566,6 +1721,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "runtime_api": snapshot["api_mode"],
             "integrations_available": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
             "tool_calls": tool_calls,
+            "unsupported_settings": unsupported_settings,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
         }
         yield make_event({"type": "metrics", "metrics": metrics})
