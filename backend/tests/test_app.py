@@ -183,6 +183,56 @@ class WorkspaceApiTests(unittest.TestCase):
         deleted = self.client.delete(f"/api/lab/tests/{test_id}")
         self.assertEqual(deleted.status_code, 200)
 
+    def test_custom_test_can_be_edited_but_builtin_tests_are_read_only(self):
+        created = self.client.post(
+            "/api/lab/tests",
+            json={
+                "name": "Original prompt",
+                "category": "Custom",
+                "prompt": "Original prompt text",
+                "system_prompt": "Original system",
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        test_id = created.json()["id"]
+
+        updated = self.client.patch(
+            f"/api/lab/tests/{test_id}",
+            json={
+                "name": "  Revised prompt  ",
+                "category": "Coding",
+                "prompt": "Revised prompt text",
+                "system_prompt": "Revised system",
+            },
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()["name"], "Revised prompt")
+        self.assertEqual(updated.json()["category"], "Coding")
+        self.assertEqual(updated.json()["prompt"], "Revised prompt text")
+        self.assertEqual(updated.json()["system_prompt"], "Revised system")
+
+        builtin = self.client.patch(
+            "/api/lab/tests/builtin-quick-response",
+            json={
+                "name": "Changed built in",
+                "category": "Custom",
+                "prompt": "Changed",
+                "system_prompt": "",
+            },
+        )
+        self.assertEqual(builtin.status_code, 400)
+
+        missing = self.client.patch(
+            "/api/lab/tests/not-a-real-id",
+            json={
+                "name": "Missing",
+                "category": "Custom",
+                "prompt": "Prompt",
+                "system_prompt": "",
+            },
+        )
+        self.assertEqual(missing.status_code, 404)
+
     def test_builtin_tests_cannot_be_deleted(self):
         response = self.client.delete("/api/lab/tests/builtin-quick-response")
         self.assertEqual(response.status_code, 400)
