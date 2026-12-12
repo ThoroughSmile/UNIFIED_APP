@@ -575,6 +575,77 @@ class WorkspaceApiTests(unittest.TestCase):
             self.assertEqual(state["model_id"], "test/model")
             self.assertEqual(state["message_count"], 2)
 
+    def test_openai_compatible_chat_preserves_reasoning_and_nested_usage_metrics(self):
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "openai_compatible",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/v1/chat/completions":
+                return httpx.Response(404, text="unexpected endpoint")
+            chunks = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"reasoning": "First reasoning fragment. "}}]},
+                {"choices": [{"delta": {"reasoning_content": "Second reasoning fragment."}}]},
+                {"choices": [{"delta": {"content": "Visible answer."}}]},
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 11,
+                        "completion_tokens": 7,
+                        "total_tokens": 18,
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                    },
+                },
+            ]
+            stream = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+            stream += "data: [DONE]\n\n"
+            return httpx.Response(
+                200,
+                content=stream,
+                headers={"content-type": "text/event-stream"},
+            )
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "messages": [{"role": "user", "content": "Explain your answer."}],
+            })
+
+        self.assertEqual(response.status_code, 200)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        reasoning = "".join(
+            event["content"] for event in events if event.get("type") == "reasoning"
+        )
+        answer = "".join(
+            event["content"] for event in events if event.get("type") == "delta"
+        )
+        self.assertEqual(reasoning, "First reasoning fragment. Second reasoning fragment.")
+        self.assertEqual(answer, "Visible answer.")
+
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["input_tokens"], 11)
+        self.assertEqual(metrics["completion_tokens"], 7)
+        self.assertEqual(metrics["reasoning_output_tokens"], 3)
+        self.assertEqual(metrics["visible_output_tokens"], 4)
+        self.assertTrue(metrics["usage_available"])
+
     def test_native_chat_continues_previous_response_for_same_model(self):
         created = self.client.post("/api/conversations", json={"title": "Continuation test"})
         conversation_id = created.json()["id"]
