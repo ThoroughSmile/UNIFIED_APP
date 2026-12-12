@@ -281,3 +281,100 @@ textarea { line-height: 1.6; resize: vertical; }
 }
 .conversation-action:hover { background: #292735; color: #f0eff8; }
 .conversation-action.danger:hover { background: #42272c; color: #ffadb6; }
+
+
+/* Dedicated model library and persistent profile controls. */
+.models-page {
+  width: min(1600px, 100%);
+  margin: 0 auto;
+  padding: 22px 26px 42px;
+  display: grid;
+  gap: 17px;
+}
+.models-intro {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 18px;
+}
+.models-intro h2 {
+  margin: 6px 0 5px;
+  color: #f0eff7;
+  font-size: 18px;
+  font-weight: 620;
+}
+.models-intro p {
+  margin: 0;
+  color: #8e8d9b;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.models-count {
+  flex: 0 0 auto;
+  color: #92909f;
+  font-size: 10px;
+}
+.models-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, .72fr) minmax(0, 1.5fr);
+  align-items: start;
+  gap: 17px;
+}
+.models-inventory, .model-profile-panel { min-width: 0; }
+.models-inventory .model-meta { margin: 12px 0 8px; }
+.models-inventory .model-detail-line { margin-top: 12px; }
+.model-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+}
+.model-settings-grid .form-field { margin-bottom: 8px; }
+.model-settings-grid .form-field small,
+.model-profile-panel .form-field small {
+  color: #777786;
+  font-size: 9px;
+  line-height: 1.4;
+}
+.models-settings-section {
+  border-top: 1px solid #2c2d37;
+  margin-top: 16px;
+  padding-top: 4px;
+}
+.model-profile-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.model-support-note { margin-top: 10px; }
+.models-runtime-panel { min-width: 0; }
+.models-runtime-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px 13px;
+  min-height: 40px;
+  border-top: 1px solid #2b2c35;
+  padding-top: 12px;
+  color: #92909f;
+  font-size: 10px;
+}
+.models-runtime-line strong { color: #d8d6e3; font-weight: 600; }
+.models-runtime-line .runtime-dot { display: inline-block; }
+.lab-model-shortcut { margin-bottom: 17px; }
+.lab-model-shortcut .section-heading { align-items: center; margin-bottom: 8px; }
+.lab-model-shortcut .model-detail-line { margin-top: 0; }
+
+@media (max-width: 1050px) {
+  .models-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .models-page { padding: 13px 11px 28px; }
+  .models-intro { align-items: flex-start; flex-direction: column; gap: 7px; }
+  .model-settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .models-runtime-line { align-items: flex-start; flex-direction: column; gap: 5px; }
+  .model-profile-actions { justify-content: stretch; }
+  .model-profile-actions .button { flex: 1; }
+  .lab-model-shortcut .section-heading { align-items: flex-start; flex-direction: column; }
+}
