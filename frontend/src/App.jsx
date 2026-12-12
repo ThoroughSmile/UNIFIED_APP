@@ -168,19 +168,6 @@ export default function App() {
     }
   }
 
-  async function pasteText() {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        setDraft((current) => current + text);
-        inputRef.current?.focus();
-        setClipboardMessage("Pasted from clipboard.");
-      }
-    } catch {
-      setClipboardMessage("Clipboard paste was blocked. You can still use Ctrl+V in the message box.");
-    }
-  }
-
   function updateAssistant(id, changes) {
     setMessages((current) => current.map((item) =>
       item.id === id ? { ...item, ...changes } : item
@@ -422,7 +409,6 @@ export default function App() {
             <div className="composer-footer">
               <span>Enter to send · Shift + Enter for a new line</span>
               <div className="composer-actions">
-                <button className="paste-button" type="button" onClick={pasteText} disabled={sending} title="Paste from clipboard">Paste</button>
                 {sending
                   ? <button className="send-button stop" type="button" onClick={() => abortRef.current?.abort()} title="Stop response">■</button>
                   : <button className="send-button" type="submit" disabled={!draft.trim() || !connected || !model} title="Send message">↑</button>}
