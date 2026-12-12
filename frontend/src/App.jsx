@@ -409,7 +409,7 @@ export default function App() {
           model: currentModel.id,
           prompt: testPrompt,
           system_prompt: systemPrompt,
-          model_load_metrics: lastLoadInfo?.model_id === currentModel.id ? lastLoadInfo.resource_metrics : null,
+          model_load_metrics: lastLoadInfo?.model_id === currentModel.id ? lastLoadInfo : null,
           temperature: Number(temperature),
           top_p: Number(topP),
           top_k: topK.trim() ? Number(topK) : null,
@@ -485,7 +485,7 @@ export default function App() {
     if (!run) return;
     setSelectedModel(run.model_key);
     setTestName(run.test_name || "Restored test");
-    setTestCategory("Restored");
+    setTestCategory(tests.find((test) => test.id === run.test_id)?.category || "Restored");
     setTestPrompt(run.prompt || "");
     setSystemPrompt(run.system_prompt || "");
     setSelectedTestId(run.test_id || "");
@@ -497,6 +497,9 @@ export default function App() {
     setRepeatPenalty(String(run.settings?.repeat_penalty ?? 1));
     setMaxOutputTokens(String(run.settings?.max_output_tokens ?? 512));
     setReasoning(run.settings?.reasoning_requested || "auto");
+    setLastLoadInfo(run.settings?.model_load_metrics
+      ? { ...run.settings.model_load_metrics, model_id: run.model_key }
+      : null);
     setActiveRunId("");
     setLiveResponse("");
     setLiveReasoning("");
@@ -1006,9 +1009,11 @@ export default function App() {
                         <div className="comparison-settings">
                           {run.settings?.model_parameters || "—"} · {run.settings?.model_quantization || "Unspecified"} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
                           Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}<br />
-                          Model load: {run.settings?.model_load_metrics?.system_ram_increase_gb == null
+                          Model load: {run.settings?.model_load_metrics?.load_time_seconds == null
                             ? "Not measured in workspace"
-                            : (run.settings.model_load_metrics.system_ram_increase_gb >= 0 ? "+" : "") + run.settings.model_load_metrics.system_ram_increase_gb.toFixed(2) + " GB RAM"}
+                            : run.settings.model_load_metrics.load_time_seconds.toFixed(2) + " s"} · RAM change: {run.settings?.model_load_metrics?.resource_metrics?.system_ram_increase_gb == null
+                            ? "—"
+                            : (run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"}
                         </div>
                         <p>{run.response_text || "(No response text)"}</p>
                         <ReasoningPanel text={run.reasoning_text} />
