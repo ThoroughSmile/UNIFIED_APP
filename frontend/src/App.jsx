@@ -112,6 +112,33 @@ function ReasoningPanel({ text }) {
   );
 }
 
+function ToolCallsPanel({ toolCalls }) {
+  if (!toolCalls?.length) return null;
+  const completed = toolCalls.filter((call) => call.status === "complete").length;
+  return (
+    <details className="tool-calls-panel">
+      <summary>Tool activity · {completed}/{toolCalls.length} completed</summary>
+      <div className="tool-calls-list">
+        {toolCalls.map((call) => (
+          <article className="tool-call-item" key={call.call_id}>
+            <div className="tool-call-heading">
+              <strong>{call.tool}</strong>
+              <span className={"tool-call-status " + (call.status || "running")}>
+                {call.status === "complete" ? "Completed" : call.status === "failed" ? "Failed" : "Running"}
+              </span>
+            </div>
+            {call.provider_info?.plugin_id && <div className="tool-call-provider">{call.provider_info.plugin_id}</div>}
+            {call.provider_info?.server_label && <div className="tool-call-provider">{call.provider_info.server_label}</div>}
+            {call.arguments != null && <pre>{JSON.stringify(call.arguments, null, 2)}</pre>}
+            {call.output && <pre>{call.output}</pre>}
+            {call.reason && <p>{call.reason}</p>}
+          </article>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 function ModelMeta({ model }) {
   const quantization = typeof model.quantization === "string"
     ? model.quantization
@@ -276,6 +303,7 @@ export default function App() {
             content: item.content,
             reasoning: item.reasoning || "",
             metrics: item.metrics,
+            tool_calls: item.metrics?.tool_calls || [],
           })));
         }
       }
@@ -624,7 +652,7 @@ export default function App() {
     const chatModel = selectedModel && loadedModels.some((item) => item.id === selectedModel)
       ? selectedModel : loadedModels[0].id;
     const userMessage = { id: "user-" + Date.now(), role: "user", content };
-    const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null };
+    const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null, tool_calls: [] };
     const previousMessages = messages;
     setMessages([...previousMessages, userMessage, assistantMessage]);
     setChatDraft("");
@@ -637,6 +665,7 @@ export default function App() {
     let answer = "";
     let thought = "";
     let metrics = null;
+    let toolCalls = [];
 
     try {
       if (!targetConversationId) {
@@ -657,6 +686,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: chatModel,
+          conversation_id: targetConversationId,
           messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
         }),
         signal: controller.signal,
@@ -675,8 +705,14 @@ export default function App() {
         } else if (event.type === "reasoning") {
           thought += event.content || "";
           updateChatMessage(assistantMessage.id, { reasoning: thought });
+        } else if (event.type === "tool_call") {
+          const call = event.call;
+          const existing = toolCalls.findIndex((item) => item.call_id === call.call_id);
+          if (existing >= 0) toolCalls = toolCalls.map((item, index) => index === existing ? call : item);
+          else toolCalls = [...toolCalls, call];
+          updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
         } else if (event.type === "metrics") {
-          metrics = event.metrics;
+          metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
         } else if (event.type === "error") {
           throw new Error(event.message || "Model server error.");
@@ -702,7 +738,7 @@ export default function App() {
               role: "assistant",
               content: answer || "(No visible response)",
               reasoning: thought,
-              metrics,
+              metrics: metrics ? { ...metrics, tool_calls: toolCalls } : { tool_calls: toolCalls },
             }),
           });
           await refreshConversations();
@@ -1123,6 +1159,15 @@ export default function App() {
                   {!loadedModels.length && <option value="">No loaded models</option>}
                   {loadedModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select>
+                {connection.api_mode === "lm_studio_native" ? (
+                  <span className="chat-integrations-note">
+                    {connection.integrations?.length
+                      ? connection.integrations.length + " LM Studio MCP integration(s) available"
+                      : "No MCP servers registered in LM Studio"}
+                  </span>
+                ) : (
+                  <span className="chat-integrations-note">MCP integrations require LM Studio's native API.</span>
+                )}
               </div>
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
@@ -1145,6 +1190,7 @@ export default function App() {
                         </div>
                         <div className="message-content">{item.content}</div>
                         <ReasoningPanel text={item.reasoning} />
+                        <ToolCallsPanel toolCalls={item.tool_calls || item.metrics?.tool_calls} />
                         {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
                       </div>
                     </article>
