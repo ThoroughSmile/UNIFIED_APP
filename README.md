@@ -35,6 +35,8 @@ The starter prompts are practical comparison probes, not a standardized benchmar
 
 LM Studio is the initial runtime.
 
+The backend is bound to loopback and validates request Host and browser Origin headers. Only the local Workspace UI/backend ports are accepted; this provides an additional defense against DNS rebinding to the unauthenticated local API.
+
 The app prefers LM Studio's native REST API (/api/v1/*). This is required for the full Model Lab experience, including the local model library, load/unload controls, detailed prompt-processing events, native reasoning stream, and richer metrics. LM Studio's native v1 API is documented for LM Studio 0.4.0 and newer.
 
 When the native API is unavailable, the app falls back to the OpenAI-compatible API. In fallback mode, chatting and basic prompt tests remain available for already-loaded models, but stateful native threads, LM Studio MCP integrations, native prompt-processing events, and some measurements are unavailable.
