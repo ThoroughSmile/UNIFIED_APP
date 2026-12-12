@@ -407,7 +407,7 @@ textarea { line-height: 1.6; resize: vertical; }
   white-space: nowrap;
   border: 0;
 }
-.profile-file-input:focus-visible + .import-profile-button {
+.import-profile-button:focus-within {
   outline: 2px solid #9a8cff;
   outline-offset: 2px;
 }
