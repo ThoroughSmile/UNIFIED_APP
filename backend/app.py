@@ -86,14 +86,19 @@ def utc_now() -> str:
 @contextmanager
 def db_connection():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        database_info = DATABASE_PATH.lstat()
-    except FileNotFoundError:
-        database_info = None
-    if database_info is not None and (
-        stat.S_ISLNK(database_info.st_mode) or not stat.S_ISREG(database_info.st_mode)
+    for candidate in (
+        DATABASE_PATH,
+        Path(f"{DATABASE_PATH}-wal"),
+        Path(f"{DATABASE_PATH}-shm"),
+        Path(f"{DATABASE_PATH}-journal"),
     ):
-        raise RuntimeError("Workspace database must be a regular file, not a symbolic link.")
+        try:
+            candidate_info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(candidate_info.st_mode) or not stat.S_ISREG(candidate_info.st_mode):
+            label = "database" if candidate == DATABASE_PATH else "database sidecar"
+            raise RuntimeError(f"Workspace {label} must be a regular file, not a symbolic link.")
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
