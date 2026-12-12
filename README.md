@@ -67,7 +67,7 @@ Workspace data is stored under data/:
 - workspace.sqlite3 contains saved conversations, test prompts, test results, ratings, and notes.
 - The data/ directory and SQLite database files are excluded from Git.
 
-Existing conversation databases are migrated automatically when the backend starts. Existing conversation history is retained.
+Existing conversation databases are migrated automatically when the backend starts. Existing conversation history is retained. The configured SQLite database path must be a regular file; a symbolic link at the database path is rejected rather than followed.
 
 ## Configuration
 
