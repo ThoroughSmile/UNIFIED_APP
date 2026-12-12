@@ -1128,7 +1128,6 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             try:
                 async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                     async for event in native_events(client, body):
-                        sample_resource_tracking(resource_tracking := resource_tracking if "resource_tracking" in locals() else start_resource_tracking())
                         kind = event.get("type", "")
 
                         if kind == "prompt_processing.start":
