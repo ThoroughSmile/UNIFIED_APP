@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import Literal
 
 import httpx
+import psutil
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -182,6 +183,49 @@ def model_server_headers() -> dict[str, str]:
 
 def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def start_resource_tracking() -> dict:
+    # Prime psutil's non-blocking CPU sampler; the first reading is not meaningful.
+    psutil.cpu_percent(interval=None)
+    memory = psutil.virtual_memory()
+    return {
+        "ram_before_bytes": memory.used,
+        "ram_peak_bytes": memory.used,
+        "ram_peak_percent": memory.percent,
+        "cpu_samples": [],
+        "last_sample": perf_counter(),
+    }
+
+
+def sample_resource_tracking(state: dict, force: bool = False) -> None:
+    now = perf_counter()
+    if not force and now - state["last_sample"] < 0.5:
+        return
+    memory = psutil.virtual_memory()
+    cpu_percent = psutil.cpu_percent(interval=None)
+    state["ram_peak_bytes"] = max(state["ram_peak_bytes"], memory.used)
+    state["ram_peak_percent"] = max(state["ram_peak_percent"], memory.percent)
+    state["cpu_samples"].append(cpu_percent)
+    state["last_sample"] = now
+
+
+def finish_resource_tracking(state: dict) -> dict:
+    sample_resource_tracking(state, force=True)
+    cpu_samples = state["cpu_samples"]
+    gb = 1024 ** 3
+    return {
+        "system_ram_before_gb": round(state["ram_before_bytes"] / gb, 2),
+        "system_ram_peak_gb": round(state["ram_peak_bytes"] / gb, 2),
+        "system_ram_peak_percent": round(state["ram_peak_percent"], 1),
+        "system_ram_increase_gb": round(
+            (state["ram_peak_bytes"] - state["ram_before_bytes"]) / gb, 2
+        ),
+        "system_cpu_average_percent": (
+            round(sum(cpu_samples) / len(cpu_samples), 1) if cpu_samples else None
+        ),
+        "system_cpu_peak_percent": max(cpu_samples) if cpu_samples else None,
+    }
 
 
 async def get_runtime_snapshot() -> dict:
@@ -581,11 +625,17 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     model_info = next((item for item in snapshot["models"] if item["id"] == request.model), None)
     if model_info is None:
         raise HTTPException(status_code=404, detail="That model is not available in the connected runtime.")
+    if model_info.get("type") != "llm":
+        raise HTTPException(
+            status_code=400,
+            detail="The Model Lab currently tests text-generation LLMs. Embedding and decision models need separate test workflows.",
+        )
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
 
     async def event_stream():
         started_at = perf_counter()
+        resource_tracking = start_resource_tracking()
         prompt_started_at = None
         prompt_ended_at = None
         first_output_at = None
@@ -647,6 +697,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                     event = json.loads(raw)
                                 except json.JSONDecodeError:
                                     continue
+                                sample_resource_tracking(resource_tracking)
                                 kind = event.get("type", "")
 
                                 if kind == "model_load.start":
@@ -738,6 +789,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                     chunk = json.loads(raw)
                                 except json.JSONDecodeError:
                                     continue
+                                sample_resource_tracking(resource_tracking)
                                 if isinstance(chunk.get("usage"), dict):
                                     usage = chunk["usage"]
                                     stats = {
@@ -766,6 +818,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                 yield make_event({"type": "error", "message": error_message})
 
         finished_at = perf_counter()
+        resource_metrics = finish_resource_tracking(resource_tracking)
         prompt_processing_ms = (
             round((prompt_ended_at - prompt_started_at) * 1000, 1)
             if prompt_started_at is not None and prompt_ended_at is not None else None
@@ -808,6 +861,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             "total_duration_ms": round((finished_at - started_at) * 1000, 1),
             "runtime_api": snapshot["api_mode"],
             "usage_available": input_tokens is not None or total_output_tokens is not None,
+            **resource_metrics,
         }
 
         status = "error" if error_message else "complete"
