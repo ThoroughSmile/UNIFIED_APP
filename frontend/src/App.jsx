@@ -87,6 +87,9 @@ function ResponseMetrics({ metrics, compact = false }) {
       {metrics.runtime_api === "openai_compatible" && (
         <p className="metrics-note">This runtime does not expose all native timing measurements.</p>
       )}
+      {metrics.unsupported_settings?.length > 0 && (
+        <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
+      )}
     </div>
   );
 }
@@ -210,6 +213,7 @@ export default function App() {
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
   const loadedTestIdRef = useRef("");
+  const initialConversationRestoreRef = useRef(false);
 
   const refreshConnection = useCallback(async () => {
     try {
@@ -251,7 +255,22 @@ export default function App() {
   const refreshConversations = useCallback(async () => {
     try {
       const data = await apiJson("/api/conversations");
-      setConversations(data.conversations || []);
+      const items = data.conversations || [];
+      setConversations(items);
+      if (!initialConversationRestoreRef.current) {
+        initialConversationRestoreRef.current = true;
+        if (items.length) {
+          const latest = await apiJson("/api/conversations/" + encodeURIComponent(items[0].id));
+          setActiveConversationId(latest.conversation.id);
+          setMessages((latest.messages || []).map((item) => ({
+            id: item.id,
+            role: item.role,
+            content: item.content,
+            reasoning: item.reasoning || "",
+            metrics: item.metrics,
+          })));
+        }
+      }
     } catch (error) {
       setChatError("Could not load conversation history: " + error.message);
     }
@@ -564,6 +583,16 @@ export default function App() {
     } catch {
       setChatError("Clipboard access was blocked by the browser.");
       setStatusMessage("Clipboard access was blocked by the browser.");
+    }
+  }
+
+  async function pasteChatText() {
+    try {
+      const clipboardText = await navigator.clipboard.readText();
+      if (clipboardText) setChatDraft((current) => current ? current + clipboardText : clipboardText);
+      setChatError(clipboardText ? "Pasted from clipboard." : "Clipboard is empty.");
+    } catch {
+      setChatError("Clipboard access was blocked by the browser. Use the normal keyboard paste shortcut instead.");
     }
   }
 
@@ -1125,9 +1154,13 @@ export default function App() {
               />
               <div className="composer-bottom">
                 <span>Enter to send · Shift + Enter for a new line</span>
-                {chatSending
-                  ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
-                  : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
+                <div className="composer-actions">
+                  <button className="button secondary" type="button" onClick={pasteChatText} disabled={chatSending || !loadedModels.length}>Paste</button>
+                  <button className="button secondary" type="button" onClick={() => copyText(chatDraft)} disabled={!chatDraft}>Copy draft</button>
+                  {chatSending
+                    ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
+                    : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
+                </div>
               </div>
             </form>
           </div>
