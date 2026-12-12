@@ -6,6 +6,10 @@ ROOT = Path(__file__).resolve().parents[1]
 UI = (ROOT / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
 BACKEND = (ROOT / "backend" / "app.py").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
+MAIN = (ROOT / "frontend" / "src" / "main.jsx").read_text(encoding="utf-8")
+RUNTIME_NORMALIZER = (ROOT / "frontend" / "src" / "runtimeSnapshot.js").read_text(encoding="utf-8")
+START = (ROOT / "start.bat").read_text(encoding="utf-8")
+SETUP = (ROOT / "setup.bat").read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
@@ -47,5 +51,20 @@ require("native_response_id" in BACKEND,
         "Native conversation thread state is missing.")
 require("llmster" in README.lower() and "stage 2" in README.lower(),
         "Runtime migration boundary is undocumented.")
+require("normalizeRuntimeSnapshot" in RUNTIME_NORMALIZER,
+        "Runtime metadata normalizer is missing.")
+require("normalizeRuntimeSnapshot" in UI,
+        "Model refresh does not normalize runtime metadata.")
+require("WorkspaceErrorBoundary" in MAIN and "workspace-fatal-error" in MAIN,
+        "UI render errors do not have a visible recovery screen.")
+require('call "%~dp0setup.bat" /auto' in START,
+        "start.bat no longer runs setup.bat automatically.")
+require('set "NEEDS_SETUP=0"' in START and "frontend\\\\node_modules" in START,
+        "Launcher does not detect incomplete frontend setup.")
+require('if /i "%~1"=="/auto" set "SETUP_AUTOMATED=1"' in SETUP,
+        "setup.bat does not support noninteractive automatic mode.")
+require('if "%SETUP_AUTOMATED%"=="0" pause' in SETUP,
+        "Manual setup pause / automated setup behavior is missing.")
+
 
 print("Workspace baseline verified: Models + Model Lab + Chat; persistent model profiles; saved conversations; LM Studio runtime retained.")
