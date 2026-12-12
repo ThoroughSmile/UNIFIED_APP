@@ -1223,7 +1223,7 @@ export default function App() {
                 <span className="model-dot" />
                 <span className="sidebar-model-text">
                   <strong>{item.name}</strong>
-                  <small>{item.parameters || item.quantization || item.type}</small>
+                  <small>{item.parameters || (item.quantization ? formatQuantization(item.quantization) : item.type)}</small>
                 </span>
                 <span className={"mini-state" + (item.is_loaded ? " loaded" : "")} />
               </button>
