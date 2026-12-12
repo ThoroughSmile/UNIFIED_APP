@@ -481,6 +481,30 @@ export default function App() {
     }
   }
 
+  function restoreRunSetup(run) {
+    if (!run) return;
+    setSelectedModel(run.model_key);
+    setTestName(run.test_name || "Restored test");
+    setTestCategory("Restored");
+    setTestPrompt(run.prompt || "");
+    setSystemPrompt(run.system_prompt || "");
+    setSelectedTestId(run.test_id || "");
+    loadedTestIdRef.current = run.test_id || "";
+    setTemperature(String(run.settings?.temperature ?? 0.7));
+    setTopP(String(run.settings?.top_p ?? 1));
+    setTopK(run.settings?.top_k == null ? "" : String(run.settings.top_k));
+    setMinP(run.settings?.min_p == null ? "" : String(run.settings.min_p));
+    setRepeatPenalty(String(run.settings?.repeat_penalty ?? 1));
+    setMaxOutputTokens(String(run.settings?.max_output_tokens ?? 512));
+    setReasoning(run.settings?.reasoning_requested || "auto");
+    setActiveRunId("");
+    setLiveResponse("");
+    setLiveReasoning("");
+    setLiveMetrics(null);
+    setRunError("");
+    setStatusMessage("Test setup restored from saved run. Load the selected model if necessary, then run it again.");
+  }
+
   async function saveFeedback() {
     if (!activeRun || feedbackSaving) return;
     setFeedbackSaving(true);
@@ -911,7 +935,10 @@ export default function App() {
                     <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
                   </div>
                   {(liveResponse || activeRun?.response_text) && (
-                    <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
+                    <div className="result-actions">
+                      <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
+                      {activeRun && <button className="button secondary" type="button" onClick={() => restoreRunSetup(activeRun)}>Restore setup</button>}
+                    </div>
                   )}
                   {running && <span className="running-indicator"><i /> Running</span>}
                 </div>
