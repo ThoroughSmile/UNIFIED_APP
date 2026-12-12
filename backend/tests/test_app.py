@@ -163,6 +163,29 @@ class WorkspaceApiTests(unittest.TestCase):
                         pass
             self.assertEqual(outside.read_bytes(), b"external sidecar must remain untouched")
 
+    def test_workspace_database_rejects_symlinked_parent_directory(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-database-parent-link-") as folder:
+            root = Path(folder)
+            outside = root / "outside"
+            outside.mkdir()
+            external_database = outside / "workspace.sqlite3"
+            external_database.write_bytes(b"external database must remain untouched")
+            linked_directory = root / "database-home"
+            try:
+                linked_directory.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating directory symlinks.")
+                raise
+            with patch.object(
+                workspace_module,
+                "DATABASE_PATH",
+                linked_directory / "workspace.sqlite3",
+            ):
+                with self.assertRaisesRegex(RuntimeError, "database directory must be a real directory"):
+                    with workspace_module.db_connection():
+                        pass
+            self.assertEqual(external_database.read_bytes(), b"external database must remain untouched")
     def test_existing_conversations_survive_schema_migration(self):
         response = self.client.get("/api/conversations/old-conversation")
         self.assertEqual(response.status_code, 200)
