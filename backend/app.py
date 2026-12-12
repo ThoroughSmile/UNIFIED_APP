@@ -735,6 +735,36 @@ def create_lab_test(request: LabTestCreate) -> dict:
     }
 
 
+@app.patch("/api/lab/tests/{test_id}")
+def update_lab_test(test_id: str, request: LabTestCreate) -> dict:
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Test name cannot be empty.")
+    category = request.category.strip() or "Custom"
+    now = utc_now()
+    with db_connection() as connection:
+        existing = connection.execute(
+            "SELECT is_builtin FROM lab_tests WHERE id = ?", (test_id,)
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Test not found.")
+        if existing["is_builtin"]:
+            raise HTTPException(status_code=400, detail="Built-in tests cannot be edited.")
+        connection.execute(
+            """
+            UPDATE lab_tests
+            SET name = ?, category = ?, prompt = ?, system_prompt = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (name[:80], category[:40], request.prompt, request.system_prompt, now, test_id),
+        )
+        row = connection.execute(
+            "SELECT id, name, category, prompt, system_prompt, is_builtin, created_at, updated_at FROM lab_tests WHERE id = ?",
+            (test_id,),
+        ).fetchone()
+    return dict(row)
+
+
 @app.delete("/api/lab/tests/{test_id}")
 def delete_lab_test(test_id: str) -> dict:
     with db_connection() as connection:
