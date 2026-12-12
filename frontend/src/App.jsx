@@ -36,6 +36,7 @@ function ResponseMetrics({ metrics }) {
     ["Prompt tokens", metrics.prompt_tokens],
     ["Output tokens", metrics.completion_tokens],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
+    ["Prompt speed", formatRate(metrics.prompt_tokens_per_second)],
     ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.output_tokens_per_second)],
