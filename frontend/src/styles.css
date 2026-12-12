@@ -227,3 +227,9 @@ textarea { line-height: 1.6; resize: vertical; }
 .load-result-note { margin: 7px 0 0; color: #71c6a1; font-size: 10px; }
 
 .result-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
+
+.system-memory-summary { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; margin-top: 9px; color: #9b99a7; font-size: 9px; }
+.system-memory-summary strong { color: #d8d4eb; font-size: 10px; }
+.system-memory-summary span { color: #777786; }
+.model-memory-note { margin: 7px 0 0; color: #777786; font-size: 9px; line-height: 1.45; }
+.load-context small { color: #777786; font-size: 9px; line-height: 1.4; }
