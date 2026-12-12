@@ -1341,28 +1341,3 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-
-        finished = perf_counter()
-        elapsed = finished - request_started
-        completion_tokens = usage.get("completion_tokens") if usage else None
-        prompt_tokens = usage.get("prompt_tokens") if usage else None
-        generation_time = finished - first_generated_at if first_generated_at else None
-        yield make_event({
-            "type": "metrics",
-            "metrics": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "time_to_first_token_ms": round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None,
-                "generation_duration_ms": round(generation_time * 1000, 1) if generation_time is not None else None,
-                "output_tokens_per_second": round(completion_tokens / generation_time, 2) if isinstance(completion_tokens, int) and generation_time and generation_time > 0 else None,
-                "total_duration_ms": round(elapsed * 1000, 1),
-                "usage_available": usage is not None,
-            },
-        })
-        yield make_event({"type": "done"})
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
