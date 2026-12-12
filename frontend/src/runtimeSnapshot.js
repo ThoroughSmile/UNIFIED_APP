@@ -79,7 +79,12 @@ export function normalizeRuntimeSnapshot(value) {
     models,
     integrations: Array.isArray(snapshot.integrations)
       ? snapshot.integrations.filter((item) => typeof item === "string") : [],
-    system_memory: isRecord(snapshot.system_memory) ? snapshot.system_memory : null,
+    system_memory: isRecord(snapshot.system_memory) ? {
+      total_gb: Number.isFinite(snapshot.system_memory.total_gb) ? snapshot.system_memory.total_gb : null,
+      used_gb: Number.isFinite(snapshot.system_memory.used_gb) ? snapshot.system_memory.used_gb : null,
+      available_gb: Number.isFinite(snapshot.system_memory.available_gb) ? snapshot.system_memory.available_gb : null,
+      used_percent: Number.isFinite(snapshot.system_memory.used_percent) ? snapshot.system_memory.used_percent : null,
+    } : null,
     message: typeof snapshot.message === "string" ? snapshot.message : null,
   };
 }
