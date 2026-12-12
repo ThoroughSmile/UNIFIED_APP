@@ -47,7 +47,7 @@ os.environ["WORKSPACE_DB_PATH"] = str(DATABASE_FILE)
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
 from fastapi.testclient import TestClient
-from app import app, finish_resource_tracking, start_resource_tracking
+from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
 
 
 class WorkspaceApiTests(unittest.TestCase):
@@ -120,6 +120,21 @@ class WorkspaceApiTests(unittest.TestCase):
     def test_builtin_tests_cannot_be_deleted(self):
         response = self.client.delete("/api/lab/tests/builtin-quick-response")
         self.assertEqual(response.status_code, 400)
+
+    def test_native_final_aggregate_fills_a_missing_stream_suffix(self):
+        merged, missing = merge_stream_aggregate("partial", "partial response")
+        self.assertEqual(merged, "partial response")
+        self.assertEqual(missing, " response")
+
+    def test_native_final_aggregate_does_not_duplicate_complete_streams(self):
+        merged, missing = merge_stream_aggregate("complete response", "complete response")
+        self.assertEqual(merged, "complete response")
+        self.assertEqual(missing, "")
+
+    def test_native_final_aggregate_fills_an_empty_stream(self):
+        merged, missing = merge_stream_aggregate("", "complete response")
+        self.assertEqual(merged, "complete response")
+        self.assertEqual(missing, "complete response")
 
     def test_system_resource_metrics_are_returned(self):
         metrics = finish_resource_tracking(start_resource_tracking())
