@@ -2,7 +2,7 @@ name: Workspace checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, "stage1/**"]
   pull_request:
     branches: [main]
 
@@ -36,3 +36,18 @@ jobs:
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+      - name: Verify simple product baseline
+        run: python tools/check_product_baseline.py
+      - name: Package exact tested source
+        if: matrix.os == 'ubuntu-latest'
+        run: python tools/package_source.py
+        env:
+          WORKSPACE_BASELINE_SHA: ${{ github.sha }}
+      - name: Upload assessment package
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Local-AI-Workspace-stage1-baseline
+          path: Local-AI-Workspace-stage1-baseline.zip
+          if-no-files-found: error
+          retention-days: 30
