@@ -11,8 +11,9 @@ A local-first AI workspace for model research and everyday use. The Model Lab is
 - Load models with a chosen context length.
 - Use a small built-in prompt suite for speed, instruction following, reasoning, coding, and summarization checks.
 - Create and save custom test prompts with optional system prompts.
-- Control temperature, maximum output tokens, and supported reasoning mode for each run.
+- Control temperature, top-p, top-k, min-p, repeat penalty, maximum output tokens, and supported reasoning mode for each run.
 - See prompt-processing progress, model reasoning separately from the final answer, and performance metrics.
+- Track whole-computer RAM and CPU use during each run, including starting RAM, peak RAM, RAM increase, and average/peak CPU. These figures include other running applications and are not model-process-only measurements.
 - Save each run with its exact prompt, generation settings, model metadata, response, reasoning, and metrics.
 - Add a manual quality rating and notes.
 - Compare up to four saved runs side by side.
@@ -45,7 +46,7 @@ Requirements:
 
 1. Start the Model Server in LM Studio.
 2. Update this repository to the latest main branch.
-3. Run start.bat. Run setup.bat only if the Python environment or frontend dependencies have not been installed yet.
+3. Run setup.bat to install or update dependencies, then run start.bat. Re-running setup.bat is safe when the requirements change.
 4. Open http://127.0.0.1:5173 if it does not open automatically.
 5. In Model Lab, select a downloaded model. Use Load model if it is not already loaded.
 6. Choose a prompt, confirm the generation settings, and run the test.
@@ -78,11 +79,11 @@ The backend defaults to http://127.0.0.1:1234. Optional environment variables:
 
 Run backend tests from the repository root with:
 
-    python -m unittest discover -s backend/tests -v
+    backend\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
 
 Build the frontend from the frontend/ directory with:
 
     npm install
     npm run build
 
-This remains an early development milestone. Persistent memory, project workspaces, MCP permission management, multi-model orchestration, and broader system resource monitoring are not implemented yet.
+This remains an early development milestone. The Model Lab currently tests text-generation LLMs; dedicated embedding and multimodal image-input test workflows are not implemented yet. Persistent memory, project workspaces, MCP permission management, multi-model orchestration, and ongoing hardware dashboards are also still planned.
