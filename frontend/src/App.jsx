@@ -31,6 +31,10 @@ function formatRate(value) {
   return value == null || !Number.isFinite(value) ? "—" : value.toFixed(2) + " tok/s";
 }
 
+function formatGb(value) {
+  return value == null || !Number.isFinite(value) ? "—" : value.toFixed(2) + " GB";
+}
+
 function formatBytes(value) {
   if (!value || !Number.isFinite(value)) return "—";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -56,6 +60,13 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
     ["Model load", formatDuration(metrics.model_load_time_ms)],
+    ["System RAM before", formatGb(metrics.system_ram_before_gb)],
+    ["System RAM peak", metrics.system_ram_peak_gb == null
+      ? "—"
+      : formatGb(metrics.system_ram_peak_gb) + (metrics.system_ram_peak_percent == null ? "" : " · " + metrics.system_ram_peak_percent + "%")],
+    ["RAM increase", formatGb(metrics.system_ram_increase_gb)],
+    ["System CPU average", metrics.system_cpu_average_percent == null ? "—" : metrics.system_cpu_average_percent + "%"],
+    ["System CPU peak", metrics.system_cpu_peak_percent == null ? "—" : metrics.system_cpu_peak_percent + "%"],
     ["Total", formatDuration(metrics.total_duration_ms)],
   ];
   return (
@@ -69,6 +80,9 @@ function ResponseMetrics({ metrics, compact = false }) {
           </div>
         ))}
       </div>
+      {metrics.system_ram_peak_gb != null && (
+        <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
+      )}
       {metrics.runtime_api === "openai_compatible" && (
         <p className="metrics-note">This runtime does not expose all native timing measurements.</p>
       )}
@@ -87,9 +101,16 @@ function ReasoningPanel({ text }) {
 }
 
 function ModelMeta({ model }) {
+  const quantization = typeof model.quantization === "string"
+    ? model.quantization
+    : model.quantization?.name;
+  const quantBits = typeof model.quantization === "object" && model.quantization?.bits_per_weight
+    ? model.quantization.bits_per_weight + " bpw"
+    : null;
   const parts = [
     model.parameters,
-    model.quantization,
+    quantization,
+    quantBits,
     model.architecture,
     model.format?.toUpperCase(),
   ].filter(Boolean);
@@ -149,6 +170,7 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
+  const [lastLoadInfo, setLastLoadInfo] = useState(null);
   const [tests, setTests] = useState([]);
   const [runs, setRuns] = useState([]);
   const [selectedTestId, setSelectedTestId] = useState("");
@@ -190,7 +212,12 @@ export default function App() {
       setConnection(data);
       setSelectedModel((current) => current && data.models.some((item) => item.id === current)
         ? current
-        : (data.models.find((item) => item.is_loaded)?.id || data.models[0]?.id || ""));
+        : (
+          data.models.find((item) => item.is_loaded && item.type === "llm")?.id
+          || data.models.find((item) => item.type === "llm")?.id
+          || data.models[0]?.id
+          || ""
+        ));
       return data;
     } catch (error) {
       setConnection({
@@ -251,7 +278,7 @@ export default function App() {
     [connection.models, selectedModel],
   );
   const isLoaded = Boolean(currentModel?.is_loaded);
-  const loadedModels = connection.models.filter((item) => item.is_loaded);
+  const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
   const activeRun = runs.find((run) => run.id === activeRunId) || null;
   const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
 
@@ -267,12 +294,17 @@ export default function App() {
     setModelBusy(true);
     setStatusMessage("");
     try {
-      await apiJson("/api/models/load", {
+      const loadResult = await apiJson("/api/models/load", {
         method: "POST",
         body: JSON.stringify({
           model: currentModel.id,
           context_length: loadContext ? Number(loadContext) : undefined,
         }),
+      });
+      setLastLoadInfo({
+        model_id: currentModel.id,
+        load_time_seconds: loadResult.result?.load_time_seconds ?? null,
+        load_config: loadResult.result?.load_config ?? {},
       });
       await refreshConnection();
       setStatusMessage("Model loaded.");
@@ -297,6 +329,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ instance_id: instance.id }),
       });
+      setLastLoadInfo((current) => current?.model_id === currentModel.id ? null : current);
       await refreshConnection();
       setStatusMessage("Model unloaded.");
     } catch (error) {
@@ -586,7 +619,7 @@ export default function App() {
 
   const nativeAvailable = connection.api_mode === "lm_studio_native";
   const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
-  const runCanStart = Boolean(currentModel && isLoaded && !running && testPrompt.trim());
+  const runCanStart = Boolean(currentModel && currentModel.type === "llm" && isLoaded && !running && testPrompt.trim());
 
   return (
     <div className="workspace-shell">
@@ -714,6 +747,14 @@ export default function App() {
                       {currentModel.reasoning?.allowed_options?.length > 0 && (
                         <span className="capability-tag">Reasoning controls available</span>
                       )}
+                      {currentModel.type !== "llm" && (
+                        <span className="capability-tag">Not a text-generation model</span>
+                      )}
+                      {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
+                        <p className="load-result-note">
+                          Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -806,7 +847,8 @@ export default function App() {
                   </button>
                 </div>
                 {!currentModel && <p className="inline-hint">Select a local model to begin.</p>}
-                {currentModel && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
+                {currentModel && currentModel.type !== "llm" && <p className="inline-hint">This model type cannot be tested with text prompts. Choose an LLM instead.</p>}
+                {currentModel && currentModel.type === "llm" && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
                 {statusMessage && <p className="status-message">{statusMessage}</p>}
               </section>
 
@@ -884,7 +926,8 @@ export default function App() {
                         <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
                         <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
                         <div className="comparison-settings">
-                          Temp {run.settings?.temperature ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning || "Automatic"}
+                          {run.settings?.model_parameters || "—"} · {run.settings?.model_quantization || "Unspecified"} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
+                          Temp {run.settings?.temperature ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}
                         </div>
                         <p>{run.response_text || "(No response text)"}</p>
                         <ReasoningPanel text={run.reasoning_text} />
