@@ -6,6 +6,10 @@ rem Detect a missing or incomplete setup and repair it automatically.
 set "NEEDS_SETUP=0"
 if not exist "backend\.venv\Scripts\python.exe" set "NEEDS_SETUP=1"
 if not exist "frontend\node_modules\" set "NEEDS_SETUP=1"
+if exist "frontend\node_modules\" (
+    call npm --prefix frontend ls react react-dom vite @vitejs/plugin-react --depth=0 >nul 2>nul
+    if errorlevel 1 set "NEEDS_SETUP=1"
+)
 
 if exist "backend\.venv\Scripts\python.exe" (
     "%~dp0backend\.venv\Scripts\python.exe" -c "import fastapi,httpx,psutil,uvicorn" >nul 2>nul
