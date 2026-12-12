@@ -117,6 +117,29 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertFalse(validate("127.0.0.1:8000", "http://attacker.example:5173"))
         self.assertFalse(validate("127.0.0.1:8000", "http://localhost:9999"))
 
+    def test_workspace_database_rejects_symlinks_without_touching_target(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-database-symlink-") as folder:
+            root = Path(folder)
+            outside = root / "outside.sqlite3"
+            outside.write_bytes(b"external database must remain untouched")
+            linked = root / "workspace.sqlite3"
+            try:
+                linked.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+
+            with patch.object(workspace_module, "DATABASE_PATH", linked):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "Workspace database must be a regular file, not a symbolic link",
+                ):
+                    with workspace_module.db_connection():
+                        pass
+
+            self.assertEqual(outside.read_bytes(), b"external database must remain untouched")
+
     def test_existing_conversations_survive_schema_migration(self):
         response = self.client.get("/api/conversations/old-conversation")
         self.assertEqual(response.status_code, 200)
