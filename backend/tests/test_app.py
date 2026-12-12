@@ -47,7 +47,7 @@ os.environ["WORKSPACE_DB_PATH"] = str(DATABASE_FILE)
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
 from fastapi.testclient import TestClient
-from app import app
+from app import app, finish_resource_tracking, start_resource_tracking
 
 
 class WorkspaceApiTests(unittest.TestCase):
@@ -120,6 +120,13 @@ class WorkspaceApiTests(unittest.TestCase):
     def test_builtin_tests_cannot_be_deleted(self):
         response = self.client.delete("/api/lab/tests/builtin-quick-response")
         self.assertEqual(response.status_code, 400)
+
+    def test_system_resource_metrics_are_returned(self):
+        metrics = finish_resource_tracking(start_resource_tracking())
+        self.assertIn("system_ram_before_gb", metrics)
+        self.assertIn("system_ram_peak_gb", metrics)
+        self.assertIn("system_cpu_average_percent", metrics)
+        self.assertGreaterEqual(metrics["system_ram_peak_percent"], 0)
 
 
 if __name__ == "__main__":
