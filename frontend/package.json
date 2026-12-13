@@ -7,11 +7,12 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/runtimeSnapshot.test.mjs"
+    "test": "node --check scripts/lmstudio_chat_worker.mjs && node --test src/runtimeSnapshot.test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "@lmstudio/sdk": "2.1.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "6.3.1",
