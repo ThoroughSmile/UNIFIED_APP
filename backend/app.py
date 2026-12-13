@@ -29,7 +29,7 @@ DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-app = FastAPI(title=APP_NAME, version="0.4.1")
+app = FastAPI(title=APP_NAME, version="0.4.2")
 
 
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -654,6 +654,10 @@ class ModelSettingsResetRequest(BaseModel):
     model_key: str = Field(min_length=1, max_length=300)
 
 
+class RuntimeAuthRequest(BaseModel):
+    api_key: str = Field(default="", max_length=4096)
+
+
 class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[ChatMessage] = Field(min_length=1)
@@ -721,6 +725,22 @@ class LabFeedbackRequest(BaseModel):
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "application": APP_NAME}
+
+
+@app.get("/api/runtime/auth")
+async def get_runtime_auth() -> dict:
+    try:
+        return runtime_auth_status()
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.put("/api/runtime/auth")
+async def put_runtime_auth(request: RuntimeAuthRequest) -> dict:
+    try:
+        return save_runtime_api_key(request.api_key)
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/api/status")
@@ -1500,12 +1520,13 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         error_message = None
         native_response_id = None
         integration_ids = snapshot.get("integrations") or []
-        integration_access = {"enabled": bool(integration_ids)}
+        integration_count = 0
+        integration_tool_count = 0
         chat_settings = request.settings
         unsupported_settings = []
-        if chat_settings.reasoning_budget_tokens is not None:
-            unsupported_settings.append("reasoning_budget_tokens")
         if snapshot["api_mode"] == "openai_compatible":
+            if chat_settings.reasoning_budget_tokens is not None:
+                unsupported_settings.append("reasoning_budget_tokens")
             if chat_settings.top_k is not None:
                 unsupported_settings.append("top_k")
             if chat_settings.min_p is not None:
@@ -1513,7 +1534,124 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             if chat_settings.repeat_penalty != 1.0:
                 unsupported_settings.append("repeat_penalty")
 
-        if snapshot["api_mode"] == "lm_studio_native":
+        if snapshot["api_mode"] == "lm_studio_native" and (
+            chat_settings.reasoning_budget_tokens is not None or integration_ids
+        ):
+            if not LMSTUDIO_CHAT_WORKER.is_file():
+                error_message = "The LM Studio SDK chat worker is missing from this installation. Re-run setup.bat to restore frontend dependencies and worker files."
+                yield make_event({"type": "error", "message": error_message})
+            else:
+                node_binary = os.getenv("NODE_BINARY", "").strip() or shutil.which("node")
+                if not node_binary:
+                    error_message = "Node.js was not found. Install Node.js 22.12 or newer, then rerun setup.bat."
+                    yield make_event({"type": "error", "message": error_message})
+                else:
+                    worker_process = None
+                    stderr_task = None
+                    worker_error_seen = False
+                    worker_summary_seen = False
+                    try:
+                        worker_input = {
+                            "base_url": MODEL_SERVER_URL,
+                            "api_token": active_runtime_api_key() or None,
+                            "model": request.model,
+                            "messages": [message.model_dump() for message in request.messages],
+                            "settings": chat_settings.model_dump(),
+                            "integrations": integration_ids,
+                        }
+                        worker_process = await asyncio.create_subprocess_exec(
+                            node_binary,
+                            str(LMSTUDIO_CHAT_WORKER),
+                            cwd=str(FRONTEND_DIR),
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        stderr_task = asyncio.create_task(worker_process.stderr.read())
+                        worker_process.stdin.write(
+                            json.dumps(worker_input, ensure_ascii=False).encode("utf-8")
+                        )
+                        await worker_process.stdin.drain()
+                        worker_process.stdin.close()
+
+                        async for raw_line in worker_process.stdout:
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            kind = event.get("type", "")
+                            if kind == "ready":
+                                integration_count = int(event.get("integration_count") or 0)
+                                integration_tool_count = int(event.get("tool_count") or 0)
+                            elif kind == "delta":
+                                fragment = event.get("content", "")
+                                if fragment:
+                                    if first_generated_at is None:
+                                        first_generated_at = perf_counter()
+                                    response_text += fragment
+                                    yield make_event({"type": "delta", "content": fragment})
+                            elif kind == "reasoning":
+                                fragment = event.get("content", "")
+                                if fragment:
+                                    if first_generated_at is None:
+                                        first_generated_at = perf_counter()
+                                    reasoning_text += fragment
+                                    yield make_event({"type": "reasoning", "content": fragment})
+                            elif kind == "tool_call":
+                                call = event.get("call") or {}
+                                call_id = call.get("call_id")
+                                existing = next(
+                                    (index for index, item in enumerate(tool_calls)
+                                     if item.get("call_id") == call_id),
+                                    None,
+                                )
+                                if existing is None:
+                                    tool_calls.append(call)
+                                else:
+                                    tool_calls[existing] = {**tool_calls[existing], **call}
+                                yield make_event({"type": "tool_call", "call": call})
+                            elif kind == "summary":
+                                worker_summary_seen = True
+                                summary_usage = event.get("usage")
+                                if isinstance(summary_usage, dict):
+                                    usage.update(summary_usage)
+                                integration_count = int(
+                                    event.get("integration_count", integration_count) or 0
+                                )
+                                integration_tool_count = int(
+                                    event.get("tool_count", integration_tool_count) or 0
+                                )
+                                summary_calls = event.get("tool_calls")
+                                if isinstance(summary_calls, list):
+                                    tool_calls = summary_calls
+                            elif kind == "error":
+                                worker_error_seen = True
+                                error_message = event.get("message") or "LM Studio SDK chat failed."
+                                yield make_event({"type": "error", "message": error_message})
+
+                        return_code = await worker_process.wait()
+                        stderr_output = await stderr_task
+                        if return_code != 0 and not worker_error_seen:
+                            details = stderr_output.decode("utf-8", errors="replace").strip()
+                            error_message = details[-3000:] or (
+                                f"LM Studio SDK chat worker exited with code {return_code}."
+                            )
+                            yield make_event({"type": "error", "message": error_message})
+                        elif return_code == 0 and not worker_summary_seen:
+                            error_message = "The LM Studio SDK worker exited without a final response summary."
+                            yield make_event({"type": "error", "message": error_message})
+                    except asyncio.CancelledError:
+                        if worker_process is not None and worker_process.returncode is None:
+                            worker_process.terminate()
+                            await worker_process.wait()
+                        raise
+                    except (OSError, RuntimeError, ValueError) as error:
+                        error_message = f"Could not run the LM Studio SDK chat worker: {error}"
+                        yield make_event({"type": "error", "message": error_message})
+        elif snapshot["api_mode"] == "lm_studio_native":
             state = get_native_chat_state(request.conversation_id)
             continuing = bool(state["response_id"] and state["model_id"] == request.model)
             start_index = state["message_count"] if continuing else 0
@@ -1536,8 +1674,6 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 body["min_p"] = chat_settings.min_p
             if continuing:
                 body["previous_response_id"] = state["response_id"]
-            if integration_ids:
-                body["integrations"] = integration_ids
 
             async def native_events(client, payload):
                 # If MCP permission is denied, retry normal chat without integrations.
@@ -1551,24 +1687,6 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         if response.is_error:
                             detail = (await response.aread()).decode("utf-8", errors="replace")
                             lowered = detail.casefold()
-                            plugin_permission_denied = (
-                                response.status_code in {400, 401, 403}
-                                and "permission denied to use plugin" in lowered
-                                and bool(working.get("integrations"))
-                            )
-                            if plugin_permission_denied:
-                                working.pop("integrations", None)
-                                integration_access["enabled"] = False
-                                yield {
-                                    "type": "warning",
-                                    "message": (
-                                        "LM Studio denied access to one or more MCP plugins. "
-                                        "Chat continued without MCP tools. To enable them, allow "
-                                        "calling servers from mcp.json in LM Studio Server Settings "
-                                        "and use an API token with plugin-use permission."
-                                    ),
-                                }
-                                continue
                             if (
                                 working.get("previous_response_id")
                                 and is_stale_native_response_error(response.status_code, detail)
@@ -1789,7 +1907,12 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             prompt_tokens = usage.get("input_tokens")
             completion_tokens = usage.get("total_output_tokens")
             tokens_per_second = usage.get("tokens_per_second")
-            prompt_ms = (prompt_ended_at - prompt_started_at) * 1000 if prompt_started_at and prompt_ended_at else None
+            prompt_ms = (
+                float(usage["prompt_processing_ms"])
+                if isinstance(usage.get("prompt_processing_ms"), (int, float))
+                else ((prompt_ended_at - prompt_started_at) * 1000
+                      if prompt_started_at is not None and prompt_ended_at is not None else None)
+            )
             time_to_first_ms = (
                 round(float(usage["time_to_first_token_seconds"]) * 1000, 1)
                 if isinstance(usage.get("time_to_first_token_seconds"), (int, float))
@@ -1836,7 +1959,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": snapshot["api_mode"],
-            "integrations_available": len(integration_ids) if integration_access["enabled"] and snapshot["api_mode"] == "lm_studio_native" else 0,
+            "integrations_available": integration_count if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "integrations_configured": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "integration_tools_available": integration_tool_count,
             "tool_calls": tool_calls,
             "unsupported_settings": unsupported_settings,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
