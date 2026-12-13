@@ -1611,7 +1611,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 unsupported_settings.append("repeat_penalty")
 
         if snapshot["api_mode"] == "lm_studio_native" and (
-            chat_settings.reasoning_budget_tokens is not None or integration_ids
+            chat_settings.reasoning_budget_tokens is not None
         ):
             if not LMSTUDIO_CHAT_WORKER.is_file():
                 error_message = "The LM Studio SDK chat worker is missing from this installation. Re-run setup.bat to restore frontend dependencies and worker files."
@@ -1742,6 +1742,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 "repeat_penalty": chat_settings.repeat_penalty,
                 "max_output_tokens": chat_settings.max_output_tokens,
             }
+            if integration_ids:
+                body["integrations"] = integration_ids
+                integration_count = len(integration_ids)
             if chat_settings.system_prompt.strip():
                 body["system_prompt"] = chat_settings.system_prompt
             if chat_settings.top_k is not None:
@@ -1752,8 +1755,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 body["previous_response_id"] = state["response_id"]
 
             async def native_events(client, payload):
-                # If MCP permission is denied, retry normal chat without integrations.
-                # Also retry once without a stale stateful response ID after server restart.
+                # Retry once without a stale response ID after server restart.
+                # Never silently retry a plugin permission failure without MCP tools.
                 working = dict(payload)
                 for _attempt in range(3):
                     async with client.stream(
