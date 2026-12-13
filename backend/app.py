@@ -400,6 +400,16 @@ def format_mcp_permission_error(message: str) -> str:
     )
 
 
+def denied_mcp_integration(message: str) -> str | None:
+    """Identify the single configured MCP plugin that LM Studio explicitly denied."""
+    match = re.search(
+        r"permission denied to use plugin\\s+['\"]([^'\"]+)['\"]",
+        message,
+        re.IGNORECASE,
+    )
+    return match.group(1).strip() if match else None
+
+
 def list_lmstudio_integrations() -> list[str]:
     """Return configured LM Studio MCP plugin IDs, without exposing credentials."""
     try:
@@ -1715,6 +1725,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 summary_calls = event.get("tool_calls")
                                 if isinstance(summary_calls, list):
                                     tool_calls = summary_calls
+                            elif kind == "warning":
+                                yield make_event({
+                                    "type": "warning",
+                                    "message": event.get("message") or "An MCP integration is unavailable for this response.",
+                                })
                             elif kind == "error":
                                 worker_error_seen = True
                                 error_message = event.get("message") or "LM Studio SDK chat failed."
@@ -1767,17 +1782,17 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 body["previous_response_id"] = state["response_id"]
 
             async def native_events(client, payload):
-                # Retry once without a stale response ID after server restart.
-                # Never silently retry a plugin permission failure without MCP tools.
+                # Recover stale state and isolate denied MCP servers without sacrificing the chat.
                 working = dict(payload)
-                for _attempt in range(3):
+                configured_integrations = list(working.get("integrations") or [])
+                max_attempts = len(configured_integrations) + 2
+                for _attempt in range(max_attempts):
                     async with client.stream(
                         "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
                         headers=model_server_headers(), json=working,
                     ) as response:
                         if response.is_error:
                             detail = (await response.aread()).decode("utf-8", errors="replace")
-                            lowered = detail.casefold()
                             if (
                                 working.get("previous_response_id")
                                 and is_stale_native_response_error(response.status_code, detail)
@@ -1785,6 +1800,31 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 working.pop("previous_response_id", None)
                                 working["input"] = format_native_chat_input(request.messages, 0)
                                 continue
+
+                            denied_plugin = denied_mcp_integration(detail)
+                            current_integrations = list(working.get("integrations") or [])
+                            if denied_plugin and denied_plugin in current_integrations:
+                                remaining_integrations = [
+                                    plugin_id for plugin_id in current_integrations
+                                    if plugin_id != denied_plugin
+                                ]
+                                if remaining_integrations:
+                                    working["integrations"] = remaining_integrations
+                                else:
+                                    working.pop("integrations", None)
+                                nonlocal integration_count
+                                integration_count = len(remaining_integrations)
+                                yield {
+                                    "type": "warning",
+                                    "integration_id": denied_plugin,
+                                    "message": (
+                                        f'LM Studio denied MCP integration "{denied_plugin}". '
+                                        "Workspace is continuing this model response without that integration; "
+                                        "other configured integrations remain available."
+                                    ),
+                                }
+                                continue
+
                             error_message = detail or f"LM Studio returned HTTP {response.status_code}."
                             error_message = format_mcp_permission_error(error_message)
                             yield {"type": "error", "message": error_message}
