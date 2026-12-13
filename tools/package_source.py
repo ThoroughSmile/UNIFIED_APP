@@ -3,7 +3,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import os
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "Local-AI-Workspace-0.4.1.zip"
+OUTPUT = ROOT / "Local-AI-Workspace-0.4.2.zip"
 ARCHIVE_ROOT = "Local-AI-Workspace"
 INCLUDE = (
     "README.md", ".gitignore", ".env.example", "setup.bat", "start.bat",
@@ -14,7 +14,7 @@ SKIP_DIRS = {
     ".pytest_cache", "data", "coverage",
 }
 SKIP_SUFFIXES = {".pyc", ".pyo"}
-SKIP_NAMES = {".env", "npm-debug.log", "Local-AI-Workspace-0.4.1.zip"}
+SKIP_NAMES = {".env", "npm-debug.log", "Local-AI-Workspace-0.4.2.zip"}
 
 
 def should_skip(path: Path) -> bool:
@@ -28,9 +28,9 @@ def should_skip(path: Path) -> bool:
 
 sha = os.environ.get("WORKSPACE_SOURCE_SHA", "unknown")
 info = (
-    "Local AI Workspace 0.4.1 build\n"
+    "Local AI Workspace 0.4.2 build\n"
     f"Repository commit: {sha}\n"
-    "Primary areas: Models and Chat; model-folder import and per-model profiles.\n"
+    "Primary areas: Models and Chat; numeric reasoning budgets and LM Studio MCP tools via the SDK.\n"
     "Model settings are stored in the Workspace database, keyed by model identifier.\n"
     "Conversation history and model profiles are local Workspace data.\n"
     "Runtime remains LM Studio. No llmster installation or migration is included.\n"
