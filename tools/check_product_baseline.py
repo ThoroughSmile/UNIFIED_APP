@@ -47,8 +47,23 @@ require('"--copy"' in BACKEND and 'find_lms_executable' in BACKEND,
         "Model imports do not preserve source files or locate the LM Studio CLI.")
 require("reasoning_budget_tokens" in UI and "reasoning_budget_tokens" in BACKEND,
         "The numeric per-model reasoning budget profile setting is missing.")
-require("plugin_permission_denied" in BACKEND and "chatWarning" in UI,
-        "Chat does not recover from a denied optional MCP plugin.")
+WORKER = (ROOT / "frontend" / "scripts" / "lmstudio_chat_worker.mjs").read_text(encoding="utf-8")
+require('"@lmstudio/sdk"' in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
+        "The official LM Studio SDK dependency is missing.")
+require("reasoningBudget:" in WORKER and "model.respond(" in WORKER and "model.act(" in WORKER,
+        "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
+require("sdk_smoke_test.mjs" in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
+        "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
+require("client.plugins.pluginTools(" in WORKER and "maxPredictionRounds" in WORKER,
+        "The native SDK worker does not open and execute LM Studio MCP tool sessions.")
+require("LMSTUDIO_CHAT_WORKER" in BACKEND and "asyncio.create_subprocess_exec" in BACKEND,
+        "The backend does not invoke the native SDK chat worker.")
+require('@app.get("/api/runtime/auth")' in BACKEND and '@app.put("/api/runtime/auth")' in BACKEND,
+        "Local runtime API-token management endpoints are missing.")
+require("saved_runtime_api_key" in BACKEND and "runtime-auth.json" in BACKEND,
+        "The runtime API token is not stored in Workspace's private local data.")
+require("plugin_permission_denied" not in BACKEND,
+        "The old silent MCP permission fallback is still present.")
 require('settings: ModelGenerationSettings' in BACKEND,
         "Chat requests do not accept model generation settings.")
 require('chat_settings.temperature' in BACKEND and 'chat_settings.max_output_tokens' in BACKEND,
@@ -73,7 +88,7 @@ require('call "%~dp0setup.bat" /auto' in START,
         "start.bat no longer runs setup.bat automatically.")
 require('set "NEEDS_SETUP=0"' in START and r"frontend\node_modules" in START,
         "Launcher does not detect incomplete frontend setup.")
-require('call npm --prefix frontend ls react react-dom vite @vitejs/plugin-react --depth=0' in START,
+require('call npm --prefix frontend ls react react-dom vite @vitejs/plugin-react @lmstudio/sdk --depth=0' in START,
         "Launcher does not detect an incomplete frontend dependency installation.")
 require('if /i "%~1"=="/auto" set "SETUP_AUTOMATED=1"' in SETUP,
         "setup.bat does not support noninteractive automatic mode.")
@@ -81,4 +96,4 @@ require('if "%SETUP_AUTOMATED%"=="0" pause' in SETUP,
         "Manual setup pause / automated setup behavior is missing.")
 
 
-print("Workspace baseline verified: Models + Chat; model-folder import; per-model profiles; saved conversations; LM Studio runtime retained.")
+print("Workspace baseline verified: Models + Chat; folder model import; per-model profiles; numeric reasoning; native MCP sessions; local API-token handling.")
