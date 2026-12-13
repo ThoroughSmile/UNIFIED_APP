@@ -964,6 +964,20 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertIn("Current question", sent[1]["input"])
         self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_rebuilt")
 
+    def test_denied_mcp_integration_extracts_only_a_named_plugin(self):
+        self.assertEqual(
+            workspace_module.denied_mcp_integration(
+                '{"error":{"message":"Permission denied to use plugin \'mcp/restricted\'."}}'
+            ),
+            "mcp/restricted",
+        )
+        self.assertIsNone(
+            workspace_module.denied_mcp_integration("Permission denied to use a plugin.")
+        )
+        self.assertIsNone(
+            workspace_module.denied_mcp_integration("Model not found.")
+        )
+
     def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
         with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
             config_path = Path(folder) / "mcp.json"
