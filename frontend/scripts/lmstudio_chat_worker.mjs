@@ -1,4 +1,5 @@
 import { Chat, LMStudioClient } from "@lmstudio/sdk";
+import { resolveLmStudioApiToken } from "./lmstudio_auth.mjs";
 
 function emit(type, payload = {}) {
   process.stdout.write(JSON.stringify({ type, ...payload }) + "\n");
@@ -28,7 +29,7 @@ function finiteNumber(value) {
 function permissionHelp(message, apiTokenPresent) {
   if (/permission denied to use plugin/i.test(message)) {
     return message +
-      "\n\nWorkspace could not open the configured MCP plugin. In LM Studio, open Developer → Server Settings, enable Require Authentication and Allow calling servers from mcp.json, then create or edit an API token with plugin-use permission. Save that token in Workspace's Model server panel and retry.";
+      "\n\nWorkspace could not open the configured MCP plugin. In LM Studio, open Developer → Server Settings, enable Require Authentication and Allow calling servers from mcp.json, and use an API token with plugin-use permission. If those settings are already enabled, check that the server-level plugin-use permission is not denied. Save the LM Studio token in Workspace's Model server panel and retry.";
   }
   if (!apiTokenPresent && /(authentication|required.*token|unauthorized)/i.test(message)) {
     return message +
@@ -41,9 +42,10 @@ async function main() {
   const input = await readInput();
   const settings = input.settings || {};
   const integrations = Array.isArray(input.integrations) ? input.integrations : [];
+  const apiToken = resolveLmStudioApiToken(input.api_token, process.env.LM_API_TOKEN);
   const client = new LMStudioClient({
     baseUrl: toWebSocketUrl(input.base_url),
-    ...(input.api_token ? { apiToken: input.api_token } : {}),
+    ...(apiToken ? { apiToken } : {}),
   });
   const pluginSessions = [];
   const toolCalls = new Map();

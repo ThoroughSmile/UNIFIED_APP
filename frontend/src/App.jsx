@@ -1324,8 +1324,8 @@ export default function App() {
                 </div>
                 <small className="runtime-auth-help">
                   For mcp.json integrations, enable <strong>Require Authentication</strong> and
-                  <strong> Allow calling servers from mcp.json</strong> in LM Studio Developer → Server Settings.
-                  The token must include plugin-use permission. Workspace stores the token locally and never displays it again.
+                  <strong>Allow calling servers from mcp.json</strong> in LM Studio Developer → Server Settings.
+                  Use an LM Studio-generated token with plugin-use permission. Generic Bearer keys cannot authenticate SDK reasoning requests.
                 </small>
               </form>
               {statusMessage && <p className="status-message">{statusMessage}</p>}

@@ -133,7 +133,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
                 patch.object(workspace_module, "LMSTUDIO_CHAT_WORKER", worker),
                 patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test:1234"),
-                patch.object(workspace_module, "active_runtime_api_key", return_value="unit-test-api-token"),
+                patch.object(workspace_module, "active_runtime_api_key", return_value="sk-lm-abcdefgh:abcdefghijklmnopqrst"),
                 patch.object(workspace_module.shutil, "which", return_value="node"),
                 patch.object(workspace_module.asyncio, "create_subprocess_exec", new=fake_subprocess),
             ):
@@ -604,7 +604,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         payload = json.loads(capture["stdin"].decode("utf-8"))
         self.assertEqual(payload["base_url"], "http://lm-studio.test:1234")
-        self.assertEqual(payload["api_token"], "unit-test-api-token")
+        self.assertEqual(payload["api_token"], "sk-lm-abcdefgh:abcdefghijklmnopqrst")
         self.assertEqual(payload["integrations"], ["mcp/project"])
         self.assertEqual(payload["settings"]["reasoning_budget_tokens"], 768)
         self.assertIsInstance(payload["settings"]["reasoning_budget_tokens"], int)
@@ -836,6 +836,8 @@ class WorkspaceApiTests(unittest.TestCase):
         ]
         error = next(event for event in events if event.get("type") == "error")
         self.assertIn("Permission denied to use plugin", error["message"])
+        self.assertIn("Allow calling servers from mcp.json", error["message"])
+        self.assertIn("plugin-use permission", error["message"])
         self.assertFalse(any(event.get("type") == "warning" for event in events))
         metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
         self.assertEqual(metrics["integrations_configured"], 1)
@@ -1111,7 +1113,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         payload = json.loads(capture["stdin"].decode("utf-8"))
         self.assertEqual(payload["integrations"], ["mcp/unified-local-ai-mcp"])
-        self.assertEqual(payload["api_token"], "unit-test-api-token")
+        self.assertEqual(payload["api_token"], "sk-lm-abcdefgh:abcdefghijklmnopqrst")
         self.assertEqual(capture["args"][0], "node")
         events = [
             json.loads(block.split("data:", 1)[1].strip())
@@ -1137,13 +1139,13 @@ class WorkspaceApiTests(unittest.TestCase):
                 self.assertFalse(before.json()["configured"])
 
                 saved = self.client.put("/api/runtime/auth", json={
-                    "api_key": "sk-lm-test-private-token",
+                    "api_key": "sk-lm-abcdefgh:abcdefghijklmnopqrst",
                 })
                 self.assertEqual(saved.status_code, 200)
                 self.assertEqual(saved.json(), {"configured": True, "source": "workspace"})
-                self.assertEqual(workspace_module.active_runtime_api_key(), "sk-lm-test-private-token")
-                self.assertNotIn("sk-lm-test-private-token", saved.text)
-                self.assertNotIn("sk-lm-test-private-token", self.client.get("/api/runtime/auth").text)
+                self.assertEqual(workspace_module.active_runtime_api_key(), "sk-lm-abcdefgh:abcdefghijklmnopqrst")
+                self.assertNotIn("sk-lm-abcdefgh:abcdefghijklmnopqrst", saved.text)
+                self.assertNotIn("sk-lm-abcdefgh:abcdefghijklmnopqrst", self.client.get("/api/runtime/auth").text)
                 self.assertTrue(token_path.is_file())
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(token_path.stat().st_mode), 0o600)

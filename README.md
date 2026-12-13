@@ -19,7 +19,7 @@ The numeric reasoning budget is applied to each native SDK response using LM Stu
 ### Chat
 
 - Use the selected loaded model and its saved generation profile.
-- Use the existing native REST/stateful route for ordinary chats. When a numeric reasoning budget or MCP integrations are requested, use the official LM Studio SDK prediction path (`respond()` / `act()`) so the budget and tool sessions are applied by LM Studio. Retain an OpenAI-compatible API fallback for other compatible servers.
+- Use the existing native REST/stateful route for ordinary chats and MCP-only requests, passing enabled integrations through LM Studio's native chat API. When a numeric reasoning budget is set, use the official LM Studio SDK prediction path (`respond()` / `act()`); if MCP servers are also configured, the SDK opens plugin tool sessions and executes them through `act()`. Retain an OpenAI-compatible API fallback for other compatible servers.
 - Store conversations in a local SQLite database and reopen the most recently updated conversation at startup.
 - Store native response IDs per conversation and model. Rebuild context from the local transcript if the runtime loses its stored thread or the selected model changes.
 - Search, rename, delete, and export conversations.
@@ -30,7 +30,7 @@ The numeric reasoning budget is applied to each native SDK response using LM Stu
 
 ## Runtime support and migration boundary
 
-LM Studio is the initial runtime. The backend uses its native REST API for model discovery, load/unload operations, and ordinary stateful chat. The official `@lmstudio/sdk` WebSocket client is used for advanced chat requests that need a numeric reasoning budget or LM Studio MCP plugin tools. The app retains an OpenAI-compatible fallback for basic chat with already-loaded models.
+LM Studio is the initial runtime. The backend uses its native REST API for model discovery, load/unload operations, and ordinary stateful chat. The official `@lmstudio/sdk` WebSocket client is used for requests with a numeric reasoning budget and for requests that combine a reasoning budget with LM Studio MCP plugin tools. MCP-only requests use the native REST integration field and retain native stateful chat. The app retains an OpenAI-compatible fallback for basic chat with already-loaded models.
 
 In OpenAI-compatible mode, the numeric reasoning budget and native-only sampler settings are retained in the profile but reported as unsupported. Workspace does not send an undocumented REST property or claim those settings were applied.
 
@@ -71,7 +71,7 @@ The configured SQLite database directory must be a real directory. The database 
 The backend defaults to `http://127.0.0.1:1234`. Optional environment variables:
 
 - `MODEL_SERVER_BASE_URL` — base URL for the local model server.
-- `MODEL_SERVER_API_KEY` — optional environment-provided API key for servers requiring authentication. A token can also be entered in the Models → Model server panel; Workspace stores it in `data/runtime-auth.json` without returning it to the UI.
+- `MODEL_SERVER_API_KEY` — optional environment-provided API key for the model server. A token can also be entered in the Models → Model server panel; Workspace stores it in `data/runtime-auth.json` without returning it to the UI. Advanced LM Studio SDK requests require an LM Studio-generated API token; a generic Bearer key cannot authenticate the SDK.
 - `WORKSPACE_DB_PATH` — optional alternate location for the SQLite database.
 - `LMSTUDIO_MCP_CONFIG_PATH` — optional alternate path to LM Studio's `.lmstudio/mcp.json`. By default, Workspace reads the standard file in the current user's home folder and lists enabled MCP integrations without exposing server credentials.
 - `LMSTUDIO_CLI_PATH` — optional full path to the LM Studio `lms` CLI when it is not available on PATH or in its default `.lmstudio/bin` location.

@@ -388,6 +388,18 @@ def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def format_mcp_permission_error(message: str) -> str:
+    """Add targeted LM Studio setup guidance to plugin-use permission failures."""
+    if "permission denied to use plugin" not in message.casefold():
+        return message
+    return message + (
+        "\n\nWorkspace sent the configured MCP integration, but LM Studio denied plugin use. "
+        "In Developer → Server Settings, enable Require Authentication and Allow calling servers from mcp.json. "
+        "Use an LM Studio-generated API token with plugin-use permission. If those settings are already configured, "
+        "check that the server-level plugin-use permission is not denied."
+    )
+
+
 def list_lmstudio_integrations() -> list[str]:
     """Return configured LM Studio MCP plugin IDs, without exposing credentials."""
     try:
@@ -1773,10 +1785,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 working.pop("previous_response_id", None)
                                 working["input"] = format_native_chat_input(request.messages, 0)
                                 continue
-                            yield {
-                                "type": "error",
-                                "message": detail or f"LM Studio returned HTTP {response.status_code}.",
-                            }
+                            error_message = detail or f"LM Studio returned HTTP {response.status_code}."
+                            error_message = format_mcp_permission_error(error_message)
+                            yield {"type": "error", "message": error_message}
                             return
                         async for line in response.aiter_lines():
                             if not line.startswith("data:"):
