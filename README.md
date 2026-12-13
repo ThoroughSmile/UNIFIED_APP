@@ -34,7 +34,7 @@ LM Studio is the initial runtime. The backend uses its native REST API for model
 
 In OpenAI-compatible mode, the numeric reasoning budget and native-only sampler settings are retained in the profile but reported as unsupported. Workspace does not send an undocumented REST property or claim those settings were applied.
 
-Workspace currently connects to a model server that is already running. It does not start or stop the LM Studio process. Start the current LM Studio server outside Workspace. Server lifecycle controls and the proposed llmster migration are Stage 2 runtime work; this 0.4.2 milestone does not install llmster, change the model runtime, or move model files.
+Workspace currently connects to a model server that is already running. It does not start or stop the LM Studio process. Start the current LM Studio server outside Workspace. Server lifecycle controls and the proposed llmster migration are Stage 2 runtime work; this release does not install llmster, change the model runtime, or move model files.
 
 The runtime adapter is kept separate from the product UI so a future llmster provider can reuse the Models page and persistent profiles. Runtime-specific settings will need explicit mapping and capability checks; a saved profile does not guarantee that every setting is supported by every runtime.
 
