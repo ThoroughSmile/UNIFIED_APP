@@ -817,7 +817,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 "min_p": 0.05,
                 "repeat_penalty": 1.1,
                 "max_output_tokens": 384,
-                "reasoning": "balanced",
+                "reasoning_budget_tokens": 768,
             },
         }
         saved = self.client.put("/api/models/settings", json=payload)
@@ -828,7 +828,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertFalse(profile["load_settings"]["flash_attention"])
         self.assertFalse(profile["load_settings"]["offload_kv_cache_to_gpu"])
         self.assertEqual(profile["generation_settings"]["max_output_tokens"], 384)
-        self.assertEqual(profile["generation_settings"]["reasoning"], "balanced")
+        self.assertEqual(profile["generation_settings"]["reasoning_budget_tokens"], 768)
 
         listed = self.client.get("/api/models/settings")
         self.assertEqual(listed.status_code, 200)
@@ -893,7 +893,7 @@ class WorkspaceApiTests(unittest.TestCase):
                     "min_p": 0.04,
                     "repeat_penalty": 1.12,
                     "max_output_tokens": 256,
-                    "reasoning": "low",
+                    "reasoning_budget_tokens": 640,
                 },
             })
 
@@ -908,7 +908,13 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(body["min_p"], 0.04)
         self.assertEqual(body["repeat_penalty"], 1.12)
         self.assertEqual(body["max_output_tokens"], 256)
-        self.assertEqual(body["reasoning"], "low")
+        self.assertNotIn("reasoning", body)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertIn("reasoning_budget_tokens", metrics["unsupported_settings"])
 
     def test_model_load_forwards_advanced_saved_load_settings(self):
         sent_requests = []
@@ -956,6 +962,119 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertTrue(sent_requests[0]["flash_attention"])
         self.assertFalse(sent_requests[0]["offload_kv_cache_to_gpu"])
         self.assertEqual(sent_requests[0]["num_experts"], 2)
+
+    def test_mcp_permission_denial_retries_chat_without_integrations(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP permission fallback"})
+        conversation_id = created.json()["id"]
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": ["mcp/unified-local-ai-mcp"],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/chat":
+                return httpx.Response(404, text="unexpected endpoint")
+            payload = json.loads(outgoing.content)
+            sent_requests.append(payload)
+            if payload.get("integrations"):
+                return httpx.Response(403, text=json.dumps({
+                    "error": {
+                        "message": "Permission denied to use plugin 'mcp/unified-local-ai-mcp'.",
+                        "type": "invalid_request",
+                        "param": "integrations",
+                    }
+                }))
+            event = {"type": "chat.end", "result": {
+                "response_id": "resp_without_mcp",
+                "output": [{"type": "message", "content": "I can still answer without tools."}],
+                "stats": {"input_tokens": 5, "total_output_tokens": 9},
+            }}
+            stream = "data: " + json.dumps(event) + "\n\n"
+            return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [{"role": "user", "content": "Reply normally."}],
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        self.assertTrue(any(event.get("type") == "warning" for event in events))
+        self.assertTrue(any(event.get("type") == "metrics" for event in events))
+        self.assertEqual(len(sent_requests), 2)
+        self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
+        self.assertNotIn("integrations", sent_requests[1])
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_available"], 0)
+
+    def test_model_folder_import_cancellation_is_a_noop(self):
+        with (
+            patch.object(workspace_module, "choose_model_folder", return_value=None),
+            patch.object(workspace_module, "find_lms_executable") as find_lms,
+        ):
+            response = self.client.post("/api/models/import-folder")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["cancelled"])
+        find_lms.assert_not_called()
+
+    def test_model_folder_import_uses_copy_and_imports_nested_gguf_files(self):
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self):
+                return b"Imported successfully", b""
+
+        calls = []
+
+        async def fake_subprocess(*args, **kwargs):
+            calls.append(args)
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory(prefix="workspace-model-import-") as folder:
+            root = Path(folder)
+            nested = root / "quantizations"
+            nested.mkdir()
+            source = nested / "example-q4_k_m.gguf"
+            source.write_bytes(b"GGUF placeholder")
+            with (
+                patch.object(workspace_module, "choose_model_folder", return_value=root),
+                patch.object(workspace_module, "find_lms_executable", return_value="lms"),
+                patch.object(workspace_module.asyncio, "create_subprocess_exec", new=fake_subprocess),
+            ):
+                response = self.client.post("/api/models/import-folder")
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(response.json()["imported"]), 1)
+            self.assertFalse(response.json()["failed"])
+            self.assertEqual(calls[0][0:3], ("lms", "import", str(source)))
+            self.assertIn("--copy", calls[0])
+            self.assertIn("--yes", calls[0])
+            self.assertIn("--user-repo", calls[0])
+            self.assertTrue(source.exists(), "The source model file must not be moved or deleted.")
+
+    def test_model_folder_import_rejects_folder_without_gguf(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-empty-model-folder-") as folder:
+            with patch.object(workspace_module, "choose_model_folder", return_value=Path(folder)):
+                response = self.client.post("/api/models/import-folder")
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("No GGUF model files", response.text)
+
 
 if __name__ == "__main__":
     unittest.main()
