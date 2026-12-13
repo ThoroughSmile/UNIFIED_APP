@@ -723,6 +723,124 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(compatible_body["top_p"], 0.88)
         self.assertEqual(compatible_body["max_tokens"], 123)
 
+
+    def test_native_rest_chat_sends_configured_mcp_integrations_and_streams_tool_results(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP REST integration"})
+        conversation_id = created.json()["id"]
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": ["mcp/unified-local-ai-mcp"],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/chat":
+                return httpx.Response(404, text="unexpected endpoint")
+            payload = json.loads(outgoing.content)
+            sent_requests.append(payload)
+            events = [
+                {"type": "tool_call.start", "tool": "search_project",
+                 "provider_info": {"plugin_id": "mcp/unified-local-ai-mcp"}},
+                {"type": "tool_call.arguments", "tool": "search_project",
+                 "arguments": {"query": "README"}},
+                {"type": "tool_call.success", "tool": "search_project",
+                 "arguments": {"query": "README"}, "output": "README.md found",
+                 "provider_info": {"plugin_id": "mcp/unified-local-ai-mcp"}},
+                {"type": "message.delta", "content": "I found README.md."},
+                {"type": "chat.end", "result": {
+                    "response_id": "resp_mcp_test",
+                    "output": [{"type": "message", "content": "I found README.md."}],
+                    "stats": {"input_tokens": 18, "total_output_tokens": 9, "tokens_per_second": 6.0},
+                }},
+            ]
+            stream = "".join("data: " + json.dumps(event) + "\\n\\n" for event in events)
+            return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [{"role": "user", "content": "Search the project for README."}],
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 1)
+        self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\\n\\n") if "data:" in block
+        ]
+        tool_events = [event for event in events if event.get("type") == "tool_call"]
+        self.assertEqual([event["call"]["status"] for event in tool_events],
+                         ["running", "running", "complete"])
+        self.assertEqual(tool_events[-1]["call"]["output"], "README.md found")
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_available"], 1)
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["input_tokens"], 18)
+        self.assertEqual(metrics["tokens_per_second"], 6.0)
+
+    def test_native_rest_mcp_permission_denial_is_not_retried_without_integrations(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP permission denial"})
+        conversation_id = created.json()["id"]
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": ["mcp/unified-local-ai-mcp"],
+            }
+
+        async def mock_handler(outgoing):
+            payload = json.loads(outgoing.content)
+            sent_requests.append(payload)
+            return httpx.Response(403, text=json.dumps({
+                "error": {
+                    "message": "Permission denied to use plugin 'mcp/unified-local-ai-mcp'.",
+                    "type": "invalid_request",
+                    "param": "integrations",
+                }
+            }))
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [{"role": "user", "content": "Use the configured MCP tool."}],
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 1)
+        self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\\n\\n") if "data:" in block
+        ]
+        error = next(event for event in events if event.get("type") == "error")
+        self.assertIn("Permission denied to use plugin", error["message"])
+        self.assertFalse(any(event.get("type") == "warning" for event in events))
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["integrations_available"], 1)
+
     def test_native_chat_continues_previous_response_for_same_model(self):
         created = self.client.post("/api/conversations", json={"title": "Continuation test"})
         conversation_id = created.json()["id"]
