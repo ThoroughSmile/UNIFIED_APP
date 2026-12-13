@@ -73,6 +73,23 @@ async function main() {
     }
   }
 
+  function recordPredictionResult(result) {
+    const stats = result?.stats || {};
+    const promptTokens = finiteNumber(stats.promptTokensCount);
+    const outputTokens = finiteNumber(stats.predictedTokensCount);
+    const tokensPerSecond = finiteNumber(stats.tokensPerSecond);
+    const ttft = finiteNumber(stats.timeToFirstTokenSec);
+    if (promptTokens !== null) usage.input_tokens += promptTokens;
+    if (outputTokens !== null) usage.total_output_tokens += outputTokens;
+    if (tokensPerSecond !== null && tokensPerSecond > 0 && outputTokens !== null) {
+      weightedGenerationSeconds += outputTokens / tokensPerSecond;
+      generationStatsSeen = true;
+    }
+    if (usage.time_to_first_token_seconds === null && ttft !== null) {
+      usage.time_to_first_token_seconds = ttft;
+    }
+  }
+
   const predictionOptions = {
     temperature: settings.temperature,
     topPSampling: settings.top_p,
@@ -98,22 +115,6 @@ async function main() {
     onPromptProcessingProgress(progress) {
       recordPromptProgress(progress);
     },
-    onPredictionCompleted(result) {
-      const stats = result?.stats || {};
-      const promptTokens = finiteNumber(stats.promptTokensCount);
-      const outputTokens = finiteNumber(stats.predictedTokensCount);
-      const tokensPerSecond = finiteNumber(stats.tokensPerSecond);
-      const ttft = finiteNumber(stats.timeToFirstTokenSec);
-      if (promptTokens !== null) usage.input_tokens += promptTokens;
-      if (outputTokens !== null) usage.total_output_tokens += outputTokens;
-      if (tokensPerSecond !== null && tokensPerSecond > 0 && outputTokens !== null) {
-        weightedGenerationSeconds += outputTokens / tokensPerSecond;
-        generationStatsSeen = true;
-      }
-      if (usage.time_to_first_token_seconds === null && ttft !== null) {
-        usage.time_to_first_token_seconds = ttft;
-      }
-    },
   };
 
   function callKey(roundIndex, callId) {
@@ -123,6 +124,9 @@ async function main() {
   const actionCallbacks = {
     ...predictionOptions,
     onFirstToken() {},
+    onPredictionCompleted(result) {
+      recordPredictionResult(result);
+    },
     onPromptProcessingProgress(_roundIndex, progress) {
       recordPromptProgress(progress);
     },
@@ -224,7 +228,8 @@ async function main() {
         },
       };
       const prediction = model.respond({ messages }, responseOptions);
-      await prediction;
+      const result = await prediction;
+      recordPredictionResult(result);
     }
 
     usage.tokens_per_second = generationStatsSeen && weightedGenerationSeconds > 0
