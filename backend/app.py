@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-APP_NAME = "Local AI Workspace API"
+APP_NAME = "UNIFIED PROJECT — Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
 LMSTUDIO_MCP_CONFIG_PATH = Path(
@@ -32,7 +32,7 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 LMSTUDIO_CHAT_WORKER = FRONTEND_DIR / "scripts" / "lmstudio_chat_worker.mjs"
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-app = FastAPI(title=APP_NAME, version="0.4.2")
+app = FastAPI(title=APP_NAME, version="1.0.0")
 
 
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
