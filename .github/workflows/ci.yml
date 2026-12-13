@@ -43,7 +43,7 @@ jobs:
         run: npm run build
 
   package:
-    name: Build canonical Workspace 0.4.1 package
+    name: Build canonical Workspace 0.4.2 package
     needs: checks
     runs-on: ubuntu-latest
     steps:
@@ -74,6 +74,6 @@ jobs:
         run: python tools/package_source.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Local-AI-Workspace-0.4.1
-          path: Local-AI-Workspace-0.4.1.zip
+          name: Local-AI-Workspace-0.4.2
+          path: Local-AI-Workspace-0.4.2.zip
           if-no-files-found: error
