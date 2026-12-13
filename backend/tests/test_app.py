@@ -790,8 +790,8 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(metrics["input_tokens"], 18)
         self.assertEqual(metrics["tokens_per_second"], 6.0)
 
-    def test_native_rest_mcp_permission_denial_is_not_retried_without_integrations(self):
-        created = self.client.post("/api/conversations", json={"title": "MCP permission denial"})
+    def test_native_rest_mcp_permission_denial_skips_only_failed_plugin_and_continues(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP permission isolation"})
         conversation_id = created.json()["id"]
         sent_requests = []
 
@@ -800,19 +800,32 @@ class WorkspaceApiTests(unittest.TestCase):
                 "connected": True,
                 "api_mode": "lm_studio_native",
                 "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
-                "integrations": ["mcp/unified-local-ai-mcp"],
+                "integrations": ["mcp/unified-local-ai-mcp", "mcp/healthy"],
             }
 
         async def mock_handler(outgoing):
             payload = json.loads(outgoing.content)
             sent_requests.append(payload)
-            return httpx.Response(403, text=json.dumps({
-                "error": {
-                    "message": "Permission denied to use plugin 'mcp/unified-local-ai-mcp'.",
-                    "type": "invalid_request",
-                    "param": "integrations",
-                }
-            }))
+            integrations = payload.get("integrations") or []
+            if "mcp/unified-local-ai-mcp" in integrations:
+                return httpx.Response(403, text=json.dumps({
+                    "error": {
+                        "message": "Permission denied to use plugin 'mcp/unified-local-ai-mcp'.",
+                        "type": "invalid_request",
+                        "param": "integrations",
+                    }
+                }))
+            self.assertEqual(integrations, ["mcp/healthy"])
+            events = [
+                {"type": "message.delta", "content": "The model can still answer."},
+                {"type": "chat.end", "result": {
+                    "response_id": "resp_permission_recovery",
+                    "output": [{"type": "message", "content": "The model can still answer."}],
+                    "stats": {"input_tokens": 12, "total_output_tokens": 7, "tokens_per_second": 5.0},
+                }},
+            ]
+            stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
 
         def client_factory(*args, **kwargs):
             return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
@@ -828,19 +841,26 @@ class WorkspaceApiTests(unittest.TestCase):
             })
 
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(len(sent_requests), 1)
-        self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
+        self.assertEqual(len(sent_requests), 2)
+        self.assertEqual(
+            sent_requests[0]["integrations"],
+            ["mcp/unified-local-ai-mcp", "mcp/healthy"],
+        )
+        self.assertEqual(sent_requests[1]["integrations"], ["mcp/healthy"])
         events = [
             json.loads(block.split("data:", 1)[1].strip())
             for block in response.text.split("\n\n") if "data:" in block
         ]
-        error = next(event for event in events if event.get("type") == "error")
-        self.assertIn("Permission denied to use plugin", error["message"])
-        self.assertIn("Allow calling servers from mcp.json", error["message"])
-        self.assertIn("plugin-use permission", error["message"])
-        self.assertFalse(any(event.get("type") == "warning" for event in events))
+        warning = next(event for event in events if event.get("type") == "warning")
+        self.assertEqual(warning["integration_id"], "mcp/unified-local-ai-mcp")
+        self.assertIn("continuing this model response", warning["message"])
+        self.assertTrue(any(
+            event.get("type") == "delta" and "model can still answer" in event.get("content", "")
+            for event in events
+        ))
+        self.assertFalse(any(event.get("type") == "error" for event in events))
         metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
-        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["integrations_configured"], 2)
         self.assertEqual(metrics["integrations_available"], 1)
 
     def test_native_chat_continues_previous_response_for_same_model(self):
@@ -1096,6 +1116,40 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertTrue(sent_requests[0]["flash_attention"])
         self.assertFalse(sent_requests[0]["offload_kv_cache_to_gpu"])
         self.assertEqual(sent_requests[0]["num_experts"], 2)
+
+    def test_sdk_chat_forwards_mcp_unavailable_warning_and_still_streams_response(self):
+        response, capture = self.run_sdk_chat_with_lines(
+            [
+                {
+                    "type": "warning",
+                    "integration_id": "mcp/unified-local-ai-mcp",
+                    "message": 'LM Studio denied MCP integration "mcp/unified-local-ai-mcp". The model response is continuing without that integration.',
+                },
+                {"type": "ready", "integration_count": 0, "configured_integration_count": 1, "tool_count": 0},
+                {"type": "delta", "content": "The model remains available."},
+                {"type": "summary", "usage": {
+                    "input_tokens": 8, "total_output_tokens": 6,
+                    "reasoning_output_tokens": 0, "tokens_per_second": 4.0,
+                }, "integration_count": 0, "configured_integration_count": 1, "tool_count": 0},
+            ],
+            ["mcp/unified-local-ai-mcp"],
+            settings={"reasoning_budget_tokens": 512},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        warning = next(event for event in events if event.get("type") == "warning")
+        self.assertIn("mcp/unified-local-ai-mcp", warning["message"])
+        self.assertTrue(any(
+            event.get("type") == "delta" and "model remains available" in event.get("content", "")
+            for event in events
+        ))
+        self.assertFalse(any(event.get("type") == "error" for event in events))
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["integrations_available"], 0)
 
     def test_mcp_permission_denial_is_reported_without_retrying_without_tools(self):
         response, capture = self.run_sdk_chat_with_lines(
