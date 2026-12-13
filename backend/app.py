@@ -403,7 +403,7 @@ def format_mcp_permission_error(message: str) -> str:
 def denied_mcp_integration(message: str) -> str | None:
     """Identify the single configured MCP plugin that LM Studio explicitly denied."""
     match = re.search(
-        r"permission denied to use plugin\\s+['\"]([^'\"]+)['\"]",
+        r"permission denied to use plugin\s+['\"]([^'\"]+)['\"]",
         message,
         re.IGNORECASE,
     )
