@@ -27,6 +27,9 @@ LMSTUDIO_MCP_CONFIG_PATH = Path(
 ).expanduser()
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
+RUNTIME_AUTH_PATH = DATABASE_PATH.parent / "runtime-auth.json"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+LMSTUDIO_CHAT_WORKER = FRONTEND_DIR / "scripts" / "lmstudio_chat_worker.mjs"
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
 app = FastAPI(title=APP_NAME, version="0.4.2")
@@ -301,10 +304,83 @@ def on_startup() -> None:
     initialize_database()
 
 
+def saved_runtime_api_key() -> str:
+    """Read the optional Workspace-managed runtime token without following symlinks."""
+    try:
+        info = RUNTIME_AUTH_PATH.lstat()
+    except FileNotFoundError:
+        return ""
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError("Workspace runtime-auth.json must be a regular file.")
+    try:
+        payload = json.loads(RUNTIME_AUTH_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            "Workspace runtime-auth.json is unreadable. Clear or replace the saved token in Workspace Settings."
+        ) from error
+    token = payload.get("api_key", "") if isinstance(payload, dict) else ""
+    if not isinstance(token, str):
+        raise RuntimeError("Workspace runtime-auth.json contains an invalid token value.")
+    return token.strip()
+
+
+def active_runtime_api_key() -> str:
+    return saved_runtime_api_key() or MODEL_SERVER_API_KEY
+
+
+def runtime_auth_status() -> dict:
+    if saved_runtime_api_key():
+        return {"configured": True, "source": "workspace"}
+    if MODEL_SERVER_API_KEY:
+        return {"configured": True, "source": "environment"}
+    return {"configured": False, "source": "none"}
+
+
+def save_runtime_api_key(token: str) -> dict:
+    """Atomically store or clear the local API token with user-only POSIX permissions."""
+    token = token.strip()
+    if not token:
+        try:
+            info = RUNTIME_AUTH_PATH.lstat()
+        except FileNotFoundError:
+            return runtime_auth_status()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Workspace runtime-auth.json must be a regular file.")
+        RUNTIME_AUTH_PATH.unlink()
+        return runtime_auth_status()
+
+    RUNTIME_AUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        current = RUNTIME_AUTH_PATH.lstat()
+        if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+            raise RuntimeError("Workspace runtime-auth.json must be a regular file.")
+    except FileNotFoundError:
+        pass
+
+    temporary = RUNTIME_AUTH_PATH.with_name(
+        RUNTIME_AUTH_PATH.name + "." + uuid.uuid4().hex + ".tmp"
+    )
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump({"api_key": token}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            temporary.chmod(0o600)
+        os.replace(temporary, RUNTIME_AUTH_PATH)
+        if os.name != "nt":
+            RUNTIME_AUTH_PATH.chmod(0o600)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return runtime_auth_status()
+
+
 def model_server_headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    if MODEL_SERVER_API_KEY:
-        headers["Authorization"] = f"Bearer {MODEL_SERVER_API_KEY}"
+    api_key = active_runtime_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
 
