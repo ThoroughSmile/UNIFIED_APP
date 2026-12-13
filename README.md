@@ -1,6 +1,6 @@
 # Local AI Workspace
 
-**Workspace 0.4.1** is a local-first interface for adding and managing local models, saving per-model settings, and chatting with them. Model configuration belongs to Workspace rather than being scattered across runtime-specific screens.
+**Workspace 0.4.2** is a local-first interface for adding and managing local models, saving per-model settings, and chatting with them. Model configuration belongs to Workspace rather than being scattered across runtime-specific screens.
 
 ## Product areas
 
@@ -14,27 +14,27 @@
 - Save and reset model profiles. Copy the active load configuration from an already-loaded model when the runtime reports it. Import/export Workspace profile JSON, and import LM Studio preset JSON by mapping recognized system-prompt, sampling, response-limit, and legacy load fields into the selected model profile. Profiles are stored in Workspace's SQLite database; model files remain in the runtime's existing model library.
 - Chat uses the selected model's saved generation profile.
 
-The reasoning budget is saved per model, with blank meaning unrestricted/default and zero meaning end thinking immediately. LM Studio's public REST chat endpoint currently exposes named reasoning levels rather than a numeric token-budget parameter, so Workspace saves this value but does not enforce it during chat yet. The value is not translated into another reasoning mode.
+The numeric reasoning budget is applied to each native SDK response using LM Studio's `reasoningBudget` prediction setting. It is separate from the overall response-token limit. Blank leaves the runtime's model default in control; zero sets a zero-token reasoning limit. The selected runtime model/template must support reasoning sections for the limit to have an effect. When a budget is set, Workspace uses the official LM Studio SDK `respond()` path; it does not translate the number into a named reasoning level.
 
 ### Chat
 
 - Use the selected loaded model and its saved generation profile.
-- Prefer the connected runtime's native stateful chat API, while retaining an OpenAI-compatible API fallback.
+- Use the existing native REST/stateful route for ordinary chats. When a numeric reasoning budget or MCP integrations are requested, use the official LM Studio SDK prediction path (`respond()` / `act()`) so the budget and tool sessions are applied by LM Studio. Retain an OpenAI-compatible API fallback for other compatible servers.
 - Store conversations in a local SQLite database and reopen the most recently updated conversation at startup.
 - Store native response IDs per conversation and model. Rebuild context from the local transcript if the runtime loses its stored thread or the selected model changes.
 - Search, rename, delete, and export conversations.
 - Keep model reasoning separate from the visible answer.
-- Use MCP servers registered in LM Studio when the server and API token permit plugin access. If LM Studio denies optional MCP access, Workspace retries normal chat without integrations and displays a warning instead of failing the response.
+- Execute tools from the enabled `mcp/<server-id>` integrations configured in LM Studio's `mcp.json` using the SDK's plugin tool sessions and `act()` loop. Tool calls, arguments, results, and failures are streamed into the chat. A permission denial is shown as an error; Workspace never silently retries without tools.
 - Show token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
 - Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection.
 
 ## Runtime support and migration boundary
 
-LM Studio is the initial runtime. The backend prefers its native `/api/v1/*` API because Workspace uses the native model library, load/unload operations, richer streaming events, separate reasoning streams, and runtime metadata. The app retains an OpenAI-compatible fallback for basic chat with already-loaded models.
+LM Studio is the initial runtime. The backend uses its native REST API for model discovery, load/unload operations, and ordinary stateful chat. The official `@lmstudio/sdk` WebSocket client is used for advanced chat requests that need a numeric reasoning budget or LM Studio MCP plugin tools. The app retains an OpenAI-compatible fallback for basic chat with already-loaded models.
 
-The numeric reasoning budget is saved but is not sent as an undocumented REST property. In compatibility mode, only portable settings such as the system prompt, temperature, top-p, and maximum output tokens are sent; native-only sampler settings are retained in the profile but are not falsely presented as applied when the fallback cannot support them.
+In OpenAI-compatible mode, the numeric reasoning budget and native-only sampler settings are retained in the profile but reported as unsupported. Workspace does not send an undocumented REST property or claim those settings were applied.
 
-Workspace currently connects to a model server that is already running. It does not start or stop the LM Studio process. Start the current LM Studio server outside Workspace. Server lifecycle controls and the proposed llmster migration are Stage 2 runtime work; this 0.4.0 milestone does not install llmster, change the model runtime, or move model files.
+Workspace currently connects to a model server that is already running. It does not start or stop the LM Studio process. Start the current LM Studio server outside Workspace. Server lifecycle controls and the proposed llmster migration are Stage 2 runtime work; this 0.4.2 milestone does not install llmster, change the model runtime, or move model files.
 
 The runtime adapter is kept separate from the product UI so a future llmster provider can reuse the Models page and persistent profiles. Runtime-specific settings will need explicit mapping and capability checks; a saved profile does not guarantee that every setting is supported by every runtime.
 
@@ -71,18 +71,19 @@ The configured SQLite database directory must be a real directory. The database 
 The backend defaults to `http://127.0.0.1:1234`. Optional environment variables:
 
 - `MODEL_SERVER_BASE_URL` — base URL for the local model server.
-- `MODEL_SERVER_API_KEY` — optional API key for servers requiring authentication.
+- `MODEL_SERVER_API_KEY` — optional environment-provided API key for servers requiring authentication. A token can also be entered in the Models → Model server panel; Workspace stores it in `data/runtime-auth.json` without returning it to the UI.
 - `WORKSPACE_DB_PATH` — optional alternate location for the SQLite database.
 - `LMSTUDIO_MCP_CONFIG_PATH` — optional alternate path to LM Studio's `.lmstudio/mcp.json`. By default, Workspace reads the standard file in the current user's home folder and lists enabled MCP integrations without exposing server credentials.
 - `LMSTUDIO_CLI_PATH` — optional full path to the LM Studio `lms` CLI when it is not available on PATH or in its default `.lmstudio/bin` location.
 
-The backend binds to loopback and validates request Host and browser Origin headers. Only the local Workspace UI/backend ports are accepted as an additional defense against DNS rebinding to the unauthenticated local API.
+The backend binds to loopback and validates request Host and browser Origin headers. The locally saved LM Studio token is stored separately from the conversation database; POSIX installs restrict the token file to mode `0600`. The token is never returned by the token-status API.
 
 ## Development and verification
 
 - `backend/` — FastAPI service, runtime adapter, SQLite storage, and tests.
 - `frontend/` — React/Vite interface.
-- `tools/check_product_baseline.py` — checks the Models and Chat areas, model-folder import, profile persistence, denied-MCP recovery, disconnected-runtime UI protections, automatic Windows setup, and the LM Studio/llmster migration boundary.
+- `tools/check_product_baseline.py` — checks the Models and Chat areas, model-folder import, numeric reasoning-budget SDK path, MCP plugin execution, local API-token handling, disconnected-runtime protections, automatic Windows setup, and the LM Studio/llmster migration boundary.
+- `frontend/scripts/lmstudio_chat_worker.mjs` — runs advanced LM Studio SDK predictions, applies numeric reasoning budgets, and executes configured MCP plugin tools.
 - `frontend/src/runtimeSnapshot.test.mjs` — verifies disconnected and irregular model-server responses are normalized before rendering.
 - `tools/package_source.py` — creates a clean source package, excluding runtime data, secrets, environments, and installed dependencies.
 - `.github/workflows/ci.yml` — backend tests and frontend build on Windows and Ubuntu, followed by a canonical source artifact.
@@ -97,7 +98,7 @@ backend\\.venv\\Scripts\\python.exe -m unittest discover -s backend/tests -v
 Build the frontend from `frontend/`:
 
 ```powershell
-npm ci
+npm install
 npm test
 npm run build
 ```
