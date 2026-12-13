@@ -211,7 +211,7 @@ async function main() {
     }
 
     if (tools.length > 0) {
-      await model.act(messages, tools, {
+      await model.act({ messages }, tools, {
         ...actionCallbacks,
         maxPredictionRounds: 8,
         allowParallelToolExecution: false,
@@ -223,7 +223,7 @@ async function main() {
           recordPromptProgress(progress);
         },
       };
-      const prediction = model.respond(messages, responseOptions);
+      const prediction = model.respond({ messages }, responseOptions);
       await prediction;
     }
 
