@@ -60,6 +60,19 @@ async function main() {
   let promptProcessingStart = null;
   let promptProcessingEnd = null;
 
+  function recordPromptProgress(progress) {
+    const now = performance.now();
+    if (progress <= 0 && promptProcessingStart === null) promptProcessingStart = now;
+    if (progress >= 1) {
+      promptProcessingEnd = now;
+      if (promptProcessingStart !== null) {
+        usage.prompt_processing_ms = (usage.prompt_processing_ms || 0) +
+          Math.max(0, promptProcessingEnd - promptProcessingStart);
+      }
+      promptProcessingStart = null;
+    }
+  }
+
   const predictionOptions = {
     temperature: settings.temperature,
     topPSampling: settings.top_p,
@@ -82,19 +95,8 @@ async function main() {
         emit("delta", { content });
       }
     },
-    onPromptProcessingProgress(_roundIndex, progress) {
-      const now = performance.now();
-      if (progress <= 0 && promptProcessingStart === null) promptProcessingStart = now;
-      if (progress >= 1) {
-        promptProcessingEnd = now;
-        if (promptProcessingStart !== null) {
-          usage.prompt_processing_ms = Math.max(
-            usage.prompt_processing_ms || 0,
-            promptProcessingEnd - promptProcessingStart,
-          );
-        }
-        promptProcessingStart = null;
-      }
+    onPromptProcessingProgress(progress) {
+      recordPromptProgress(progress);
     },
     onPredictionCompleted(result) {
       const stats = result?.stats || {};
@@ -121,6 +123,9 @@ async function main() {
   const actionCallbacks = {
     ...predictionOptions,
     onFirstToken() {},
+    onPromptProcessingProgress(_roundIndex, progress) {
+      recordPromptProgress(progress);
+    },
     onToolCallRequestStart(roundIndex, callId, info) {
       const key = callKey(roundIndex, callId);
       const call = {
@@ -212,14 +217,25 @@ async function main() {
         allowParallelToolExecution: false,
       });
     } else {
-      const prediction = model.respond(messages, predictionOptions);
+      const responseOptions = {
+        ...predictionOptions,
+        onPromptProcessingProgress(progress) {
+          recordPromptProgress(progress);
+        },
+      };
+      const prediction = model.respond(messages, responseOptions);
       await prediction;
     }
 
     usage.tokens_per_second = generationStatsSeen && weightedGenerationSeconds > 0
       ? usage.total_output_tokens / weightedGenerationSeconds
       : null;
-    emit("summary", { usage, tool_calls: Array.from(toolCalls.values()) });
+    emit("summary", {
+      usage,
+      tool_calls: Array.from(toolCalls.values()),
+      integration_count: integrations.length,
+      tool_count: tools.length,
+    });
   } catch (error) {
     const message = permissionHelp(
       error instanceof Error ? error.message : String(error),
