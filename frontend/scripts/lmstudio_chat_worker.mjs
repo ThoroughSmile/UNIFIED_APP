@@ -1,0 +1,245 @@
+import { LMStudioClient } from "@lmstudio/sdk";
+
+function emit(type, payload = {}) {
+  process.stdout.write(JSON.stringify({ type, ...payload }) + "\n");
+}
+
+async function readInput() {
+  let raw = "";
+  for await (const chunk of process.stdin) raw += chunk;
+  return JSON.parse(raw);
+}
+
+function toWebSocketUrl(baseUrl) {
+  const url = new URL(baseUrl);
+  if (url.protocol === "http:") url.protocol = "ws:";
+  else if (url.protocol === "https:") url.protocol = "wss:";
+  if (!["ws:", "wss:"].includes(url.protocol)) {
+    throw new Error("LM Studio base URL must use HTTP or HTTPS.");
+  }
+  url.pathname = url.pathname.replace(/\/$/, "");
+  return url.toString().replace(/\/$/, "");
+}
+
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function permissionHelp(message, apiTokenPresent) {
+  if (/permission denied to use plugin/i.test(message)) {
+    return message +
+      "\n\nWorkspace could not open the configured MCP plugin. In LM Studio, open Developer → Server Settings, enable Require Authentication and Allow calling servers from mcp.json, then create or edit an API token with plugin-use permission. Save that token in Workspace's Model server panel and retry.";
+  }
+  if (!apiTokenPresent && /(authentication|required.*token|unauthorized)/i.test(message)) {
+    return message +
+      "\n\nThis LM Studio server requires an API token. Create one in Developer → Server Settings → Manage Tokens, then save it in Workspace's Model server panel.";
+  }
+  return message;
+}
+
+async function main() {
+  const input = await readInput();
+  const settings = input.settings || {};
+  const integrations = Array.isArray(input.integrations) ? input.integrations : [];
+  const client = new LMStudioClient({
+    baseUrl: toWebSocketUrl(input.base_url),
+    ...(input.api_token ? { apiToken: input.api_token } : {}),
+  });
+  const pluginSessions = [];
+  const toolCalls = new Map();
+  const usage = {
+    input_tokens: 0,
+    total_output_tokens: 0,
+    tokens_per_second: null,
+    time_to_first_token_seconds: null,
+    reasoning_output_tokens: 0,
+    prompt_processing_ms: null,
+  };
+  let weightedGenerationSeconds = 0;
+  let generationStatsSeen = false;
+  let promptProcessingStart = null;
+  let promptProcessingEnd = null;
+
+  const predictionOptions = {
+    temperature: settings.temperature,
+    topPSampling: settings.top_p,
+    repeatPenalty: settings.repeat_penalty,
+    maxTokens: settings.max_output_tokens,
+    ...(settings.top_k == null ? {} : { topKSampling: settings.top_k }),
+    ...(settings.min_p == null ? {} : { minPSampling: settings.min_p }),
+    ...(settings.reasoning_budget_tokens == null
+      ? {}
+      : { reasoningBudget: settings.reasoning_budget_tokens }),
+    onPredictionFragment(fragment) {
+      const content = typeof fragment.content === "string" ? fragment.content : "";
+      if (!content || fragment.reasoningType === "reasoningStartTag" ||
+          fragment.reasoningType === "reasoningEndTag") return;
+      const tokens = finiteNumber(fragment.tokensCount) || 0;
+      if (fragment.reasoningType === "reasoning") {
+        usage.reasoning_output_tokens += tokens;
+        emit("reasoning", { content });
+      } else {
+        emit("delta", { content });
+      }
+    },
+    onPromptProcessingProgress(_roundIndex, progress) {
+      const now = performance.now();
+      if (progress <= 0 && promptProcessingStart === null) promptProcessingStart = now;
+      if (progress >= 1) {
+        promptProcessingEnd = now;
+        if (promptProcessingStart !== null) {
+          usage.prompt_processing_ms = Math.max(
+            usage.prompt_processing_ms || 0,
+            promptProcessingEnd - promptProcessingStart,
+          );
+        }
+        promptProcessingStart = null;
+      }
+    },
+    onPredictionCompleted(result) {
+      const stats = result?.stats || {};
+      const promptTokens = finiteNumber(stats.promptTokensCount);
+      const outputTokens = finiteNumber(stats.predictedTokensCount);
+      const tokensPerSecond = finiteNumber(stats.tokensPerSecond);
+      const ttft = finiteNumber(stats.timeToFirstTokenSec);
+      if (promptTokens !== null) usage.input_tokens += promptTokens;
+      if (outputTokens !== null) usage.total_output_tokens += outputTokens;
+      if (tokensPerSecond !== null && tokensPerSecond > 0 && outputTokens !== null) {
+        weightedGenerationSeconds += outputTokens / tokensPerSecond;
+        generationStatsSeen = true;
+      }
+      if (usage.time_to_first_token_seconds === null && ttft !== null) {
+        usage.time_to_first_token_seconds = ttft;
+      }
+    },
+  };
+
+  function callKey(roundIndex, callId) {
+    return String(roundIndex) + ":" + String(callId);
+  }
+
+  const actionCallbacks = {
+    ...predictionOptions,
+    onFirstToken() {},
+    onToolCallRequestStart(roundIndex, callId, info) {
+      const key = callKey(roundIndex, callId);
+      const call = {
+        call_id: key,
+        tool: "Preparing tool call",
+        provider_info: {},
+        status: "running",
+      };
+      if (info?.toolCallId) call.runtime_call_id = info.toolCallId;
+      toolCalls.set(key, call);
+      emit("tool_call", { call });
+    },
+    onToolCallRequestNameReceived(roundIndex, callId, name) {
+      const call = toolCalls.get(callKey(roundIndex, callId));
+      if (!call) return;
+      call.tool = name;
+      const provider = toolProviderByName.get(name);
+      if (provider) call.provider_info = { plugin_id: provider };
+      emit("tool_call", { call });
+    },
+    onToolCallRequestEnd(roundIndex, callId, info) {
+      const call = toolCalls.get(callKey(roundIndex, callId)) || {
+        call_id: callKey(roundIndex, callId),
+        status: "running",
+      };
+      const request = info?.toolCallRequest || {};
+      call.tool = request.name || call.tool || "Unknown tool";
+      call.arguments = request.arguments ?? {};
+      const provider = toolProviderByName.get(call.tool);
+      if (provider) call.provider_info = { plugin_id: provider };
+      call.status = "running";
+      toolCalls.set(callKey(roundIndex, callId), call);
+      emit("tool_call", { call });
+    },
+    onToolCallSuccess(roundIndex, callId, result) {
+      const call = toolCalls.get(callKey(roundIndex, callId));
+      if (!call) return;
+      call.output = String(result?.content ?? "").slice(0, 12000);
+      call.status = "complete";
+      emit("tool_call", { call });
+    },
+    onToolCallResult(roundIndex, callId, result) {
+      const call = toolCalls.get(callKey(roundIndex, callId));
+      if (!call || call.status === "complete") return;
+      call.output = String(result?.content ?? "").slice(0, 12000);
+      call.status = "complete";
+      emit("tool_call", { call });
+    },
+    onToolCallRequestFailure(roundIndex, callId, error) {
+      const call = toolCalls.get(callKey(roundIndex, callId)) || {
+        call_id: callKey(roundIndex, callId),
+        status: "failed",
+      };
+      call.reason = error?.message || String(error);
+      call.status = "failed";
+      emit("tool_call", { call });
+    },
+  };
+
+  const toolProviderByName = new Map();
+  try {
+    const model = await client.llm.model(input.model, { verbose: false });
+
+    for (const pluginId of integrations) {
+      const session = await client.plugins.pluginTools(pluginId);
+      pluginSessions.push(session);
+      for (const remoteTool of session.tools || []) {
+        toolProviderByName.set(remoteTool.name, pluginId);
+      }
+    }
+    const tools = pluginSessions.flatMap(session => session.tools || []);
+    emit("ready", { integration_count: integrations.length, tool_count: tools.length });
+
+    const messages = [];
+    if (typeof settings.system_prompt === "string" && settings.system_prompt.trim()) {
+      messages.push({ role: "system", content: settings.system_prompt });
+    }
+    for (const message of (input.messages || [])) {
+      if (["system", "user", "assistant"].includes(message.role) &&
+          typeof message.content === "string") {
+        messages.push({ role: message.role, content: message.content });
+      }
+    }
+
+    if (tools.length > 0) {
+      await model.act(messages, tools, {
+        ...actionCallbacks,
+        maxPredictionRounds: 8,
+        allowParallelToolExecution: false,
+      });
+    } else {
+      const prediction = model.respond(messages, predictionOptions);
+      await prediction;
+    }
+
+    usage.tokens_per_second = generationStatsSeen && weightedGenerationSeconds > 0
+      ? usage.total_output_tokens / weightedGenerationSeconds
+      : null;
+    emit("summary", { usage, tool_calls: Array.from(toolCalls.values()) });
+  } catch (error) {
+    const message = permissionHelp(
+      error instanceof Error ? error.message : String(error),
+      Boolean(input.api_token),
+    );
+    emit("error", { message });
+    process.exitCode = 1;
+  } finally {
+    for (const session of pluginSessions) {
+      try {
+        session[Symbol.dispose]();
+      } catch { /* The server may already have closed the session. */ }
+    }
+    try {
+      await client[Symbol.asyncDispose]();
+    } catch { /* Preserve the original request result. */ }
+  }
+}
+
+main().catch(error => {
+  emit("error", { message: error instanceof Error ? error.message : String(error) });
+  process.exitCode = 1;
+});
