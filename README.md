@@ -1,6 +1,6 @@
-# Local AI Workspace
+# UNIFIED PROJECT — Workspace
 
-**Workspace 0.4.2** is a local-first interface for adding and managing local models, saving per-model settings, and chatting with them. Model configuration belongs to Workspace rather than being scattered across runtime-specific screens.
+**UNIFIED PROJECT — Workspace v1.0.0** is a local-first interface for adding and managing local models, saving per-model settings, and chatting with them. Model configuration belongs to Workspace rather than being scattered across runtime-specific screens.
 
 ## Product areas
 
