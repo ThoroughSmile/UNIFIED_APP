@@ -60,8 +60,9 @@ require("format_mcp_permission_error" in BACKEND,
         "Native REST MCP permission failures do not include LM Studio setup guidance.")
 require("sdk_smoke_test.mjs" in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
         "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
-require("client.plugins.pluginTools(" in WORKER and "maxPredictionRounds" in WORKER,
-        "The native SDK worker does not open and execute LM Studio MCP tool sessions.")
+require("openAvailablePluginSessions" in WORKER and "maxPredictionRounds" in WORKER
+        and "client.plugins.pluginTools(" in (ROOT / "frontend" / "scripts" / "lmstudio_plugins.mjs").read_text(encoding="utf-8"),
+        "The native SDK worker does not isolate MCP session setup while retaining tool execution.")
 require("openAvailablePluginSessions" in WORKER and "lmstudio_plugins.mjs" in WORKER,
         "A denied MCP session must not block model inference.")
 require("lmstudio_plugins.test.mjs" in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
