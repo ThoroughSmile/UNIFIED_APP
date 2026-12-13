@@ -3,8 +3,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import os
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "Local-AI-Workspace-0.4.2.zip"
-ARCHIVE_ROOT = "Local-AI-Workspace"
+OUTPUT = ROOT / "UNIFIED-PROJECT-Workspace-v1.0.0.zip"
+ARCHIVE_ROOT = "UNIFIED-PROJECT-Workspace"
 INCLUDE = (
     "README.md", ".gitignore", ".env.example", "setup.bat", "start.bat",
     "run-backend.bat", "run-frontend.bat", "backend", "frontend", "tools",
@@ -14,7 +14,7 @@ SKIP_DIRS = {
     ".pytest_cache", "data", "coverage",
 }
 SKIP_SUFFIXES = {".pyc", ".pyo"}
-SKIP_NAMES = {".env", "npm-debug.log", "Local-AI-Workspace-0.4.2.zip"}
+SKIP_NAMES = {".env", "npm-debug.log", "UNIFIED-PROJECT-Workspace-v1.0.0.zip"}
 
 
 def should_skip(path: Path) -> bool:
