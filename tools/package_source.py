@@ -30,7 +30,7 @@ sha = os.environ.get("WORKSPACE_SOURCE_SHA", "unknown")
 info = (
     "Local AI Workspace 0.4.2 build\n"
     f"Repository commit: {sha}\n"
-    "Primary areas: Models and Chat; numeric reasoning budgets via the SDK; MCP-only integrations via native REST; combined reasoning and MCP via SDK tool sessions.\\n"
+    "Primary areas: Models and Chat; numeric reasoning budgets via the SDK; MCP-only integrations via native REST; combined reasoning and MCP via SDK tool sessions.\n"
     "Model settings are stored in the Workspace database, keyed by model identifier.\n"
     "Conversation history and model profiles are local Workspace data.\n"
     "Runtime remains LM Studio. No llmster installation or migration is included.\n"
