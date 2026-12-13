@@ -30,9 +30,50 @@ jobs:
         run: python -m compileall -q backend
       - name: Run backend tests
         run: python -m unittest discover -s backend/tests -v
+      - name: Verify product baseline
+        run: python tools/check_product_baseline.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --no-audit --no-fund
+      - name: Test runtime snapshot normalization
+        working-directory: frontend
+        run: npm test
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+
+  package:
+    name: Build UNIFIED PROJECT Workspace v1.0.0 package
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+      - name: Generate a clean dependency lockfile
+        working-directory: frontend
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Test runtime snapshot normalization
+        working-directory: frontend
+        run: npm test
+      - name: Build frontend for the release package
+        working-directory: frontend
+        run: npm run build
+      - name: Recheck release source
+        run: python tools/check_product_baseline.py
+      - name: Package source and built frontend
+        env:
+          WORKSPACE_SOURCE_SHA: ${{ github.sha }}
+        run: python tools/package_source.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UNIFIED-PROJECT-Workspace-v1.0.0
+          path: UNIFIED-PROJECT-Workspace-v1.0.0.zip
+          if-no-files-found: error

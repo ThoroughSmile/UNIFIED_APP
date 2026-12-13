@@ -1,16 +1,18 @@
 {
   "name": "local-ai-workspace-frontend",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --check scripts/lmstudio_chat_worker.mjs && node scripts/sdk_smoke_test.mjs && node --test src/runtimeSnapshot.test.mjs scripts/lmstudio_plugins.test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "@lmstudio/sdk": "2.1.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "6.3.1",

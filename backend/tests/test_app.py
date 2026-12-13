@@ -58,12 +58,92 @@ from app import app, finish_resource_tracking, merge_stream_aggregate, start_res
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
+class FakeAsyncLines:
+    def __init__(self, lines):
+        self.lines = iter((json.dumps(item) + "\n").encode("utf-8") for item in lines)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self.lines)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+class FakeWorkerStdin:
+    def __init__(self, capture):
+        self.capture = capture
+
+    def write(self, data):
+        self.capture["stdin"] = data
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        self.capture["stdin_closed"] = True
+
+
+class FakeWorkerStderr:
+    async def read(self):
+        return b""
+
+
+class FakeWorkerProcess:
+    def __init__(self, capture, lines, returncode):
+        self.stdin = FakeWorkerStdin(capture)
+        self.stdout = FakeAsyncLines(lines)
+        self.stderr = FakeWorkerStderr()
+        self.returncode = returncode
+
+    async def wait(self):
+        return self.returncode
+
+
 
 class WorkspaceApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
         cls.client = cls.client_context.__enter__()
+
+    def run_sdk_chat_with_lines(self, lines, integrations, settings=None, returncode=0):
+        capture = {}
+        async def fake_subprocess(*args, **kwargs):
+            capture["args"] = args
+            capture["kwargs"] = kwargs
+            process = FakeWorkerProcess(capture, lines, returncode)
+            capture["process"] = process
+            return process
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": integrations,
+            }
+
+        with tempfile.TemporaryDirectory(prefix="workspace-sdk-worker-") as folder:
+            worker = Path(folder) / "lmstudio_chat_worker.mjs"
+            worker.write_text("// Stub worker; subprocess is mocked in this test.", encoding="utf-8")
+            with (
+                patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+                patch.object(workspace_module, "LMSTUDIO_CHAT_WORKER", worker),
+                patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test:1234"),
+                patch.object(workspace_module, "active_runtime_api_key", return_value="sk-lm-abcdefgh:abcdefghijklmnopqrst"),
+                patch.object(workspace_module.shutil, "which", return_value="node"),
+                patch.object(workspace_module.asyncio, "create_subprocess_exec", new=fake_subprocess),
+            ):
+                response = self.client.post("/api/chat/stream", json={
+                    "model": "test/model",
+                    "messages": [{"role": "user", "content": "Use the tools and reason."}],
+                    "settings": settings or {},
+                })
+        return response, capture
+
 
     @classmethod
     def tearDownClass(cls):
@@ -485,95 +565,303 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(merged, "complete response")
         self.assertEqual(missing, "complete response")
 
-    def test_native_chat_uses_configured_integrations_and_persists_state(self):
-        created = self.client.post("/api/conversations", json={"title": "Native chat test"})
-        conversation_id = created.json()["id"]
-        self.client.post(
-            f"/api/conversations/{conversation_id}/messages",
-            json={"role": "user", "content": "Find the project readme."},
+    def test_sdk_chat_applies_numeric_reasoning_budget_and_executes_configured_mcp_tools(self):
+        lines = [
+            {"type": "ready", "integration_count": 1, "tool_count": 1},
+            {"type": "reasoning", "content": "I should search the project."},
+            {"type": "tool_call", "call": {
+                "call_id": "0:0", "tool": "search",
+                "arguments": {"query": "README"}, "status": "running",
+                "provider_info": {"plugin_id": "mcp/project"},
+            }},
+            {"type": "tool_call", "call": {
+                "call_id": "0:0", "tool": "search",
+                "arguments": {"query": "README"}, "output": "README.md found",
+                "status": "complete",
+                "provider_info": {"plugin_id": "mcp/project"},
+            }},
+            {"type": "delta", "content": "I found README.md."},
+            {"type": "summary", "usage": {
+                "input_tokens": 28, "total_output_tokens": 18,
+                "reasoning_output_tokens": 7, "tokens_per_second": 9.0,
+                "time_to_first_token_seconds": 0.42, "prompt_processing_ms": 14.0,
+            }, "integration_count": 1, "tool_count": 1},
+        ]
+        settings = {
+            "system_prompt": "Use only the configured tools when needed.",
+            "temperature": 0.25,
+            "top_p": 0.9,
+            "top_k": 24,
+            "min_p": 0.03,
+            "repeat_penalty": 1.1,
+            "max_output_tokens": 256,
+            "reasoning_budget_tokens": 768,
+        }
+        response, capture = self.run_sdk_chat_with_lines(
+            lines, ["mcp/project"], settings=settings,
         )
-        self.assertEqual(created.status_code, 201)
 
-        with tempfile.TemporaryDirectory(prefix="workspace-mcp-config-") as folder:
-            config_path = Path(folder) / "mcp.json"
-            config_path.write_text(json.dumps({
-                "mcpServers": {
-                    "project": {"command": "node", "args": ["server.mjs"]},
-                    "disabled": {"enabled": False, "command": "node", "args": ["disabled.mjs"]},
-                }
-            }), encoding="utf-8")
-            sent_requests = []
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = json.loads(capture["stdin"].decode("utf-8"))
+        self.assertEqual(payload["base_url"], "http://lm-studio.test:1234")
+        self.assertEqual(payload["api_token"], "sk-lm-abcdefgh:abcdefghijklmnopqrst")
+        self.assertEqual(payload["integrations"], ["mcp/project"])
+        self.assertEqual(payload["settings"]["reasoning_budget_tokens"], 768)
+        self.assertIsInstance(payload["settings"]["reasoning_budget_tokens"], int)
+        self.assertEqual(payload["settings"]["max_output_tokens"], 256)
+        self.assertTrue(capture["stdin_closed"])
+        self.assertEqual(capture["args"][0], "node")
+        self.assertTrue(capture["args"][1].endswith("lmstudio_chat_worker.mjs"))
 
-            async def mock_handler(outgoing):
-                if outgoing.url.path == "/api/v1/models":
-                    return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
-                if outgoing.url.path == "/api/v1/chat":
-                    payload = json.loads(outgoing.content)
-                    sent_requests.append(payload)
-                    events = [
-                        {"type": "prompt_processing.start"},
-                        {"type": "prompt_processing.end"},
-                        {"type": "reasoning.delta", "content": "I will inspect the project."},
-                        {"type": "tool_call.start", "tool": "search", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                        {"type": "tool_call.arguments", "tool": "search", "arguments": {"query": "README"}, "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                        {"type": "message.delta", "content": "I found README.md."},
-                        {"type": "chat.end", "result": {
-                            "response_id": "resp_native_1",
-                            "output": [
-                                {"type": "reasoning", "content": "I will inspect the project."},
-                                {"type": "tool_call", "tool": "search", "arguments": {"query": "README"}, "output": "README.md found", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                                {"type": "message", "content": "I found README.md."},
-                            ],
-                            "stats": {
-                                "input_tokens": 28, "total_output_tokens": 18,
-                                "reasoning_output_tokens": 7, "tokens_per_second": 9.0,
-                                "time_to_first_token_seconds": 0.42,
-                            },
-                        }},
-                    ]
-                    stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
-                    return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        self.assertTrue(any(event.get("type") == "reasoning" for event in events))
+        self.assertTrue(any(event.get("type") == "delta" for event in events))
+        tool_events = [event for event in events if event.get("type") == "tool_call"]
+        self.assertEqual(len(tool_events), 2)
+        self.assertEqual(tool_events[-1]["call"]["status"], "complete")
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_available"], 1)
+        self.assertEqual(metrics["integration_tools_available"], 1)
+        self.assertEqual(metrics["input_tokens"], 28)
+        self.assertEqual(metrics["reasoning_output_tokens"], 7)
+        self.assertEqual(metrics["tokens_per_second"], 9.0)
+        self.assertNotIn("reasoning_budget_tokens", metrics["unsupported_settings"])
+
+    def test_openai_compatible_chat_preserves_reasoning_and_nested_usage_metrics(self):
+        sent_payloads = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "openai_compatible",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/v1/chat/completions":
                 return httpx.Response(404, text="unexpected endpoint")
-
-            def client_factory(*args, **kwargs):
-                return ORIGINAL_ASYNC_CLIENT(
-                    *args, transport=httpx.MockTransport(mock_handler), **kwargs
-                )
-
-            with (
-                patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
-                patch.object(workspace_module, "LMSTUDIO_MCP_CONFIG_PATH", config_path),
-                patch.object(workspace_module.httpx, "AsyncClient", client_factory),
-            ):
-                response = self.client.post("/api/chat/stream", json={
-                    "model": "test/model",
-                    "conversation_id": conversation_id,
-                    "messages": [{"role": "user", "content": "Find the project readme."}],
-                })
-
-            self.assertEqual(response.status_code, 200)
-            events = [
-                json.loads(block.split("data:", 1)[1].strip())
-                for block in response.text.split("\n\n") if "data:" in block
+            sent_payloads.append(json.loads(outgoing.content))
+            chunks = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"reasoning": "First reasoning fragment. "}}]},
+                {"choices": [{"delta": {"reasoning_content": "Second reasoning fragment."}}]},
+                {"choices": [{"delta": {"content": "Visible answer."}}]},
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 11,
+                        "completion_tokens": 7,
+                        "total_tokens": 18,
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                    },
+                },
             ]
-            self.assertTrue(any(event.get("type") == "tool_call" for event in events))
-            self.assertTrue(any(event.get("type") == "reasoning" for event in events))
-            metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
-            self.assertEqual(metrics["input_tokens"], 28)
-            self.assertEqual(metrics["tokens_per_second"], 9.0)
-            self.assertEqual(metrics["integrations_available"], 1)
-            self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
-            self.assertEqual(metrics["tool_calls"][0]["output"], "README.md found")
+            stream = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+            stream += "data: [DONE]\n\n"
+            return httpx.Response(
+                200,
+                content=stream,
+                headers={"content-type": "text/event-stream"},
+            )
 
-            self.assertEqual(sent_requests[0]["input"], "Find the project readme.")
-            self.assertEqual(sent_requests[0]["integrations"], ["mcp/project"])
-            self.assertTrue(sent_requests[0]["store"])
-            self.assertNotIn("previous_response_id", sent_requests[0])
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
 
-            state = workspace_module.get_native_chat_state(conversation_id)
-            self.assertEqual(state["response_id"], "resp_native_1")
-            self.assertEqual(state["model_id"], "test/model")
-            self.assertEqual(state["message_count"], 2)
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "messages": [{"role": "user", "content": "Explain your answer."}],
+                "settings": {
+                    "system_prompt": "Keep the response focused.",
+                    "temperature": 0.3,
+                    "top_p": 0.88,
+                    "top_k": 24,
+                    "min_p": 0.04,
+                    "repeat_penalty": 1.12,
+                    "max_output_tokens": 123,
+                    "reasoning_budget_tokens": 640,
+                },
+            })
+
+        self.assertEqual(response.status_code, 200)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        reasoning = "".join(
+            event["content"] for event in events if event.get("type") == "reasoning"
+        )
+        answer = "".join(
+            event["content"] for event in events if event.get("type") == "delta"
+        )
+        self.assertEqual(reasoning, "First reasoning fragment. Second reasoning fragment.")
+        self.assertEqual(answer, "Visible answer.")
+
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["input_tokens"], 11)
+        self.assertEqual(metrics["completion_tokens"], 7)
+        self.assertEqual(metrics["reasoning_output_tokens"], 3)
+        self.assertEqual(metrics["visible_output_tokens"], 4)
+        self.assertTrue(metrics["usage_available"])
+        self.assertEqual(metrics["unsupported_settings"], ["reasoning_budget_tokens", "top_k", "min_p", "repeat_penalty"])
+        self.assertEqual(len(sent_payloads), 1)
+        compatible_body = sent_payloads[0]
+        self.assertEqual(compatible_body["messages"][0], {
+            "role": "system", "content": "Keep the response focused.",
+        })
+        self.assertEqual(compatible_body["temperature"], 0.3)
+        self.assertEqual(compatible_body["top_p"], 0.88)
+        self.assertEqual(compatible_body["max_tokens"], 123)
+
+
+    def test_native_rest_chat_sends_configured_mcp_integrations_and_streams_tool_results(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP REST integration"})
+        conversation_id = created.json()["id"]
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": ["mcp/unified-local-ai-mcp"],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/chat":
+                return httpx.Response(404, text="unexpected endpoint")
+            payload = json.loads(outgoing.content)
+            sent_requests.append(payload)
+            events = [
+                {"type": "tool_call.start", "tool": "search_project",
+                 "provider_info": {"plugin_id": "mcp/unified-local-ai-mcp"}},
+                {"type": "tool_call.arguments", "tool": "search_project",
+                 "arguments": {"query": "README"}},
+                {"type": "tool_call.success", "tool": "search_project",
+                 "arguments": {"query": "README"}, "output": "README.md found",
+                 "provider_info": {"plugin_id": "mcp/unified-local-ai-mcp"}},
+                {"type": "message.delta", "content": "I found README.md."},
+                {"type": "chat.end", "result": {
+                    "response_id": "resp_mcp_test",
+                    "output": [{"type": "message", "content": "I found README.md."}],
+                    "stats": {"input_tokens": 18, "total_output_tokens": 9, "tokens_per_second": 6.0},
+                }},
+            ]
+            stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [{"role": "user", "content": "Search the project for README."}],
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 1)
+        self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        tool_events = [event for event in events if event.get("type") == "tool_call"]
+        self.assertEqual([event["call"]["status"] for event in tool_events],
+                         ["running", "running", "complete"])
+        self.assertEqual(tool_events[-1]["call"]["output"], "README.md found")
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_available"], 1)
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["input_tokens"], 18)
+        self.assertEqual(metrics["tokens_per_second"], 6.0)
+
+    def test_native_rest_mcp_permission_denial_skips_only_failed_plugin_and_continues(self):
+        created = self.client.post("/api/conversations", json={"title": "MCP permission isolation"})
+        conversation_id = created.json()["id"]
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": True}],
+                "integrations": ["mcp/unified-local-ai-mcp", "mcp/healthy"],
+            }
+
+        async def mock_handler(outgoing):
+            payload = json.loads(outgoing.content)
+            sent_requests.append(payload)
+            integrations = payload.get("integrations") or []
+            if "mcp/unified-local-ai-mcp" in integrations:
+                return httpx.Response(403, text=json.dumps({
+                    "error": {
+                        "message": "Permission denied to use plugin 'mcp/unified-local-ai-mcp'.",
+                        "type": "invalid_request",
+                        "param": "integrations",
+                    }
+                }))
+            self.assertEqual(integrations, ["mcp/healthy"])
+            events = [
+                {"type": "message.delta", "content": "The model can still answer."},
+                {"type": "chat.end", "result": {
+                    "response_id": "resp_permission_recovery",
+                    "output": [{"type": "message", "content": "The model can still answer."}],
+                    "stats": {"input_tokens": 12, "total_output_tokens": 7, "tokens_per_second": 5.0},
+                }},
+            ]
+            stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/chat/stream", json={
+                "model": "test/model",
+                "conversation_id": conversation_id,
+                "messages": [{"role": "user", "content": "Use the configured MCP tool."}],
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 2)
+        self.assertEqual(
+            sent_requests[0]["integrations"],
+            ["mcp/unified-local-ai-mcp", "mcp/healthy"],
+        )
+        self.assertEqual(sent_requests[1]["integrations"], ["mcp/healthy"])
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        warning = next(event for event in events if event.get("type") == "warning")
+        self.assertEqual(warning["integration_id"], "mcp/unified-local-ai-mcp")
+        self.assertIn("continuing this model response", warning["message"])
+        self.assertTrue(any(
+            event.get("type") == "delta" and "model can still answer" in event.get("content", "")
+            for event in events
+        ))
+        self.assertFalse(any(event.get("type") == "error" for event in events))
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_configured"], 2)
+        self.assertEqual(metrics["integrations_available"], 1)
 
     def test_native_chat_continues_previous_response_for_same_model(self):
         created = self.client.post("/api/conversations", json={"title": "Continuation test"})
@@ -676,6 +964,20 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertIn("Current question", sent[1]["input"])
         self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_rebuilt")
 
+    def test_denied_mcp_integration_extracts_only_a_named_plugin(self):
+        self.assertEqual(
+            workspace_module.denied_mcp_integration(
+                '{"error":{"message":"Permission denied to use plugin \'mcp/restricted\'."}}'
+            ),
+            "mcp/restricted",
+        )
+        self.assertIsNone(
+            workspace_module.denied_mcp_integration("Permission denied to use a plugin.")
+        )
+        self.assertIsNone(
+            workspace_module.denied_mcp_integration("Model not found.")
+        )
+
     def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
         with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
             config_path = Path(folder) / "mcp.json"
@@ -694,6 +996,285 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertIn("system_ram_peak_gb", metrics)
         self.assertIn("system_cpu_average_percent", metrics)
         self.assertGreaterEqual(metrics["system_ram_peak_percent"], 0)
+
+
+
+    def test_model_lab_accepts_runtime_specific_reasoning_mode(self):
+        request = workspace_module.LabRunRequest(
+            model="test/model",
+            prompt="Test runtime reasoning mode.",
+            reasoning="balanced",
+        )
+        self.assertEqual(request.reasoning, "balanced")
+
+    def test_model_settings_profiles_persist_and_reset(self):
+        payload = {
+            "model_key": "publisher/qwen-2b",
+            "display_name": "Qwen 2B",
+            "load_settings": {
+                "context_length": 8192,
+                "eval_batch_size": 256,
+                "flash_attention": False,
+                "offload_kv_cache_to_gpu": False,
+                "num_experts": None,
+            },
+            "generation_settings": {
+                "system_prompt": "Be concise.",
+                "temperature": 0.25,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.05,
+                "repeat_penalty": 1.1,
+                "max_output_tokens": 384,
+                "reasoning_budget_tokens": 768,
+            },
+        }
+        saved = self.client.put("/api/models/settings", json=payload)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        profile = saved.json()
+        self.assertEqual(profile["model_key"], "publisher/qwen-2b")
+        self.assertEqual(profile["load_settings"]["context_length"], 8192)
+        self.assertFalse(profile["load_settings"]["flash_attention"])
+        self.assertFalse(profile["load_settings"]["offload_kv_cache_to_gpu"])
+        self.assertEqual(profile["generation_settings"]["max_output_tokens"], 384)
+        self.assertEqual(profile["generation_settings"]["reasoning_budget_tokens"], 768)
+
+        listed = self.client.get("/api/models/settings")
+        self.assertEqual(listed.status_code, 200)
+        stored = next(item for item in listed.json()["profiles"] if item["model_key"] == "publisher/qwen-2b")
+        self.assertEqual(stored["generation_settings"]["system_prompt"], "Be concise.")
+
+        reset = self.client.post("/api/models/settings/reset", json={"model_key": "publisher/qwen-2b"})
+        self.assertEqual(reset.status_code, 200)
+        self.assertTrue(reset.json()["removed"])
+        remaining = self.client.get("/api/models/settings").json()["profiles"]
+        self.assertFalse(any(item["model_key"] == "publisher/qwen-2b" for item in remaining))
+
+    def test_model_settings_reject_out_of_range_values(self):
+        response = self.client.put("/api/models/settings", json={
+            "model_key": "invalid/model",
+            "load_settings": {"context_length": 64},
+            "generation_settings": {"temperature": 5},
+        })
+        self.assertEqual(response.status_code, 422)
+
+    def test_sdk_chat_worker_applies_reasoning_budget_even_without_mcp_servers(self):
+        response, capture = self.run_sdk_chat_with_lines(
+            [
+                {"type": "ready", "integration_count": 0, "tool_count": 0},
+                {"type": "delta", "content": "Budget applied."},
+                {"type": "summary", "usage": {
+                    "input_tokens": 5, "total_output_tokens": 8,
+                    "reasoning_output_tokens": 3, "tokens_per_second": 7.0,
+                    "time_to_first_token_seconds": 0.3,
+                }, "integration_count": 0, "tool_count": 0},
+            ],
+            [],
+            settings={"reasoning_budget_tokens": 640, "max_output_tokens": 123},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = json.loads(capture["stdin"].decode("utf-8"))
+        self.assertEqual(payload["settings"]["reasoning_budget_tokens"], 640)
+        self.assertEqual(payload["settings"]["max_output_tokens"], 123)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["unsupported_settings"], [])
+        self.assertEqual(metrics["reasoning_output_tokens"], 3)
+
+    def test_model_load_forwards_advanced_saved_load_settings(self):
+        sent_requests = []
+
+        async def fake_snapshot():
+            return {
+                "connected": True,
+                "api_mode": "lm_studio_native",
+                "models": [{"id": "test/model", "type": "llm", "is_loaded": False}],
+            }
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path != "/api/v1/models/load":
+                return httpx.Response(404, text="unexpected endpoint")
+            sent_requests.append(json.loads(outgoing.content))
+            return httpx.Response(200, json={
+                "type": "llm",
+                "instance_id": "test/model",
+                "load_time_seconds": 1.0,
+                "status": "loaded",
+                "load_config": {"context_length": 8192, "num_experts": 2},
+            })
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
+            patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            response = self.client.post("/api/models/load", json={
+                "model": "test/model",
+                "context_length": 8192,
+                "eval_batch_size": 256,
+                "flash_attention": True,
+                "offload_kv_cache_to_gpu": False,
+                "num_experts": 2,
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(sent_requests), 1)
+        self.assertEqual(sent_requests[0]["context_length"], 8192)
+        self.assertEqual(sent_requests[0]["eval_batch_size"], 256)
+        self.assertTrue(sent_requests[0]["flash_attention"])
+        self.assertFalse(sent_requests[0]["offload_kv_cache_to_gpu"])
+        self.assertEqual(sent_requests[0]["num_experts"], 2)
+
+    def test_sdk_chat_forwards_mcp_unavailable_warning_and_still_streams_response(self):
+        response, capture = self.run_sdk_chat_with_lines(
+            [
+                {
+                    "type": "warning",
+                    "integration_id": "mcp/unified-local-ai-mcp",
+                    "message": 'LM Studio denied MCP integration "mcp/unified-local-ai-mcp". The model response is continuing without that integration.',
+                },
+                {"type": "ready", "integration_count": 0, "configured_integration_count": 1, "tool_count": 0},
+                {"type": "delta", "content": "The model remains available."},
+                {"type": "summary", "usage": {
+                    "input_tokens": 8, "total_output_tokens": 6,
+                    "reasoning_output_tokens": 0, "tokens_per_second": 4.0,
+                }, "integration_count": 0, "configured_integration_count": 1, "tool_count": 0},
+            ],
+            ["mcp/unified-local-ai-mcp"],
+            settings={"reasoning_budget_tokens": 512},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        warning = next(event for event in events if event.get("type") == "warning")
+        self.assertIn("mcp/unified-local-ai-mcp", warning["message"])
+        self.assertTrue(any(
+            event.get("type") == "delta" and "model remains available" in event.get("content", "")
+            for event in events
+        ))
+        self.assertFalse(any(event.get("type") == "error" for event in events))
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["integrations_available"], 0)
+
+    def test_mcp_permission_denial_is_reported_without_retrying_without_tools(self):
+        response, capture = self.run_sdk_chat_with_lines(
+            [{
+                "type": "error",
+                "message": (
+                    "Permission denied to use plugin 'mcp/unified-local-ai-mcp'. "
+                    "Ensure the server configuration allows plugin usage and the API token has permission."
+                ),
+            }],
+            ["mcp/unified-local-ai-mcp"],
+            settings={"reasoning_budget_tokens": 512},
+            returncode=1,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = json.loads(capture["stdin"].decode("utf-8"))
+        self.assertEqual(payload["integrations"], ["mcp/unified-local-ai-mcp"])
+        self.assertEqual(payload["api_token"], "sk-lm-abcdefgh:abcdefghijklmnopqrst")
+        self.assertEqual(capture["args"][0], "node")
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n") if "data:" in block
+        ]
+        error = next(event for event in events if event.get("type") == "error")
+        self.assertIn("Permission denied to use plugin", error["message"])
+        self.assertFalse(any(event.get("type") == "warning" for event in events))
+        metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
+        self.assertEqual(metrics["integrations_configured"], 1)
+        self.assertEqual(metrics["integrations_available"], 0)
+
+
+    def test_workspace_api_token_is_stored_privately_and_never_returned(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-runtime-auth-") as folder:
+            token_path = Path(folder) / "runtime-auth.json"
+            with (
+                patch.object(workspace_module, "RUNTIME_AUTH_PATH", token_path),
+                patch.object(workspace_module, "MODEL_SERVER_API_KEY", ""),
+            ):
+                before = self.client.get("/api/runtime/auth")
+                self.assertEqual(before.status_code, 200)
+                self.assertFalse(before.json()["configured"])
+
+                saved = self.client.put("/api/runtime/auth", json={
+                    "api_key": "sk-lm-abcdefgh:abcdefghijklmnopqrst",
+                })
+                self.assertEqual(saved.status_code, 200)
+                self.assertEqual(saved.json(), {"configured": True, "source": "workspace"})
+                self.assertEqual(workspace_module.active_runtime_api_key(), "sk-lm-abcdefgh:abcdefghijklmnopqrst")
+                self.assertNotIn("sk-lm-abcdefgh:abcdefghijklmnopqrst", saved.text)
+                self.assertNotIn("sk-lm-abcdefgh:abcdefghijklmnopqrst", self.client.get("/api/runtime/auth").text)
+                self.assertTrue(token_path.is_file())
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(token_path.stat().st_mode), 0o600)
+
+                cleared = self.client.put("/api/runtime/auth", json={"api_key": ""})
+                self.assertEqual(cleared.status_code, 200)
+                self.assertFalse(cleared.json()["configured"])
+                self.assertFalse(token_path.exists())
+
+    def test_model_folder_import_cancellation_is_a_noop(self):
+        with (
+            patch.object(workspace_module, "choose_model_folder", return_value=None),
+            patch.object(workspace_module, "find_lms_executable") as find_lms,
+        ):
+            response = self.client.post("/api/models/import-folder")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["cancelled"])
+        find_lms.assert_not_called()
+
+    def test_model_folder_import_uses_copy_and_imports_nested_gguf_files(self):
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self):
+                return b"Imported successfully", b""
+
+        calls = []
+
+        async def fake_subprocess(*args, **kwargs):
+            calls.append(args)
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory(prefix="workspace-model-import-") as folder:
+            root = Path(folder)
+            nested = root / "quantizations"
+            nested.mkdir()
+            source = nested / "example-q4_k_m.gguf"
+            source.write_bytes(b"GGUF placeholder")
+            with (
+                patch.object(workspace_module, "choose_model_folder", return_value=root),
+                patch.object(workspace_module, "find_lms_executable", return_value="lms"),
+                patch.object(workspace_module.asyncio, "create_subprocess_exec", new=fake_subprocess),
+            ):
+                response = self.client.post("/api/models/import-folder")
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(response.json()["imported"]), 1)
+            self.assertFalse(response.json()["failed"])
+            self.assertEqual(calls[0][0:2], ("lms", "import"))
+            self.assertEqual(Path(calls[0][2]).resolve(), source.resolve())
+            self.assertIn("--copy", calls[0])
+            self.assertIn("--yes", calls[0])
+            self.assertIn("--user-repo", calls[0])
+            self.assertTrue(source.exists(), "The source model file must not be moved or deleted.")
+
+    def test_model_folder_import_rejects_folder_without_gguf(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-empty-model-folder-") as folder:
+            with patch.object(workspace_module, "choose_model_folder", return_value=Path(folder)):
+                response = self.client.post("/api/models/import-folder")
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("No GGUF model files", response.text)
 
 
 if __name__ == "__main__":

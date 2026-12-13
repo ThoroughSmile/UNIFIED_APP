@@ -2,22 +2,29 @@
 setlocal
 cd /d "%~dp0"
 
-if not exist "backend\.venv\Scripts\python.exe" (
-    echo Run setup.bat first.
-    pause
-    exit /b 1
-)
-if not exist "frontend\node_modules" (
-    echo Frontend dependencies are missing. Run setup.bat first.
-    pause
-    exit /b 1
+rem Detect a missing or incomplete setup and repair it automatically.
+set "NEEDS_SETUP=0"
+if not exist "backend\.venv\Scripts\python.exe" set "NEEDS_SETUP=1"
+if not exist "frontend\node_modules\" set "NEEDS_SETUP=1"
+if exist "frontend\node_modules\" (
+    call npm --prefix frontend ls react react-dom vite @vitejs/plugin-react @lmstudio/sdk --depth=0 >nul 2>nul
+    if errorlevel 1 set "NEEDS_SETUP=1"
 )
 
-"%~dp0backend\.venv\Scripts\python.exe" -c "import psutil" >nul 2>nul
-if errorlevel 1 (
-    echo Backend dependencies have changed. Run setup.bat again, then start.bat.
-    pause
-    exit /b 1
+if exist "backend\.venv\Scripts\python.exe" (
+    "%~dp0backend\.venv\Scripts\python.exe" -c "import fastapi,httpx,psutil,uvicorn" >nul 2>nul
+    if errorlevel 1 set "NEEDS_SETUP=1"
+)
+
+if "%NEEDS_SETUP%"=="1" (
+    echo Workspace setup is missing or incomplete. Running setup.bat automatically...
+    call "%~dp0setup.bat" /auto
+    if errorlevel 1 (
+        echo.
+        echo Automatic setup failed. Install or repair Python 3.11+ and Node.js 22.12+, then run setup.bat manually.
+        pause
+        exit /b 1
+    )
 )
 
 start "Local AI Workspace - Backend" "%~dp0run-backend.bat"
