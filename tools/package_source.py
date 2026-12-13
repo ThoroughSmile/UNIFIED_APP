@@ -28,7 +28,7 @@ def should_skip(path: Path) -> bool:
 
 sha = os.environ.get("WORKSPACE_SOURCE_SHA", "unknown")
 info = (
-    "Local AI Workspace 0.4.2 build\n"
+    "UNIFIED PROJECT — Workspace v1.0.0 build\n"
     f"Repository commit: {sha}\n"
     "Primary areas: Models and Chat; numeric reasoning budgets via the SDK; MCP-only integrations via native REST; combined reasoning and MCP via SDK tool sessions.\n"
     "Model settings are stored in the Workspace database, keyed by model identifier.\n"
