@@ -52,6 +52,12 @@ require('"@lmstudio/sdk"' in (ROOT / "frontend" / "package.json").read_text(enco
         "The official LM Studio SDK dependency is missing.")
 require("reasoningBudget:" in WORKER and "model.respond(" in WORKER and "model.act(" in WORKER,
         "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
+require("Chat.from(messages)" in WORKER and "model.respond(chat" in WORKER and "model.act(chat" in WORKER,
+        "The native SDK worker must use a documented Chat input for responses and tool actions.")
+require("resolveLmStudioApiToken" in WORKER and (ROOT / "frontend" / "scripts" / "lmstudio_auth.mjs").is_file(),
+        "SDK authentication is not validated against LM Studio API-token requirements.")
+require("format_mcp_permission_error" in BACKEND,
+        "Native REST MCP permission failures do not include LM Studio setup guidance.")
 require("sdk_smoke_test.mjs" in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
         "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
 require("client.plugins.pluginTools(" in WORKER and "maxPredictionRounds" in WORKER,
