@@ -1,5 +1,6 @@
 import { Chat, LMStudioClient } from "@lmstudio/sdk";
 import { resolveLmStudioApiToken } from "./lmstudio_auth.mjs";
+import { openAvailablePluginSessions } from "./lmstudio_plugins.mjs";
 
 function emit(type, payload = {}) {
   process.stdout.write(JSON.stringify({ type, ...payload }) + "\n");
@@ -195,15 +196,30 @@ async function main() {
   try {
     const model = await client.llm.model(input.model, { verbose: false });
 
-    for (const pluginId of integrations) {
-      const session = await client.plugins.pluginTools(pluginId);
+    const pluginResult = await openAvailablePluginSessions(client, integrations);
+    for (const { pluginId, session } of pluginResult.available) {
       pluginSessions.push(session);
       for (const remoteTool of session.tools || []) {
         toolProviderByName.set(remoteTool.name, pluginId);
       }
     }
+    for (const { pluginId, error } of pluginResult.unavailable) {
+      const permissionDenied = /permission denied to use plugin/i.test(
+        error instanceof Error ? error.message : String(error),
+      );
+      emit("warning", {
+        integration_id: pluginId,
+        message: permissionDenied
+          ? `LM Studio denied MCP integration "${pluginId}". The model response is continuing without that integration. Check the plugin-use permission in LM Studio Server Settings.`
+          : `Workspace could not open MCP integration "${pluginId}". The model response is continuing without that integration.`,
+      });
+    }
     const tools = pluginSessions.flatMap(session => session.tools || []);
-    emit("ready", { integration_count: integrations.length, tool_count: tools.length });
+    emit("ready", {
+      integration_count: pluginResult.available.length,
+      configured_integration_count: integrations.length,
+      tool_count: tools.length,
+    });
 
     const messages = [];
     if (typeof settings.system_prompt === "string" && settings.system_prompt.trim()) {
@@ -242,7 +258,8 @@ async function main() {
     emit("summary", {
       usage,
       tool_calls: Array.from(toolCalls.values()),
-      integration_count: integrations.length,
+      integration_count: pluginResult.available.length,
+      configured_integration_count: integrations.length,
       tool_count: tools.length,
     });
   } catch (error) {
