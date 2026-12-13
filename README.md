@@ -24,7 +24,7 @@ The numeric reasoning budget is applied to each native SDK response using LM Stu
 - Store native response IDs per conversation and model. Rebuild context from the local transcript if the runtime loses its stored thread or the selected model changes.
 - Search, rename, delete, and export conversations.
 - Keep model reasoning separate from the visible answer.
-- Execute tools from the enabled `mcp/<server-id>` integrations configured in LM Studio's `mcp.json` using the SDK's plugin tool sessions and `act()` loop. Tool calls, arguments, results, and failures are streamed into the chat. A permission denial is shown as an error; Workspace never silently retries without tools.
+- Execute tools from the enabled `mcp/<server-id>` integrations configured in LM Studio's `mcp.json` using the SDK's plugin tool sessions and `act()` loop. Tool calls, arguments, results, and failures are streamed into the chat. If LM Studio denies or cannot open one integration, Workspace reports it as unavailable, continues the model response, and retains other working integrations. A skipped integration is never represented as having run.
 - Show token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
 - Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection.
 
