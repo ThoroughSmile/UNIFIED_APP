@@ -1,4 +1,4 @@
-import { LMStudioClient } from "@lmstudio/sdk";
+import { Chat, LMStudioClient } from "@lmstudio/sdk";
 
 function emit(type, payload = {}) {
   process.stdout.write(JSON.stringify({ type, ...payload }) + "\n");
@@ -214,8 +214,10 @@ async function main() {
       }
     }
 
+    const chat = Chat.from(messages);
+
     if (tools.length > 0) {
-      await model.act({ messages }, tools, {
+      await model.act(chat, tools, {
         ...actionCallbacks,
         maxPredictionRounds: 8,
         allowParallelToolExecution: false,
@@ -227,7 +229,7 @@ async function main() {
           recordPromptProgress(progress);
         },
       };
-      const prediction = model.respond({ messages }, responseOptions);
+      const prediction = model.respond(chat, responseOptions);
       const result = await prediction;
       recordPredictionResult(result);
     }

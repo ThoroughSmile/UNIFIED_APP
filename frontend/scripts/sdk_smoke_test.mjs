@@ -1,4 +1,12 @@
-import { LMStudioClient } from "@lmstudio/sdk";
+import { Chat, LMStudioClient } from "@lmstudio/sdk";
+
+const chat = Chat.from([
+  { role: "system", content: "Use the configured tools when needed." },
+  { role: "user", content: "Check the project files." },
+]);
+if (chat.getLength() !== 2) {
+  throw new Error("LM Studio SDK Chat input conversion is unavailable.");
+}
 
 const client = new LMStudioClient({ baseUrl: "ws://127.0.0.1:1234" });
 if (typeof client.llm?.model !== "function") {

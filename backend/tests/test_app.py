@@ -757,7 +757,7 @@ class WorkspaceApiTests(unittest.TestCase):
                     "stats": {"input_tokens": 18, "total_output_tokens": 9, "tokens_per_second": 6.0},
                 }},
             ]
-            stream = "".join("data: " + json.dumps(event) + "\\n\\n" for event in events)
+            stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
             return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
 
         def client_factory(*args, **kwargs):
@@ -778,7 +778,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
         events = [
             json.loads(block.split("data:", 1)[1].strip())
-            for block in response.text.split("\\n\\n") if "data:" in block
+            for block in response.text.split("\n\n") if "data:" in block
         ]
         tool_events = [event for event in events if event.get("type") == "tool_call"]
         self.assertEqual([event["call"]["status"] for event in tool_events],
@@ -832,7 +832,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(sent_requests[0]["integrations"], ["mcp/unified-local-ai-mcp"])
         events = [
             json.loads(block.split("data:", 1)[1].strip())
-            for block in response.text.split("\\n\\n") if "data:" in block
+            for block in response.text.split("\n\n") if "data:" in block
         ]
         error = next(event for event in events if event.get("type") == "error")
         self.assertIn("Permission denied to use plugin", error["message"])
