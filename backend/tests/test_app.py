@@ -658,7 +658,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(metrics["reasoning_output_tokens"], 3)
         self.assertEqual(metrics["visible_output_tokens"], 4)
         self.assertTrue(metrics["usage_available"])
-        self.assertEqual(metrics["unsupported_settings"], ["top_k", "min_p", "repeat_penalty", "reasoning_budget_tokens"])
+        self.assertEqual(metrics["unsupported_settings"], ["reasoning_budget_tokens", "top_k", "min_p", "repeat_penalty"])
         self.assertEqual(len(sent_payloads), 1)
         compatible_body = sent_payloads[0]
         self.assertEqual(compatible_body["messages"][0], {
