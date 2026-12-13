@@ -18,10 +18,12 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(1)
 
 
-for section, state in (("Models", "models"), ("Model Lab", "lab"), ("Chat", "chat")):
+for section, state in (("Models", "models"), ("Chat", "chat")):
     require(section in UI and f'setTab("{state}")' in UI,
             f"{section} navigation is missing.")
 
+require("Model Lab" not in UI and 'tab === "lab"' not in UI,
+        "The removed Model Lab interface is still present.")
 require(not re.search(r"\b(?:workflows?|projects?)\b", UI, re.IGNORECASE),
         "Unrequested Projects or Workflows UI has appeared in App.jsx.")
 require('CREATE TABLE IF NOT EXISTS conversations' in BACKEND,
@@ -39,6 +41,14 @@ require('tab === "models" ? (' in UI,
 for feature in ("saveModelProfile", "loadSelectedModel", "unloadSelectedModel",
                 "importModelProfile", "exportModelProfile", "captureLoadedLoadSettings"):
     require(feature in UI, f"Models page feature is missing: {feature}.")
+require('@app.post("/api/models/import-folder")' in BACKEND and "filedialog.askdirectory" in BACKEND,
+        "Native model-folder selection and import are missing.")
+require('"--copy"' in BACKEND and 'find_lms_executable' in BACKEND,
+        "Model imports do not preserve source files or locate the LM Studio CLI.")
+require("reasoning_budget_tokens" in UI and "reasoning_budget_tokens" in BACKEND,
+        "The numeric per-model reasoning budget profile setting is missing.")
+require("plugin_permission_denied" in BACKEND and "chatWarning" in UI,
+        "Chat does not recover from a denied optional MCP plugin.")
 require('settings: ModelGenerationSettings' in BACKEND,
         "Chat requests do not accept model generation settings.")
 require('chat_settings.temperature' in BACKEND and 'chat_settings.max_output_tokens' in BACKEND,
@@ -71,4 +81,4 @@ require('if "%SETUP_AUTOMATED%"=="0" pause' in SETUP,
         "Manual setup pause / automated setup behavior is missing.")
 
 
-print("Workspace baseline verified: Models + Model Lab + Chat; persistent model profiles; saved conversations; LM Studio runtime retained.")
+print("Workspace baseline verified: Models + Chat; model-folder import; per-model profiles; saved conversations; LM Studio runtime retained.")
