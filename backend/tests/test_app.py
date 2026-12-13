@@ -634,7 +634,7 @@ class WorkspaceApiTests(unittest.TestCase):
                     "min_p": 0.04,
                     "repeat_penalty": 1.12,
                     "max_output_tokens": 123,
-                    "reasoning": "balanced",
+                    "reasoning_budget_tokens": 640,
                 },
             })
 
@@ -658,7 +658,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(metrics["reasoning_output_tokens"], 3)
         self.assertEqual(metrics["visible_output_tokens"], 4)
         self.assertTrue(metrics["usage_available"])
-        self.assertEqual(metrics["unsupported_settings"], ["top_k", "min_p", "repeat_penalty", "reasoning"])
+        self.assertEqual(metrics["unsupported_settings"], ["top_k", "min_p", "repeat_penalty", "reasoning_budget_tokens"])
         self.assertEqual(len(sent_payloads), 1)
         compatible_body = sent_payloads[0]
         self.assertEqual(compatible_body["messages"][0], {
@@ -1062,7 +1062,8 @@ class WorkspaceApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(len(response.json()["imported"]), 1)
             self.assertFalse(response.json()["failed"])
-            self.assertEqual(calls[0][0:3], ("lms", "import", str(source)))
+            self.assertEqual(calls[0][0:2], ("lms", "import"))
+            self.assertEqual(Path(calls[0][2]).resolve(), source.resolve())
             self.assertIn("--copy", calls[0])
             self.assertIn("--yes", calls[0])
             self.assertIn("--user-repo", calls[0])
