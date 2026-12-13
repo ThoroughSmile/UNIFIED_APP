@@ -1248,7 +1248,7 @@ export default function App() {
                             value={profileDraft.generation_settings.reasoning_budget_tokens ?? ""}
                             onChange={(event) => updateProfileSetting("generation_settings", "reasoning_budget_tokens", optionalNumber(event.target.value))}
                             placeholder="Unlimited / runtime default" />
-                          <small>Blank means unrestricted; 0 ends thinking immediately. LM Studio's public REST chat API does not expose a numeric budget parameter, so Workspace stores this per-model value but cannot enforce it through chat yet.</small>
+                          <small>Blank leaves the model's reasoning limit unrestricted. A value of 0 disables reasoning tokens. This setting is applied through LM Studio's native SDK and requires a model that supports reasoning controls.</small>
                         </div>
                       </div>
                     </div>
