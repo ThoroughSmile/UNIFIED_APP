@@ -62,6 +62,12 @@ require("sdk_smoke_test.mjs" in (ROOT / "frontend" / "package.json").read_text(e
         "The native SDK worker does not apply numeric reasoning budgets to both response paths.")
 require("client.plugins.pluginTools(" in WORKER and "maxPredictionRounds" in WORKER,
         "The native SDK worker does not open and execute LM Studio MCP tool sessions.")
+require("openAvailablePluginSessions" in WORKER and "lmstudio_plugins.mjs" in WORKER,
+        "A denied MCP session must not block model inference.")
+require("lmstudio_plugins.test.mjs" in (ROOT / "frontend" / "package.json").read_text(encoding="utf-8"),
+        "MCP session isolation tests are not part of frontend verification.")
+require("denied_mcp_integration" in BACKEND,
+        "Native REST chat does not isolate explicitly denied MCP plugin IDs.")
 require("LMSTUDIO_CHAT_WORKER" in BACKEND and "asyncio.create_subprocess_exec" in BACKEND,
         "The backend does not invoke the native SDK chat worker.")
 require('@app.get("/api/runtime/auth")' in BACKEND and '@app.put("/api/runtime/auth")' in BACKEND,
