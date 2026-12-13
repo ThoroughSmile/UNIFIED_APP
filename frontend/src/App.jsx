@@ -214,6 +214,9 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [modelImporting, setModelImporting] = useState(false);
+  const [runtimeAuth, setRuntimeAuth] = useState({ configured: false, source: "none" });
+  const [apiTokenInput, setApiTokenInput] = useState("");
+  const [apiTokenSaving, setApiTokenSaving] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
   const [modelProfiles, setModelProfiles] = useState({});
   const [profileDraft, setProfileDraft] = useState(null);
@@ -315,6 +318,12 @@ export default function App() {
     refreshModelProfiles();
     refreshConversations();
   }, [refreshConnection, refreshModelProfiles, refreshConversations]);
+
+  useEffect(() => {
+    apiJson("/api/runtime/auth")
+      .then((data) => setRuntimeAuth(data))
+      .catch((error) => setStatusMessage("Could not read LM Studio authentication status: " + error.message));
+  }, []);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -576,6 +585,48 @@ export default function App() {
       setStatusMessage("Could not import model settings: " + error.message);
     } finally {
       event.target.value = "";
+    }
+  }
+
+  async function saveRuntimeApiToken(event) {
+    event?.preventDefault();
+    const token = apiTokenInput.trim();
+    if (!token || apiTokenSaving) return;
+    setApiTokenSaving(true);
+    try {
+      const result = await apiJson("/api/runtime/auth", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: token }),
+      });
+      setRuntimeAuth(result);
+      setApiTokenInput("");
+      setStatusMessage("LM Studio API token saved locally in Workspace.");
+      await refreshConnection();
+    } catch (error) {
+      setStatusMessage("Could not save the LM Studio API token: " + error.message);
+    } finally {
+      setApiTokenSaving(false);
+    }
+  }
+
+  async function clearRuntimeApiToken() {
+    if (apiTokenSaving || runtimeAuth.source !== "workspace") return;
+    setApiTokenSaving(true);
+    try {
+      const result = await apiJson("/api/runtime/auth", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: "" }),
+      });
+      setRuntimeAuth(result);
+      setApiTokenInput("");
+      setStatusMessage(result.configured
+        ? "Workspace token cleared; the environment token remains active."
+        : "Saved LM Studio API token cleared.");
+      await refreshConnection();
+    } catch (error) {
+      setStatusMessage("Could not clear the saved token: " + error.message);
+    } finally {
+      setApiTokenSaving(false);
     }
   }
 
@@ -1241,6 +1292,42 @@ export default function App() {
                 <span>{loadedModels.length} loaded LLM(s)</span>
               </div>
               <p className="inline-hint">Starting or stopping the server is runtime-specific and is not exposed by the current model HTTP API. For this stage, start LM Studio's server externally. Server lifecycle controls belong to the Stage 2 runtime integration; this change does not migrate or replace LM Studio.</p>
+              <form className="runtime-auth-form" onSubmit={saveRuntimeApiToken}>
+                <div className="runtime-auth-heading">
+                  <div>
+                    <strong>LM Studio API authentication</strong>
+                    <small>{runtimeAuth.configured
+                      ? (runtimeAuth.source === "workspace" ? "Workspace token saved locally." : "Using the MODEL_SERVER_API_KEY environment token.")
+                      : "No API token configured."}</small>
+                  </div>
+                  <span className={"runtime-auth-state" + (runtimeAuth.configured ? " configured" : "")}>
+                    {runtimeAuth.configured ? "Configured" : "Not configured"}
+                  </span>
+                </div>
+                <div className="runtime-auth-controls">
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={apiTokenInput}
+                    onChange={(event) => setApiTokenInput(event.target.value)}
+                    placeholder={runtimeAuth.configured ? "Enter a replacement API token" : "Paste an LM Studio API token"}
+                    aria-label="LM Studio API token"
+                  />
+                  <button className="button primary" type="submit" disabled={!apiTokenInput.trim() || apiTokenSaving}>
+                    {apiTokenSaving ? "Saving…" : "Save token"}
+                  </button>
+                  {runtimeAuth.source === "workspace" && (
+                    <button className="button secondary" type="button" onClick={clearRuntimeApiToken} disabled={apiTokenSaving}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <small className="runtime-auth-help">
+                  For mcp.json integrations, enable <strong>Require Authentication</strong> and
+                  <strong> Allow calling servers from mcp.json</strong> in LM Studio Developer → Server Settings.
+                  The token must include plugin-use permission. Workspace stores the token locally and never displays it again.
+                </small>
+              </form>
               {statusMessage && <p className="status-message">{statusMessage}</p>}
             </section>
           </div>
@@ -1261,7 +1348,7 @@ export default function App() {
                 {connection.api_mode === "lm_studio_native" ? (
                   <span className="chat-integrations-note">
                     {connection.integrations?.length
-                      ? connection.integrations.length + " LM Studio MCP integration(s) available"
+                      ? connection.integrations.length + " LM Studio MCP server(s) registered"
                       : "No MCP servers registered in LM Studio"}
                   </span>
                 ) : (
