@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import re
+import shutil
 import sqlite3
 import stat
 import uuid
@@ -27,7 +29,7 @@ DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-app = FastAPI(title=APP_NAME, version="0.4.0")
+app = FastAPI(title=APP_NAME, version="0.4.1")
 
 
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -329,6 +331,56 @@ def list_lmstudio_integrations() -> list[str]:
     return integrations
 
 
+def find_lms_executable() -> str | None:
+    """Find the LM Studio CLI without requiring it to be on PATH."""
+    configured = os.getenv("LMSTUDIO_CLI_PATH", "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+    located = shutil.which("lms") or shutil.which("lms.exe")
+    if located:
+        return located
+    executable = "lms.exe" if os.name == "nt" else "lms"
+    candidate = Path.home() / ".lmstudio" / "bin" / executable
+    return str(candidate) if candidate.is_file() else None
+
+
+def choose_model_folder() -> Path | None:
+    """Open the host OS folder picker; this API is restricted to loopback."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+    except Exception as error:
+        raise HTTPException(
+            status_code=501,
+            detail=f"The native folder picker is unavailable in this Python installation: {error}",
+        ) from error
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+        selected = filedialog.askdirectory(
+            parent=root,
+            title="Select a folder containing GGUF model files",
+            mustexist=True,
+        )
+        return Path(selected) if selected else None
+    finally:
+        root.destroy()
+
+
+def model_import_repo_slug(folder: Path, model_file: Path) -> str:
+    """Create a stable, CLI-safe LM Studio repo name from a relative file path."""
+    relative = model_file.relative_to(folder).with_suffix("")
+    parts = [
+        re.sub(r"[^a-z0-9._-]+", "-", part.casefold()).strip("-._")
+        for part in relative.parts
+    ]
+    slug = "-".join(part for part in parts if part)[:90].strip("-._")
+    return slug or "local-model"
+
+
 def get_native_chat_state(conversation_id: str | None) -> dict:
     if not conversation_id:
         return {"response_id": None, "model_id": None, "message_count": 0}
@@ -580,7 +632,7 @@ class ModelGenerationSettings(BaseModel):
     min_p: float | None = Field(default=None, ge=0, le=1.0)
     repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
     max_output_tokens: int = Field(default=512, ge=1, le=32768)
-    reasoning: str = Field(default="auto", min_length=1, max_length=32)
+    reasoning_budget_tokens: int | None = Field(default=None, ge=0, le=32768)
 
 
 class ModelLoadSettings(BaseModel):
@@ -761,6 +813,69 @@ def reset_model_settings(request: ModelSettingsResetRequest) -> dict:
             "DELETE FROM model_settings WHERE model_key = ?", (request.model_key.strip(),)
         )
     return {"success": True, "removed": result.rowcount > 0, "model_key": request.model_key}
+
+
+@app.post("/api/models/import-folder")
+async def import_model_folder() -> dict:
+    """Import every GGUF in a user-selected folder into LM Studio, preserving originals."""
+    folder = await asyncio.to_thread(choose_model_folder)
+    if folder is None:
+        return {"cancelled": True, "imported": [], "failed": []}
+    folder = folder.expanduser().resolve()
+    if not folder.is_dir():
+        raise HTTPException(status_code=422, detail="The selected location is not a folder.")
+
+    model_files = sorted(
+        path for path in folder.rglob("*")
+        if path.is_file() and path.suffix.casefold() == ".gguf"
+    )
+    if not model_files:
+        raise HTTPException(
+            status_code=422,
+            detail="No GGUF model files were found in that folder. Select the folder containing the downloaded .gguf file(s).",
+        )
+    if len(model_files) > 48:
+        raise HTTPException(
+            status_code=422,
+            detail="The selected folder contains more than 48 GGUF files. Select a smaller folder so the import remains deliberate.",
+        )
+
+    lms = find_lms_executable()
+    if not lms:
+        raise HTTPException(
+            status_code=501,
+            detail="LM Studio's lms CLI was not found. Open LM Studio once and make sure its CLI is installed, or set LMSTUDIO_CLI_PATH.",
+        )
+
+    imported = []
+    failed = []
+    for model_file in model_files:
+        relative_name = str(model_file.relative_to(folder))
+        repo_name = model_import_repo_slug(folder, model_file)
+        command = [
+            lms, "import", str(model_file),
+            "--copy", "--yes",
+            "--user-repo", f"local-ai-workspace/{repo_name}",
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            output = (stderr or stdout).decode("utf-8", errors="replace").strip()
+            if process.returncode == 0:
+                imported.append({"file": relative_name, "repo": f"local-ai-workspace/{repo_name}"})
+            else:
+                failed.append({
+                    "file": relative_name,
+                    "error": output[-1500:] or f"lms import exited with code {process.returncode}.",
+                })
+        except OSError as error:
+            failed.append({"file": relative_name, "error": str(error)})
+
+    return {"cancelled": False, "imported": imported, "failed": failed}
 
 
 @app.post("/api/models/load")
@@ -1385,8 +1500,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         error_message = None
         native_response_id = None
         integration_ids = snapshot.get("integrations") or []
+        integration_access = {"enabled": bool(integration_ids)}
         chat_settings = request.settings
         unsupported_settings = []
+        if chat_settings.reasoning_budget_tokens is not None:
+            unsupported_settings.append("reasoning_budget_tokens")
         if snapshot["api_mode"] == "openai_compatible":
             if chat_settings.top_k is not None:
                 unsupported_settings.append("top_k")
@@ -1394,8 +1512,6 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 unsupported_settings.append("min_p")
             if chat_settings.repeat_penalty != 1.0:
                 unsupported_settings.append("repeat_penalty")
-            if chat_settings.reasoning != "auto":
-                unsupported_settings.append("reasoning")
 
         if snapshot["api_mode"] == "lm_studio_native":
             state = get_native_chat_state(request.conversation_id)
@@ -1418,55 +1534,66 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 body["top_k"] = chat_settings.top_k
             if chat_settings.min_p is not None:
                 body["min_p"] = chat_settings.min_p
-            if chat_settings.reasoning != "auto":
-                body["reasoning"] = chat_settings.reasoning
             if continuing:
                 body["previous_response_id"] = state["response_id"]
             if integration_ids:
                 body["integrations"] = integration_ids
 
             async def native_events(client, payload):
-                # A server restart can invalidate LM Studio's in-memory response IDs.
-                # Retry once with the local transcript when the prior ID is explicitly stale.
-                async with client.stream(
-                    "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                    headers=model_server_headers(), json=payload,
-                ) as response:
-                    if response.is_error:
-                        detail = (await response.aread()).decode("utf-8", errors="replace")
-                        if payload.get("previous_response_id") and is_stale_native_response_error(response.status_code, detail):
-                            rebuilt = dict(payload)
-                            rebuilt.pop("previous_response_id", None)
-                            rebuilt["input"] = format_native_chat_input(request.messages, 0)
-                            async with client.stream(
-                                "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                                headers=model_server_headers(), json=rebuilt,
-                            ) as retry:
-                                if retry.is_error:
-                                    retry_detail = (await retry.aread()).decode("utf-8", errors="replace")
-                                    yield {"type": "error", "message": retry_detail or f"LM Studio returned HTTP {retry.status_code}."}
-                                    return
-                                async for line in retry.aiter_lines():
-                                    if line.startswith("data:"):
-                                        raw = line.partition(":")[2].strip()
-                                        if raw:
-                                            try:
-                                                yield json.loads(raw)
-                                            except json.JSONDecodeError:
-                                                continue
-                        else:
-                            yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
+                # If MCP permission is denied, retry normal chat without integrations.
+                # Also retry once without a stale stateful response ID after server restart.
+                working = dict(payload)
+                for _attempt in range(3):
+                    async with client.stream(
+                        "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
+                        headers=model_server_headers(), json=working,
+                    ) as response:
+                        if response.is_error:
+                            detail = (await response.aread()).decode("utf-8", errors="replace")
+                            lowered = detail.casefold()
+                            plugin_permission_denied = (
+                                response.status_code in {400, 401, 403}
+                                and "permission denied to use plugin" in lowered
+                                and bool(working.get("integrations"))
+                            )
+                            if plugin_permission_denied:
+                                working.pop("integrations", None)
+                                integration_access["enabled"] = False
+                                yield {
+                                    "type": "warning",
+                                    "message": (
+                                        "LM Studio denied access to one or more MCP plugins. "
+                                        "Chat continued without MCP tools. To enable them, allow "
+                                        "calling servers from mcp.json in LM Studio Server Settings "
+                                        "and use an API token with plugin-use permission."
+                                    ),
+                                }
+                                continue
+                            if (
+                                working.get("previous_response_id")
+                                and is_stale_native_response_error(response.status_code, detail)
+                            ):
+                                working.pop("previous_response_id", None)
+                                working["input"] = format_native_chat_input(request.messages, 0)
+                                continue
+                            yield {
+                                "type": "error",
+                                "message": detail or f"LM Studio returned HTTP {response.status_code}.",
+                            }
+                            return
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line.partition(":")[2].strip()
+                            if not raw:
+                                continue
+                            try:
+                                yield json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
                         return
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line.partition(":")[2].strip()
-                        if not raw:
-                            continue
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+                yield {"type": "error", "message": "LM Studio could not complete the chat retry."}
+
 
             try:
                 async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
@@ -1527,6 +1654,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 call["metadata"] = event.get("metadata") or {}
                                 call["status"] = "failed"
                             yield make_event({"type": "tool_call", "call": call})
+                        elif kind == "warning":
+                            yield make_event(event)
                         elif kind == "error":
                             error = event.get("error") or {}
                             error_message = error.get("message") or event.get("message") or "The model reported an error."
@@ -1707,7 +1836,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": snapshot["api_mode"],
-            "integrations_available": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "integrations_available": len(integration_ids) if integration_access["enabled"] and snapshot["api_mode"] == "lm_studio_native" else 0,
             "tool_calls": tool_calls,
             "unsupported_settings": unsupported_settings,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
