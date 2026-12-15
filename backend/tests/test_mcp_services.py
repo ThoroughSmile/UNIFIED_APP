@@ -171,14 +171,15 @@ class MCPConfigRepositoryTests(unittest.TestCase):
                     "enabled": True,
                     "command": "node",
                     "args": [],
-                    "env": {"ACCESS_TOKEN": "secret"},
+                    "credential_refs": {"env": {"ACCESS_TOKEN": "opaque-reference"}},
                 }],
             }
 
             repository.save(data)
             loaded = repository.load()
             self.assertEqual(loaded["schema_version"], 1)
-            self.assertEqual(loaded["servers"][0]["env"]["ACCESS_TOKEN"], "secret")
+            self.assertNotIn("env", loaded["servers"][0])
+            self.assertEqual(loaded["servers"][0]["credential_refs"]["env"]["ACCESS_TOKEN"], "opaque-reference")
             self.assertEqual(list(Path(directory).glob("*.tmp")), [])
             if os.name != "nt":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -199,6 +200,20 @@ class MCPConfigRepositoryTests(unittest.TestCase):
             path.write_text('{"servers":["not-an-object"]}', encoding="utf-8")
             with self.assertRaisesRegex(MCPConfigError, "list of server objects"):
                 MCPConfigRepository(path).load()
+
+
+    def test_rejects_plaintext_credentials_when_reading_or_saving_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "servers.json"
+            repository = MCPConfigRepository(path)
+            path.write_text(
+                '{"servers":[{"id":"local","env":{"API_TOKEN":"plaintext"}}]}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(MCPConfigError, "Plaintext MCP credentials"):
+                repository.load()
+            with self.assertRaisesRegex(MCPConfigError, "Plaintext MCP credentials"):
+                repository.save({"servers": [{"id": "local", "headers": {"Authorization": "secret"}}]})
 
     def test_rejects_symlinked_configuration_file(self):
         with tempfile.TemporaryDirectory() as directory:
