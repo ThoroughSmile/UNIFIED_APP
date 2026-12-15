@@ -1175,16 +1175,16 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                         continue
                                     thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
                                     text_delta = delta.get("content") or ""
-                                        if thought:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += thought
-                                            yield make_event({"type": "reasoning", "content": thought})
-                                        if text_delta:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += text_delta
-                                            yield make_event({"type": "delta", "content": text_delta})
+                                    if thought:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        reasoning_text += thought
+                                        yield make_event({"type": "reasoning", "content": thought})
+                                    if text_delta:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        response_text += text_delta
+                                        yield make_event({"type": "delta", "content": text_delta})
                 except httpx.HTTPError as error:
                     error_message = f"Runtime request failed: {error}"
                     yield make_event({"type": "error", "message": error_message})
