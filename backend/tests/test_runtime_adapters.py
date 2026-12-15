@@ -14,6 +14,7 @@ from runtime_adapters import (
     OpenAICompatibleAdapter,
     RuntimeAdapterHTTPError,
     RuntimeCapabilityError,
+    RuntimeStreamError,
     discover_runtime,
 )
 
