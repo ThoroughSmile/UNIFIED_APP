@@ -2,21 +2,76 @@ import os
 import sys
 import tempfile
 import unittest
-
-from fastapi.testclient import TestClient
-import app as workspace_module
 from pathlib import Path
+
 
 TEST_BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TEST_BACKEND))
 
+from fastapi.testclient import TestClient
+import app as workspace_module
 from mcp_services import (  # noqa: E402
     MCPConfigConflictError,
     MCPConfigError,
     MCPConfigRepository,
     MCPConfigService,
     MCPServerValidator,
+    OSKeyringCredentialStore,
+    CredentialStoreError,
 )
+
+
+
+
+class MemoryCredentialStore:
+    def __init__(self):
+        self.items = {}
+
+    def set_secret(self, reference, value):
+        self.items[reference] = value
+
+    def get_secret(self, reference):
+        return self.items.get(reference)
+
+    def delete_secret(self, reference):
+        self.items.pop(reference, None)
+
+
+class NativeKeyringSelectionTests(unittest.TestCase):
+    def test_rejects_untrusted_or_null_keyring_backends(self):
+        fake_backend_type = type("Keyring", (), {"__module__": "keyring.backends.null", "priority": 1})
+        module = type("FakeKeyring", (), {"get_keyring": staticmethod(lambda: fake_backend_type())})()
+        store = OSKeyringCredentialStore(keyring_module=module, platform="win32")
+
+        with self.assertRaisesRegex(CredentialStoreError, "Insecure or third-party"):
+            store.set_secret("ref", "value")
+
+    def test_accepts_native_windows_credential_manager_backend(self):
+        backend_type = type(
+            "WinVaultKeyring",
+            (),
+            {
+                "__module__": "keyring.backends.Windows",
+                "priority": 1,
+            },
+        )
+        values = {}
+        module = type(
+            "FakeKeyring",
+            (),
+            {
+                "get_keyring": staticmethod(lambda: backend_type()),
+                "set_password": staticmethod(lambda service, username, value: values.__setitem__(username, value)),
+                "get_password": staticmethod(lambda service, username: values.get(username)),
+                "delete_password": staticmethod(lambda service, username: values.pop(username, None)),
+            },
+        )()
+        store = OSKeyringCredentialStore(keyring_module=module, platform="win32")
+
+        store.set_secret("ref", "credential")
+        self.assertEqual(store.get_secret("ref"), "credential")
+        store.delete_secret("ref")
+        self.assertIsNone(store.get_secret("ref"))
 
 
 class MCPServerValidatorTests(unittest.TestCase):
@@ -34,7 +89,7 @@ class MCPServerValidatorTests(unittest.TestCase):
         self.assertEqual(record["id"], "local-filesystem")
         self.assertEqual(record["name"], "Local Filesystem")
         self.assertEqual(record["args"], ["server.mjs"])
-        self.assertEqual(record["env"]["FILESYSTEM_TOKEN"], "private-value")
+        self.assertEqual(record["_secret_env"]["FILESYSTEM_TOKEN"], "private-value")
 
     def test_normalizes_loopback_http_endpoint(self):
         record = MCPServerValidator.normalize({
@@ -44,6 +99,7 @@ class MCPServerValidatorTests(unittest.TestCase):
         })
         self.assertEqual(record["transport"], "http")
         self.assertEqual(record["url"], "http://localhost:8080/mcp")
+        self.assertNotIn("headers", record)
 
     def test_rejects_missing_stdio_command(self):
         with self.assertRaisesRegex(MCPConfigError, "Command is required"):
@@ -164,7 +220,7 @@ class MCPConfigRepositoryTests(unittest.TestCase):
 class MCPConfigServiceTests(unittest.TestCase):
     def test_crud_preserves_secrets_on_partial_update_and_redacts_api_records(self):
         with tempfile.TemporaryDirectory() as directory:
-            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"))
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"), MemoryCredentialStore())
             created = service.create_server({
                 "name": "Local Tools",
                 "transport": "stdio",
@@ -184,7 +240,9 @@ class MCPConfigServiceTests(unittest.TestCase):
             updated = service.update_server(created["id"], {"enabled": False})
             self.assertFalse(updated["enabled"])
             stored = service.repository.load()["servers"][0]
-            self.assertEqual(stored["env"]["API_TOKEN"], "private-env")
+            self.assertNotIn("env", stored)
+            self.assertNotIn("private-env", repr(stored))
+            self.assertEqual(service.get_credentials(created["id"])["env"]["API_TOKEN"], "private-env")
             self.assertEqual(stored["args"][-1], "private-arg")
 
             self.assertEqual(service.list_servers(), [updated])
@@ -219,16 +277,12 @@ class MCPConfigServiceTests(unittest.TestCase):
                 service.delete_server("missing")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MCPApiRouteTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-api-")
         self.original_service = workspace_module.mcp_config_service
         workspace_module.mcp_config_service = MCPConfigService(
-            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json")
+            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"), MemoryCredentialStore()
         )
         self.client_context = TestClient(workspace_module.app, base_url="http://127.0.0.1:8000")
         self.client = self.client_context.__enter__()
@@ -264,7 +318,12 @@ class MCPApiRouteTests(unittest.TestCase):
         self.assertEqual(updated.status_code, 200)
         self.assertFalse(updated.json()["server"]["enabled"])
         stored = workspace_module.mcp_config_service.repository.load()["servers"][0]
-        self.assertEqual(stored["env"]["API_TOKEN"], "private-environment-value")
+        self.assertNotIn("env", stored)
+        self.assertNotIn("private-environment-value", repr(stored))
+        self.assertEqual(
+            workspace_module.mcp_config_service.get_credentials(server["id"])["env"]["API_TOKEN"],
+            "private-environment-value",
+        )
 
         deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
         self.assertEqual(deleted.status_code, 200)
@@ -297,3 +356,6 @@ class MCPApiRouteTests(unittest.TestCase):
         response = self.client.delete("/api/mcp/servers/missing")
         self.assertEqual(response.status_code, 404)
 
+
+if __name__ == "__main__":
+    unittest.main()
