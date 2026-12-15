@@ -23,6 +23,17 @@ from mcp_services import (  # noqa: E402
 
 
 
+class UnavailableCredentialStore:
+    def set_secret(self, reference, value):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+    def get_secret(self, reference):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+    def delete_secret(self, reference):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+
 class MemoryCredentialStore:
     def __init__(self):
         self.items = {}
@@ -406,6 +417,25 @@ class MCPApiRouteTests(unittest.TestCase):
         self.assertEqual(deleted.status_code, 200)
         self.assertTrue(deleted.json()["deleted"])
         self.assertEqual(self.client.get("/api/mcp/servers").json()["servers"], [])
+
+    def test_secret_writes_fail_closed_when_os_credential_store_is_unavailable(self):
+        workspace_module.mcp_config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "unavailable.json"),
+            UnavailableCredentialStore(),
+        )
+        response = self.client.post("/api/mcp/servers", json={
+            "name": "Protected MCP",
+            "transport": "stdio",
+            "command": "node",
+            "env": {"API_TOKEN": "must-not-hit-disk"},
+        })
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            workspace_module.mcp_config_service.repository.load()["servers"],
+            [],
+        )
+        config_path = Path(self.temp_dir.name) / "unavailable.json"
+        self.assertFalse(config_path.exists())
 
     def test_routes_return_conflict_for_duplicate_ids(self):
         payload = {
