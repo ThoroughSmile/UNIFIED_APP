@@ -251,14 +251,17 @@ class MCPServerValidator:
                 for value in raw_args
             ]
             cwd = cls._string(merged.get("cwd", ""), "Working directory", 1_024)
-            env = cls._string_map(
-                merged.get("env", {}),
-                "Environment variables",
-                key_pattern=_ENV_KEY_PATTERN,
-                max_entries=MAX_ENV_ENTRIES,
-                max_value_length=MAX_ENV_VALUE_LENGTH,
-            )
-            record.update({"command": command, "args": args, "cwd": cwd, "env": env})
+            if "headers" in payload:
+                raise MCPConfigError("HTTP headers can only be configured for HTTP MCP servers.")
+            record.update({"command": command, "args": args, "cwd": cwd})
+            if "env" in merged:
+                record["_secret_env"] = cls._string_map(
+                    merged["env"],
+                    "Environment variables",
+                    key_pattern=_ENV_KEY_PATTERN,
+                    max_entries=MAX_ENV_ENTRIES,
+                    max_value_length=MAX_ENV_VALUE_LENGTH,
+                )
             return record
 
         url = cls._string(merged.get("url", ""), "MCP endpoint URL", 2_000, required=True)
@@ -279,38 +282,52 @@ class MCPServerValidator:
         if parsed_port is not None and not 1 <= parsed_port <= 65_535:
             raise MCPConfigError("The MCP endpoint URL contains an invalid port.")
 
-        headers = cls._string_map(
-            merged.get("headers", {}),
-            "HTTP headers",
-            key_pattern=_HEADER_KEY_PATTERN,
-            max_entries=MAX_HEADERS,
-            max_value_length=MAX_HEADER_VALUE_LENGTH,
-        )
+        if "env" in payload:
+            raise MCPConfigError("Environment variables can only be configured for local stdio MCP servers.")
         sensitive_query = any(
             _SENSITIVE_QUERY_PATTERN.search(key)
             for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
         )
         is_loopback = hostname.casefold() in _LOOPBACK_HOSTS
-        if parsed.scheme == "http" and not is_loopback and (headers or sensitive_query):
+        if parsed.scheme == "http" and not is_loopback and sensitive_query:
             raise MCPConfigError(
-                "Credentials and token-like query parameters require HTTPS for remote MCP endpoints. "
+                "Token-like query parameters require HTTPS for remote MCP endpoints. "
                 "Plain HTTP is allowed only for loopback endpoints."
             )
 
-        record.update({"url": url, "headers": headers})
+        record["url"] = url
+        if "headers" in merged:
+            headers = cls._string_map(
+                merged["headers"],
+                "HTTP headers",
+                key_pattern=_HEADER_KEY_PATTERN,
+                max_entries=MAX_HEADERS,
+                max_value_length=MAX_HEADER_VALUE_LENGTH,
+            )
+            if parsed.scheme == "http" and not is_loopback and headers:
+                raise MCPConfigError(
+                    "Credentials require HTTPS for remote MCP endpoints. "
+                    "Plain HTTP is allowed only for loopback endpoints."
+                )
+            record["_secret_headers"] = headers
         return record
 
 
 def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
     """Return UI-safe metadata only; never expose commands, arguments, URLs, or secrets."""
     transport = server.get("transport")
+    credential_refs = server.get("credential_refs", {})
+    if not isinstance(credential_refs, Mapping):
+        credential_refs = {}
+    env_refs = credential_refs.get("env", {})
+    header_refs = credential_refs.get("headers", {})
     result: dict[str, Any] = {
         "id": str(server.get("id", "")),
         "name": str(server.get("name", "")),
         "transport": transport,
         "enabled": bool(server.get("enabled", True)),
-        "has_env": bool(server.get("env")) if transport == "stdio" else False,
-        "has_headers": bool(server.get("headers")) if transport == "http" else False,
+        "has_env": bool(env_refs) if transport == "stdio" and isinstance(env_refs, Mapping) else False,
+        "has_headers": bool(header_refs) if transport == "http" and isinstance(header_refs, Mapping) else False,
     }
     if transport == "stdio":
         result["has_working_directory"] = bool(server.get("cwd"))
@@ -322,12 +339,146 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-class MCPConfigService:
-    """Application operations over the private MCP configuration repository."""
+class CredentialStoreError(MCPConfigError):
+    """The native operating-system credential store is unavailable or failed."""
 
-    def __init__(self, repository: MCPConfigRepository):
-        self.repository = repository
+
+class OSKeyringCredentialStore:
+    """Use native OS credential stores only; reject null and third-party backends."""
+
+    SERVICE_NAME = "LocalAIWorkspace.MCP"
+    _ALLOWED_BACKENDS = {
+        "win32": {("keyring.backends.Windows", "WinVaultKeyring")},
+        "darwin": {("keyring.backends.macOS", "Keyring")},
+        "linux": {
+            ("keyring.backends.SecretService", "Keyring"),
+            ("keyring.backends.kwallet", "DBusKeyring"),
+        },
+    }
+
+    def __init__(self, *, keyring_module: Any | None = None, platform: str | None = None):
+        self._keyring_module = keyring_module
+        self._platform = platform or sys.platform
         self._lock = threading.RLock()
+
+    def _keyring(self) -> Any:
+        with self._lock:
+            if self._keyring_module is None:
+                try:
+                    import keyring
+                except Exception as exc:
+                    raise CredentialStoreError(
+                        "Secure MCP credentials require the Python keyring package and a supported OS credential store."
+                    ) from exc
+                self._keyring_module = keyring
+
+            try:
+                backend = self._keyring_module.get_keyring()
+                identity = (type(backend).__module__, type(backend).__name__)
+                allowed = self._ALLOWED_BACKENDS.get(self._platform, set())
+                priority = getattr(backend, "priority", 0)
+                if identity not in allowed or not isinstance(priority, (int, float)) or priority < 1:
+                    raise CredentialStoreError(
+                        "No supported native credential store is available. Configure Windows Credential Manager, "
+                        "macOS Keychain, or Linux Secret Service/KWallet. Insecure or third-party fallback stores are refused."
+                    )
+            except CredentialStoreError:
+                raise
+            except Exception as exc:
+                raise CredentialStoreError(
+                    "The operating-system credential store could not be opened or is locked."
+                ) from exc
+            return self._keyring_module
+
+    def set_secret(self, reference: str, value: str) -> None:
+        try:
+            self._keyring().set_password(self.SERVICE_NAME, reference, value)
+        except CredentialStoreError:
+            raise
+        except Exception as exc:
+            raise CredentialStoreError("The operating-system credential store could not save an MCP credential.") from exc
+
+    def get_secret(self, reference: str) -> str | None:
+        try:
+            return self._keyring().get_password(self.SERVICE_NAME, reference)
+        except CredentialStoreError:
+            raise
+        except Exception as exc:
+            raise CredentialStoreError("The operating-system credential store could not read an MCP credential.") from exc
+
+    def delete_secret(self, reference: str) -> None:
+        try:
+            keyring = self._keyring()
+            try:
+                keyring.delete_password(self.SERVICE_NAME, reference)
+            except Exception as exc:
+                # Treat an already-absent credential as successfully removed.
+                if keyring.get_password(self.SERVICE_NAME, reference) is None:
+                    return
+                raise exc
+        except CredentialStoreError:
+            raise
+        except Exception as exc:
+            raise CredentialStoreError("The operating-system credential store could not delete an MCP credential.") from exc
+
+
+class MCPConfigService:
+    """Application operations over private MCP configuration and OS credentials."""
+
+    def __init__(self, repository: MCPConfigRepository, credential_store: Any | None = None):
+        self.repository = repository
+        self.credential_store = credential_store or OSKeyringCredentialStore()
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _references(record: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+        raw = record.get("credential_refs", {})
+        if not isinstance(raw, Mapping):
+            return {}
+        result: dict[str, dict[str, str]] = {}
+        for kind in ("env", "headers"):
+            values = raw.get(kind, {})
+            if isinstance(values, Mapping):
+                result[kind] = {
+                    str(key): str(reference)
+                    for key, reference in values.items()
+                    if isinstance(key, str) and isinstance(reference, str) and reference
+                }
+        return result
+
+    def _write_secret_map(self, values: Mapping[str, str]) -> dict[str, str]:
+        references: dict[str, str] = {}
+        written: list[str] = []
+        try:
+            for key, value in values.items():
+                reference = uuid.uuid4().hex
+                self.credential_store.set_secret(reference, value)
+                references[key] = reference
+                written.append(reference)
+            return references
+        except Exception as exc:
+            for reference in written:
+                try:
+                    self.credential_store.delete_secret(reference)
+                except Exception:
+                    pass
+            if isinstance(exc, MCPConfigError):
+                raise
+            raise CredentialStoreError("The operating-system credential store could not save MCP credentials.") from exc
+
+    def _delete_secret_maps(self, refs: Mapping[str, Mapping[str, str]]) -> bool:
+        pending = False
+        for values in refs.values():
+            for reference in values.values():
+                try:
+                    self.credential_store.delete_secret(reference)
+                except Exception:
+                    pending = True
+        return pending
+
+    @staticmethod
+    def _all_reference_ids(refs: Mapping[str, Mapping[str, str]]) -> set[str]:
+        return {reference for values in refs.values() for reference in values.values()}
 
     def list_servers(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -340,8 +491,22 @@ class MCPConfigService:
             record = MCPServerValidator.normalize(payload)
             if any(item.get("id") == record["id"] for item in config["servers"]):
                 raise MCPConfigConflictError("An MCP server with that ID already exists.")
-            config["servers"].append(record)
-            self.repository.save(config)
+
+            secret_values = {
+                "env": record.pop("_secret_env", {}),
+                "headers": record.pop("_secret_headers", {}),
+            }
+            new_refs: dict[str, dict[str, str]] = {}
+            try:
+                for kind, values in secret_values.items():
+                    if values:
+                        new_refs[kind] = self._write_secret_map(values)
+                record["credential_refs"] = new_refs
+                config["servers"].append(record)
+                self.repository.save(config)
+            except Exception:
+                self._delete_secret_maps(new_refs)
+                raise
             return public_server_record(record)
 
     def update_server(self, server_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -355,16 +520,67 @@ class MCPConfigService:
                     raise MCPConfigConflictError("An MCP server ID cannot be changed.")
                 candidate["id"] = server_id
                 record = MCPServerValidator.normalize(candidate, existing)
-                config["servers"][index] = record
-                self.repository.save(config)
+
+                old_refs = self._references(existing)
+                new_refs = {kind: dict(values) for kind, values in old_refs.items()}
+                secret_values = {
+                    "env": record.pop("_secret_env", None),
+                    "headers": record.pop("_secret_headers", None),
+                }
+                created_refs: dict[str, dict[str, str]] = {}
+                try:
+                    for kind, values in secret_values.items():
+                        if values is not None:
+                            created_refs[kind] = self._write_secret_map(values)
+                            new_refs[kind] = created_refs[kind]
+
+                    if record.get("transport") == "stdio":
+                        new_refs.pop("headers", None)
+                    else:
+                        new_refs.pop("env", None)
+
+                    record["credential_refs"] = new_refs
+                    config["servers"][index] = record
+                    self.repository.save(config)
+                except Exception:
+                    self._delete_secret_maps(created_refs)
+                    raise
+
+                removed = self._all_reference_ids(old_refs) - self._all_reference_ids(new_refs)
+                if removed:
+                    self._delete_secret_maps({"removed": {reference: reference for reference in removed}})
                 return public_server_record(record)
             raise KeyError("MCP server not found.")
 
-    def delete_server(self, server_id: str) -> None:
+    def get_credentials(self, server_id: str) -> dict[str, dict[str, str]]:
+        """Resolve private credentials for a future, trusted process/runtime service."""
+        with self._lock:
+            config = self.repository.load()
+            record = next((item for item in config["servers"] if item.get("id") == server_id), None)
+            if record is None:
+                raise KeyError("MCP server not found.")
+            refs = self._references(record)
+            result: dict[str, dict[str, str]] = {"env": {}, "headers": {}}
+            for kind, values in refs.items():
+                for key, reference in values.items():
+                    secret = self.credential_store.get_secret(reference)
+                    if secret is None:
+                        raise CredentialStoreError(
+                            "A saved MCP credential is missing from the operating-system credential store. Re-enter it."
+                        )
+                    result[kind][key] = secret
+            return result
+
+    def delete_server(self, server_id: str) -> bool:
+        """Delete a definition; return True when credential cleanup remains pending."""
         with self._lock:
             config = self.repository.load()
             remaining = [item for item in config["servers"] if item.get("id") != server_id]
             if len(remaining) == len(config["servers"]):
                 raise KeyError("MCP server not found.")
+            existing = next(item for item in config["servers"] if item.get("id") == server_id)
+            old_refs = self._references(existing)
             config["servers"] = remaining
             self.repository.save(config)
+            return self._delete_secret_maps(old_refs)
+
