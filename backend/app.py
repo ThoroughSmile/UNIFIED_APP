@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field
 from runtime_adapters import (
     LMStudioNativeAdapter,
     RuntimeAdapterHTTPError,
+    RuntimeStreamError,
+    create_runtime_adapter,
     discover_runtime,
 )
 
@@ -907,6 +909,12 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         )
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
+    runtime_adapter = create_runtime_adapter(
+        snapshot["api_mode"],
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         started_at = perf_counter()
@@ -1215,6 +1223,12 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
+    runtime_adapter = create_runtime_adapter(
+        snapshot["api_mode"],
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         request_started = perf_counter()
