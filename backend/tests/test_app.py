@@ -412,6 +412,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 return False
 
             async def aiter_lines(self):
+                yield "data: []"
                 event = {"type": "message.delta", "content": "partial answer before stop"}
                 yield "data: " + json.dumps(event)
 
@@ -484,6 +485,67 @@ class WorkspaceApiTests(unittest.TestCase):
         merged, missing = merge_stream_aggregate("", "complete response")
         self.assertEqual(merged, "complete response")
         self.assertEqual(missing, "complete response")
+
+    def test_chat_stream_ignores_non_object_sse_frames_for_both_runtime_modes(self):
+        for api_mode, endpoint in (
+            ("lm_studio_native", "/api/v1/chat"),
+            ("openai_compatible", "/v1/chat/completions"),
+        ):
+            with self.subTest(api_mode=api_mode):
+                async def fake_snapshot():
+                    return {
+                        "connected": True,
+                        "api_mode": api_mode,
+                        "models": [{
+                            "id": "test/model",
+                            "name": "Stream shape test model",
+                            "type": "llm",
+                            "is_loaded": True,
+                            "loaded_instances": [],
+                            "reasoning": {},
+                        }],
+                        "integrations": [],
+                    }
+
+                async def mock_handler(outgoing):
+                    if outgoing.url.path != endpoint:
+                        return httpx.Response(404, text="unexpected endpoint")
+                    if api_mode == "lm_studio_native":
+                        frames = [
+                            [],
+                            {"type": "message.delta", "content": "valid native response"},
+                            {"type": "chat.end", "result": {
+                                "response_id": "resp_stream_shape",
+                                "output": [{"type": "message", "content": "valid native response"}],
+                                "stats": {},
+                            }},
+                        ]
+                        payload = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                    else:
+                        payload = (
+                            "data: []\n\n"
+                            + "data: " + json.dumps({"choices": [{"delta": {"content": "valid compatible response"}}]}) + "\n\n"
+                            + "data: [DONE]\n\n"
+                        )
+                    return httpx.Response(200, content=payload, headers={"content-type": "text/event-stream"})
+
+                def client_factory(*args, **kwargs):
+                    return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
+
+                with (
+                    patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+                    patch.object(workspace_module, "get_runtime_snapshot", new=fake_snapshot),
+                    patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+                ):
+                    response = self.client.post("/api/chat/stream", json={
+                        "model": "test/model",
+                        "messages": [{"role": "user", "content": "Stream parser test"}],
+                    })
+
+                self.assertEqual(response.status_code, 200)
+                expected = "valid native response" if api_mode == "lm_studio_native" else "valid compatible response"
+                self.assertIn(expected, response.text)
+                self.assertIn('"type": "done"', response.text)
 
     def test_native_chat_uses_configured_integrations_and_persists_state(self):
         created = self.client.post("/api/conversations", json={"title": "Native chat test"})

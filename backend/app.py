@@ -543,6 +543,15 @@ def decode_json(value, fallback):
         return fallback
 
 
+def decode_json_object(value: str) -> dict | None:
+    """Decode an SSE frame only when it contains a JSON object."""
+    try:
+        payload = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def merge_stream_aggregate(streamed: str, aggregate: str) -> tuple[str, str]:
     """Restore a missing streamed suffix from the runtime's final aggregate."""
     if not aggregate:
@@ -1039,9 +1048,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                     raw = line.partition(":")[2].strip()
                                     if not raw:
                                         continue
-                                    try:
-                                        event = json.loads(raw)
-                                    except json.JSONDecodeError:
+                                    event = decode_json_object(raw)
+                                    if event is None:
                                         continue
                                     sample_resource_tracking(resource_tracking)
                                     kind = event.get("type", "")
@@ -1076,22 +1084,35 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                             response_text += fragment
                                             yield make_event({"type": "delta", "content": fragment})
                                     elif kind == "error":
-                                        error = event.get("error") or {}
+                                        error = event.get("error")
+                                        if not isinstance(error, dict):
+                                            error = {}
                                         error_message = error.get("message") or event.get("message") or "The model reported an error."
                                         yield make_event({"type": "error", "message": error_message})
                                     elif kind == "chat.end":
-                                        result = event.get("result") or {}
-                                        stats = result.get("stats") or {}
+                                        result = event.get("result")
+                                        if not isinstance(result, dict):
+                                            result = {}
+                                        stats = result.get("stats")
+                                        if not isinstance(stats, dict):
+                                            stats = {}
+                                        outputs = result.get("output")
+                                        if not isinstance(outputs, list):
+                                            outputs = []
                                         # Fill gaps from the final aggregate if a runtime omitted any deltas.
                                         aggregate_message = "".join(
                                             output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "message"
+                                            for output in outputs
+                                            if isinstance(output, dict)
+                                            and output.get("type") == "message"
+                                            and isinstance(output.get("content", ""), str)
                                         )
                                         aggregate_reasoning = "".join(
                                             output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "reasoning"
+                                            for output in outputs
+                                            if isinstance(output, dict)
+                                            and output.get("type") == "reasoning"
+                                            and isinstance(output.get("content", ""), str)
                                         )
                                         response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
                                         reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
@@ -1134,9 +1155,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                         break
                                     if not raw:
                                         continue
-                                    try:
-                                        chunk = json.loads(raw)
-                                    except json.JSONDecodeError:
+                                    chunk = decode_json_object(raw)
+                                    if chunk is None:
                                         continue
                                     sample_resource_tracking(resource_tracking)
                                     if isinstance(chunk.get("usage"), dict):
@@ -1148,20 +1168,23 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                             "time_to_first_token_seconds": None,
                                         }
                                     choices = chunk.get("choices") or []
-                                    if choices:
-                                        delta = choices[0].get("delta") or {}
-                                        thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                        text_delta = delta.get("content") or ""
-                                        if thought:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += thought
-                                            yield make_event({"type": "reasoning", "content": thought})
-                                        if text_delta:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += text_delta
-                                            yield make_event({"type": "delta", "content": text_delta})
+                                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                        continue
+                                    delta = choices[0].get("delta") or {}
+                                    if not isinstance(delta, dict):
+                                        continue
+                                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                                    text_delta = delta.get("content") or ""
+                                    if thought:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        reasoning_text += thought
+                                        yield make_event({"type": "reasoning", "content": thought})
+                                    if text_delta:
+                                        if first_output_at is None:
+                                            first_output_at = perf_counter()
+                                        response_text += text_delta
+                                        yield make_event({"type": "delta", "content": text_delta})
                 except httpx.HTTPError as error:
                     error_message = f"Runtime request failed: {error}"
                     yield make_event({"type": "error", "message": error_message})
@@ -1313,10 +1336,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                     if line.startswith("data:"):
                                         raw = line.partition(":")[2].strip()
                                         if raw:
-                                            try:
-                                                yield json.loads(raw)
-                                            except json.JSONDecodeError:
-                                                continue
+                                            event = decode_json_object(raw)
+                                            if event is not None:
+                                                yield event
                         else:
                             yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
                         return
@@ -1326,10 +1348,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         raw = line.partition(":")[2].strip()
                         if not raw:
                             continue
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+                        event = decode_json_object(raw)
+                        if event is not None:
+                            yield event
 
             try:
                 async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
@@ -1357,7 +1378,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
                             if first_generated_at is None:
                                 first_generated_at = perf_counter()
-                            tool_name = event.get("tool") or (event.get("metadata") or {}).get("tool_name") or "Unknown tool"
+                            metadata = event.get("metadata")
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                            tool_name = event.get("tool") or metadata.get("tool_name") or "Unknown tool"
                             if kind == "tool_call.start":
                                 call = {
                                     "call_id": str(len(tool_calls)),
@@ -1391,21 +1415,34 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 call["status"] = "failed"
                             yield make_event({"type": "tool_call", "call": call})
                         elif kind == "error":
-                            error = event.get("error") or {}
+                            error = event.get("error")
+                            if not isinstance(error, dict):
+                                error = {}
                             error_message = error.get("message") or event.get("message") or "The model reported an error."
                             yield make_event({"type": "error", "message": error_message})
                         elif kind == "chat.end":
-                            result = event.get("result") or {}
-                            usage = result.get("stats") or {}
+                            result = event.get("result")
+                            if not isinstance(result, dict):
+                                result = {}
+                            usage = result.get("stats")
+                            if not isinstance(usage, dict):
+                                usage = {}
+                            outputs = result.get("output")
+                            if not isinstance(outputs, list):
+                                outputs = []
                             aggregate_message = "".join(
                                 output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "message"
+                                for output in outputs
+                                if isinstance(output, dict)
+                                and output.get("type") == "message"
+                                and isinstance(output.get("content", ""), str)
                             )
                             aggregate_reasoning = "".join(
                                 output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "reasoning"
+                                for output in outputs
+                                if isinstance(output, dict)
+                                and output.get("type") == "reasoning"
+                                and isinstance(output.get("content", ""), str)
                             )
                             response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
                             reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
@@ -1423,8 +1460,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                     "provider_info": item.get("provider_info") or {},
                                     "status": "complete",
                                 }
-                                for index, item in enumerate(result.get("output") or [])
-                                if item.get("type") == "tool_call"
+                                for index, item in enumerate(outputs)
+                                if isinstance(item, dict) and item.get("type") == "tool_call"
                             ]
                             if aggregate_tools:
                                 for index, aggregate_call in enumerate(aggregate_tools):
@@ -1485,16 +1522,17 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                     break
                                 if not raw:
                                     continue
-                                try:
-                                    chunk = json.loads(raw)
-                                except json.JSONDecodeError:
+                                chunk = decode_json_object(raw)
+                                if chunk is None:
                                     continue
                                 if isinstance(chunk.get("usage"), dict):
                                     usage = chunk["usage"]
                                 choices = chunk.get("choices") or []
-                                if not choices:
+                                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                                     continue
                                 delta = choices[0].get("delta") or {}
+                                if not isinstance(delta, dict):
+                                    continue
                                 thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
                                 if thought:
                                     if first_generated_at is None:
