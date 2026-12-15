@@ -6,7 +6,8 @@ providers can be added without expanding the FastAPI route handlers.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import json
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -37,6 +38,14 @@ class RuntimeCapabilityError(RuntimeAdapterError):
     """The selected provider does not expose the requested capability."""
 
 
+@dataclass(frozen=True)
+class RuntimeStreamError:
+    """An unsuccessful stream response, normalized away from HTTP details."""
+
+    message: str
+    status_code: int
+
+
 class RuntimeAdapter(Protocol):
     """Small provider contract used by the Workspace backend."""
 
@@ -53,6 +62,14 @@ class RuntimeAdapter(Protocol):
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Perform a provider-specific JSON management request."""
+
+    def stream_chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+        """Yield provider frames, or a typed stream error, without changing the UI contract."""
 
 
 class _HTTPRuntimeAdapter:
@@ -107,6 +124,41 @@ class _HTTPRuntimeAdapter:
         raise RuntimeCapabilityError(
             f"{self.provider_name} does not expose native model-management operations."
         )
+
+    async def _stream_once(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        done_marker: str | None = None,
+    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+        async with client.stream(
+            "POST",
+            f"{self.base_url}{endpoint}",
+            headers=self.headers,
+            json=payload,
+        ) as response:
+            if response.is_error:
+                body = (await response.aread()).decode("utf-8", errors="replace").strip()
+                message = body or f"{self.provider_name} returned HTTP {response.status_code}."
+                yield RuntimeStreamError(message, response.status_code)
+                return
+
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line.partition(":")[2].strip()
+                if done_marker is not None and raw == done_marker:
+                    break
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(event, dict):
+                    yield event
 
 
 class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
@@ -210,6 +262,37 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
                 )
             return value
 
+    async def stream_chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+        if not isinstance(payload, dict):
+            raise TypeError("LM Studio chat payload must be a JSON object.")
+        if fallback_payload is not None and not isinstance(fallback_payload, dict):
+            raise TypeError("The LM Studio transcript fallback must be a JSON object.")
+        async with self._new_client() as client:
+            events = self._stream_once(client, "/api/v1/chat", payload)
+            first = await anext(events, None)
+            if isinstance(first, RuntimeStreamError):
+                if (
+                    fallback_payload is not None
+                    and payload.get("previous_response_id")
+                    and is_stale_native_response_error(first.status_code, first.message)
+                ):
+                    async for event in self._stream_once(
+                        client, "/api/v1/chat", fallback_payload
+                    ):
+                        yield event
+                    return
+                yield first
+                return
+            if first is not None:
+                yield first
+            async for event in events:
+                yield event
+
 
 class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
     """OpenAI-compatible model discovery and chat-runtime identity."""
@@ -246,6 +329,56 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
                 "reasoning": {},
             })
         return models
+
+    async def stream_chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+        if fallback_payload is not None:
+            raise RuntimeCapabilityError(
+                "OpenAI-compatible chat does not use LM Studio native response-ID fallback."
+            )
+        async with self._new_client() as client:
+            async for event in self._stream_once(
+                client,
+                "/v1/chat/completions",
+                payload,
+                done_marker="[DONE]",
+            ):
+                yield event
+
+
+def is_stale_native_response_error(status_code: int, detail: str) -> bool:
+    lowered = detail.casefold()
+    return status_code in {400, 404} and "previous_response_id" in lowered and any(
+        marker in lowered for marker in ("not found", "not exist", "invalid", "unknown")
+    )
+
+
+def create_runtime_adapter(
+    api_mode: str,
+    base_url: str,
+    headers: Mapping[str, str] | None = None,
+    *,
+    timeout: httpx.Timeout | float,
+    client_factory: ClientFactory | None = None,
+) -> RuntimeAdapter:
+    """Construct the adapter selected by a previously discovered snapshot."""
+    adapters: dict[str, type[_HTTPRuntimeAdapter]] = {
+        "lm_studio_native": LMStudioNativeAdapter,
+        "openai_compatible": OpenAICompatibleAdapter,
+    }
+    adapter_type = adapters.get(api_mode)
+    if adapter_type is None:
+        raise RuntimeCapabilityError(f"Unsupported runtime API mode: {api_mode}.")
+    return adapter_type(
+        base_url,
+        headers,
+        timeout=timeout,
+        client_factory=client_factory,
+    )
 
 
 @dataclass(frozen=True)
