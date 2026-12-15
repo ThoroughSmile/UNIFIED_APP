@@ -443,6 +443,7 @@ async def get_runtime_snapshot() -> dict:
         return {
             "connected": False,
             "api_mode": "unavailable",
+            "supports_model_management": False,
             "base_url": MODEL_SERVER_URL,
             "models": [],
             "integrations": [],
@@ -455,6 +456,7 @@ async def get_runtime_snapshot() -> dict:
         return {
             "connected": True,
             "api_mode": adapter.api_mode,
+            "supports_model_management": adapter.supports_model_management,
             "base_url": MODEL_SERVER_URL,
             "models": discovery.models,
             "integrations": list_lmstudio_integrations(),
@@ -596,10 +598,10 @@ async def load_model(request: ModelLoadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
-    if snapshot["api_mode"] != "lm_studio_native":
+    if not snapshot.get("supports_model_management", False):
         raise HTTPException(
             status_code=501,
-            detail="Model loading requires LM Studio's native API. The compatible chat API can still be used for loaded models.",
+            detail="Model loading requires a runtime with native model-management support. Compatible chat can still be used for loaded models.",
         )
     payload = {"model": request.model, "echo_load_config": True}
     for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
@@ -622,8 +624,8 @@ async def load_model(request: ModelLoadRequest) -> dict:
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
-    if snapshot["api_mode"] != "lm_studio_native":
-        raise HTTPException(status_code=501, detail="Model unloading requires LM Studio's native API.")
+    if not snapshot.get("supports_model_management", False):
+        raise HTTPException(status_code=501, detail="Model unloading requires a runtime with native model-management support.")
     result = await native_api_request(
         "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
     )
