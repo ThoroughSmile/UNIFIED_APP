@@ -435,18 +435,35 @@ async def get_runtime_snapshot() -> dict:
             )
             if response.is_success:
                 payload = response.json()
-                raw_models = payload.get("models") or payload.get("data") or []
+                if not isinstance(payload, dict):
+                    raise ValueError("LM Studio native model inventory must be a JSON object.")
+                raw_models = payload.get("models")
+                if raw_models is None:
+                    raw_models = payload.get("data", [])
+                if not isinstance(raw_models, list):
+                    raise ValueError("LM Studio native model inventory must contain a model array.")
                 models = []
                 for item in raw_models:
                     if not isinstance(item, dict):
                         continue
                     key = item.get("key") or item.get("id")
-                    if not key:
+                    if not isinstance(key, (str, int)) or not str(key).strip():
                         continue
-                    loaded = item.get("loaded_instances") or []
-                    quantization = item.get("quantization") or {}
-                    capabilities = item.get("capabilities") or {}
-                    reasoning = item.get("reasoning") or {}
+                    key = str(key)
+                    loaded_value = item.get("loaded_instances")
+                    loaded = (
+                        [instance for instance in loaded_value if isinstance(instance, dict)]
+                        if isinstance(loaded_value, list) else []
+                    )
+                    quantization_value = item.get("quantization")
+                    quantization = (
+                        quantization_value
+                        if isinstance(quantization_value, (dict, str)) else {}
+                    )
+                    capabilities_value = item.get("capabilities")
+                    capabilities = capabilities_value if isinstance(capabilities_value, dict) else {}
+                    reasoning_value = item.get("reasoning")
+                    reasoning = reasoning_value if isinstance(reasoning_value, dict) else {}
                     models.append({
                         "id": key,
                         "key": key,
@@ -454,7 +471,7 @@ async def get_runtime_snapshot() -> dict:
                         "publisher": item.get("publisher"),
                         "type": item.get("type", "llm"),
                         "architecture": item.get("architecture"),
-                        "quantization": quantization if isinstance(quantization, dict) else quantization,
+                        "quantization": quantization,
                         "parameters": item.get("params_string"),
                         "size_bytes": item.get("size_bytes"),
                         "max_context_length": item.get("max_context_length"),
@@ -482,19 +499,23 @@ async def get_runtime_snapshot() -> dict:
             )
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise ValueError("OpenAI-compatible model inventory must contain a data array.")
             models = [
                 {
-                    "id": item["id"],
-                    "key": item["id"],
-                    "name": item["id"],
+                    "id": str(item["id"]),
+                    "key": str(item["id"]),
+                    "name": str(item["id"]),
                     "type": "llm",
                     "is_loaded": True,
-                    "loaded_instances": [{"id": item["id"], "config": {}}],
+                    "loaded_instances": [{"id": str(item["id"]), "config": {}}],
                     "capabilities": {},
                     "reasoning": {},
                 }
-                for item in payload.get("data", [])
-                if isinstance(item, dict) and item.get("id")
+                for item in payload["data"]
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), (str, int))
+                and str(item["id"]).strip()
             ]
             return {
                 "connected": True,
