@@ -29,10 +29,6 @@ def mock_client_factory(handler):
     return create_client
 
 
-
-
-
-
 class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
     def test_native_and_compatible_adapters_report_only_implemented_capabilities(self):
         native = LMStudioNativeAdapter("http://runtime.test").capabilities.as_dict()
@@ -87,9 +83,7 @@ class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(models[0]["capabilities"], {"vision": False})
         self.assertTrue(models[0]["capabilities_reported"])
-        self.assertTrue(models[0]["capabilities_reported"])
         self.assertEqual(models[1]["capabilities"], {})
-        self.assertFalse(models[1]["capabilities_reported"])
         self.assertFalse(models[1]["capabilities_reported"])
 
         compatible = OpenAICompatibleAdapter("http://runtime.test")
