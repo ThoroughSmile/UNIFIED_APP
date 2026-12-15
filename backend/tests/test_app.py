@@ -696,5 +696,91 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["system_ram_peak_percent"], 0)
 
 
+class RuntimeSnapshotValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_native_inventory_falls_back_to_openai_compatible_models(self):
+        async def mock_handler(request):
+            if request.url.path == "/api/v1/models":
+                return httpx.Response(200, json=["unexpected", "json", "array"])
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
+            return httpx.Response(404)
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            snapshot = await workspace_module.get_runtime_snapshot()
+
+        self.assertTrue(snapshot["connected"])
+        self.assertEqual(snapshot["api_mode"], "openai_compatible")
+        self.assertEqual([model["id"] for model in snapshot["models"]], ["qwen-test"])
+
+    async def test_malformed_openai_compatible_inventory_returns_unavailable_snapshot(self):
+        async def mock_handler(request):
+            if request.url.path == "/api/v1/models":
+                return httpx.Response(404)
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": {"id": "not-an-array"}})
+            return httpx.Response(404)
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            snapshot = await workspace_module.get_runtime_snapshot()
+
+        self.assertFalse(snapshot["connected"])
+        self.assertEqual(snapshot["api_mode"], "unavailable")
+        self.assertEqual(snapshot["models"], [])
+        self.assertIn("data array", snapshot["message"])
+
+    async def test_native_inventory_ignores_malformed_optional_model_metadata(self):
+        async def mock_handler(request):
+            if request.url.path == "/api/v1/models":
+                return httpx.Response(200, json={"models": [{
+                    "id": "qwen-test",
+                    "loaded_instances": 42,
+                    "capabilities": "not-an-object",
+                    "reasoning": ["not", "an", "object"],
+                    "quantization": 4,
+                }]})
+            return httpx.Response(404)
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            snapshot = await workspace_module.get_runtime_snapshot()
+
+        self.assertTrue(snapshot["connected"])
+        self.assertEqual(snapshot["api_mode"], "lm_studio_native")
+        self.assertEqual(snapshot["models"][0]["loaded_instances"], [])
+        self.assertFalse(snapshot["models"][0]["is_loaded"])
+        self.assertEqual(snapshot["models"][0]["capabilities"], {})
+        self.assertEqual(snapshot["models"][0]["reasoning"], {})
+        self.assertEqual(snapshot["models"][0]["quantization"], {})
+
+
 if __name__ == "__main__":
     unittest.main()
