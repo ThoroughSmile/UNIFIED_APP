@@ -466,6 +466,7 @@ async def get_runtime_snapshot() -> dict:
     return {
         "connected": True,
         "api_mode": adapter.api_mode,
+        "supports_model_management": adapter.supports_model_management,
         "base_url": MODEL_SERVER_URL,
         "models": discovery.models,
         "integrations": [],
