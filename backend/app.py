@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from mcp_services import MCPConfigConflictError, MCPConfigError, MCPConfigRepository, MCPConfigService
+from mcp_services import CredentialStoreError, MCPConfigConflictError, MCPConfigError, MCPConfigRepository, MCPConfigService
 
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
@@ -1586,6 +1586,8 @@ def create_mcp_server(payload: dict) -> dict:
         return {"server": mcp_config_service.create_server(payload)}
     except MCPConfigConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except MCPConfigError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -1599,6 +1601,8 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPConfigConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except MCPConfigError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
