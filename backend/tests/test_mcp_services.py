@@ -143,6 +143,25 @@ class MCPServerValidatorTests(unittest.TestCase):
                     "headers": headers,
                 })
 
+
+    def test_rejects_secret_flags_in_stdio_arguments(self):
+        for args in (["server.mjs", "--api-key", "secret"], ["--token=secret"]):
+            with self.subTest(args=args), self.assertRaisesRegex(MCPConfigError, "Credential-like command arguments"):
+                MCPServerValidator.normalize({
+                    "name": "MCP",
+                    "transport": "stdio",
+                    "command": "node",
+                    "args": args,
+                })
+
+    def test_rejects_token_like_query_parameters_even_over_https(self):
+        with self.assertRaisesRegex(MCPConfigError, "Token-like query parameters cannot be stored"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "https://example.com/mcp?access_token=secret",
+            })
+
     def test_rejects_non_boolean_enabled_flag(self):
         with self.assertRaisesRegex(MCPConfigError, "Enabled must be a boolean"):
             MCPServerValidator.normalize({
