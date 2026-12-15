@@ -161,10 +161,10 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_stream_ignores_non_object_frames_and_preserves_valid_events(self):
         async def handler(_request):
             body = (
-                "data: []\\n\\n"
-                "data: \\"not-an-object\\"\\n\\n"
-                "data: {invalid json\\n\\n"
-                'data: {"type":"message.delta","content":"valid native frame"}\\n\\n'
+                "data: []\n\n"
+                "data: \"not-an-object\"\n\n"
+                "data: {invalid json\n\n"
+                'data: {"type":"message.delta","content":"valid native frame"}\n\n'
             )
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
@@ -186,7 +186,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(404, text='{"error":"previous_response_id not found"}')
             return httpx.Response(
                 200,
-                content='data: {"type":"message.delta","content":"rebuilt transcript answer"}\\n\\n',
+                content='data: {"type":"message.delta","content":"rebuilt transcript answer"}\n\n',
                 headers={"content-type": "text/event-stream"},
             )
 
@@ -201,7 +201,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         }
         fallback = {
             "model": "qwen-test",
-            "input": "earlier question\\n\\nEarlier answer\\n\\nCurrent question",
+            "input": "earlier question\n\nEarlier answer\n\nCurrent question",
         }
         events = [
             event async for event in adapter.stream_chat(primary, fallback_payload=fallback)
@@ -240,10 +240,10 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_openai_stream_stops_at_done_and_ignores_non_object_frames(self):
         async def handler(_request):
             body = (
-                "data: []\\n\\n"
-                'data: {"choices":[{"delta":{"content":"compatible answer"}}]}\\n\\n'
-                "data: [DONE]\\n\\n"
-                'data: {"choices":[{"delta":{"content":"must not be emitted"}}]}\\n\\n'
+                "data: []\n\n"
+                'data: {"choices":[{"delta":{"content":"compatible answer"}}]}\n\n'
+                "data: [DONE]\n\n"
+                'data: {"choices":[{"delta":{"content":"must not be emitted"}}]}\n\n'
             )
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
