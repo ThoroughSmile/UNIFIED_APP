@@ -22,6 +22,7 @@ from runtime_adapters import (
     RuntimeAdapterHTTPError,
     RuntimeEvent,
     RuntimeStreamError,
+    UNAVAILABLE_RUNTIME_CAPABILITIES,
     create_runtime_adapter,
     discover_runtime,
 )
@@ -440,6 +441,7 @@ async def get_runtime_snapshot() -> dict:
             "connected": False,
             "api_mode": "unavailable",
             "supports_model_management": False,
+            "runtime_capabilities": UNAVAILABLE_RUNTIME_CAPABILITIES.as_dict(),
             "base_url": MODEL_SERVER_URL,
             "models": [],
             "integrations": [],
@@ -448,11 +450,16 @@ async def get_runtime_snapshot() -> dict:
             or "The model server did not return a readable model list.",
         }
 
+    runtime_capabilities = getattr(
+        adapter, "capabilities", UNAVAILABLE_RUNTIME_CAPABILITIES
+    ).as_dict()
+
     if adapter.api_mode == "lm_studio_native":
         return {
             "connected": True,
             "api_mode": adapter.api_mode,
             "supports_model_management": adapter.supports_model_management,
+            "runtime_capabilities": runtime_capabilities,
             "base_url": MODEL_SERVER_URL,
             "models": discovery.models,
             "integrations": list_lmstudio_integrations(),
@@ -463,6 +470,7 @@ async def get_runtime_snapshot() -> dict:
         "connected": True,
         "api_mode": adapter.api_mode,
         "supports_model_management": adapter.supports_model_management,
+        "runtime_capabilities": runtime_capabilities,
         "base_url": MODEL_SERVER_URL,
         "models": discovery.models,
         "integrations": [],
@@ -595,7 +603,9 @@ async def load_model(request: ModelLoadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
-    if not snapshot.get("supports_model_management", False):
+    if not snapshot.get("runtime_capabilities", {}).get(
+        "model_load", snapshot.get("supports_model_management", False)
+    ):
         raise HTTPException(
             status_code=501,
             detail="Model loading requires a runtime with native model-management support. Compatible chat can still be used for loaded models.",
@@ -621,7 +631,9 @@ async def load_model(request: ModelLoadRequest) -> dict:
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
-    if not snapshot.get("supports_model_management", False):
+    if not snapshot.get("runtime_capabilities", {}).get(
+        "model_unload", snapshot.get("supports_model_management", False)
+    ):
         raise HTTPException(status_code=501, detail="Model unloading requires a runtime with native model-management support.")
     result = await native_api_request(
         "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
@@ -924,18 +936,19 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         loaded_instances = model_info.get("loaded_instances") or []
         loaded_config = loaded_instances[0].get("config", {}) if loaded_instances else {}
         model_reasoning = model_info.get("reasoning") or {}
-        unsupported_settings = []
-        if snapshot["api_mode"] == "openai_compatible":
-            if request.top_k is not None:
-                unsupported_settings.append("top_k")
-            if request.min_p is not None:
-                unsupported_settings.append("min_p")
-            if request.repeat_penalty != 1.0:
-                unsupported_settings.append("repeat_penalty")
-            if request.reasoning != "auto":
-                unsupported_settings.append("reasoning")
-            if request.context_length is not None:
-                unsupported_settings.append("context_length")
+        runtime_capabilities = snapshot.get("runtime_capabilities", {})
+        supported_chat_options = set(runtime_capabilities.get("chat_options", []))
+        unsupported_settings = [
+            name
+            for name, is_requested in (
+                ("top_k", request.top_k is not None),
+                ("min_p", request.min_p is not None),
+                ("repeat_penalty", request.repeat_penalty != 1.0),
+                ("reasoning", request.reasoning != "auto"),
+                ("context_length", request.context_length is not None),
+            )
+            if is_requested and name not in supported_chat_options
+        ]
 
         settings = {
             "runtime_api": snapshot["api_mode"],
