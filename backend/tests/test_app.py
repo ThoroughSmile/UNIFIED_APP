@@ -705,7 +705,15 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.json()["api_mode"], "openai_compatible")
         self.assertFalse(status.json()["supports_model_management"])
+        compatible_capabilities = status.json()["runtime_capabilities"]
+        self.assertTrue(compatible_capabilities["model_inventory"])
+        self.assertTrue(compatible_capabilities["chat_stream"])
+        self.assertFalse(compatible_capabilities["model_load"])
+        self.assertFalse(compatible_capabilities["model_unload"])
+        self.assertIn("max_output_tokens", compatible_capabilities["chat_options"])
+        self.assertNotIn("repeat_penalty", compatible_capabilities["chat_options"])
         self.assertEqual(status.json()["models"][0]["id"], "qwen-test")
+        self.assertFalse(status.json()["models"][0]["capabilities_reported"])
         self.assertEqual(load.status_code, 501)
         self.assertEqual(unload.status_code, 501)
         self.assertFalse(any(
@@ -752,6 +760,13 @@ class WorkspaceApiTests(unittest.TestCase):
 
         self.assertEqual(status.status_code, 200)
         self.assertTrue(status.json()["supports_model_management"])
+        native_capabilities = status.json()["runtime_capabilities"]
+        self.assertTrue(native_capabilities["model_load"])
+        self.assertTrue(native_capabilities["model_unload"])
+        self.assertTrue(native_capabilities["response_continuation"])
+        self.assertTrue(native_capabilities["native_integrations"])
+        self.assertIn("top_k", native_capabilities["chat_options"])
+        self.assertIn("offload_kv_cache_to_gpu", native_capabilities["model_load_options"])
         self.assertEqual(load.status_code, 200)
         self.assertEqual(unload.status_code, 200)
         self.assertEqual(seen, [
@@ -765,6 +780,35 @@ class WorkspaceApiTests(unittest.TestCase):
             }),
             ("unload", {"instance_id": "loaded-1"}),
         ])
+
+    def test_model_lab_unsupported_settings_are_derived_from_runtime_capabilities(self):
+        request = workspace_module.LabRunRequest(
+            model="qwen-test",
+            prompt="Test capability checks",
+            top_k=40,
+            min_p=0.1,
+            repeat_penalty=1.2,
+            reasoning="high",
+            context_length=8192,
+        )
+
+        compatible_unsupported = workspace_module.unsupported_lab_settings(
+            request,
+            {"chat_options": ["temperature", "top_p", "max_output_tokens", "system_prompt"]},
+        )
+        self.assertEqual(
+            compatible_unsupported,
+            ["top_k", "min_p", "repeat_penalty", "reasoning", "context_length"],
+        )
+
+        native_supported = workspace_module.unsupported_lab_settings(
+            request,
+            {"chat_options": [
+                "temperature", "top_p", "top_k", "min_p", "repeat_penalty",
+                "max_output_tokens", "reasoning", "context_length", "system_prompt",
+            ]},
+        )
+        self.assertEqual(native_supported, [])
 
     def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
         with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
