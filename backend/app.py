@@ -17,6 +17,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from runtime_adapters import (
+    LMStudioNativeAdapter,
+    RuntimeAdapterHTTPError,
+    RuntimeStreamError,
+    create_runtime_adapter,
+    discover_runtime,
+)
+
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
@@ -364,13 +372,6 @@ def format_native_chat_input(messages: list, start_index: int = 0) -> str:
     )
 
 
-def is_stale_native_response_error(status_code: int, detail: str) -> bool:
-    lowered = detail.casefold()
-    return status_code in {400, 404} and "previous_response_id" in lowered and any(
-        marker in lowered for marker in ("not found", "not exist", "invalid", "unknown")
-    )
-
-
 def start_resource_tracking() -> dict:
     # Prime psutil's non-blocking CPU sampler; the first reading is not meaningful.
     psutil.cpu_percent(interval=None)
@@ -426,112 +427,63 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Prefer LM Studio's native model inventory; fall back to OpenAI-compatible listing."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/api/v1/models",
-                headers=model_server_headers(),
-            )
-            if response.is_success:
-                payload = response.json()
-                raw_models = payload.get("models") or payload.get("data") or []
-                models = []
-                for item in raw_models:
-                    if not isinstance(item, dict):
-                        continue
-                    key = item.get("key") or item.get("id")
-                    if not key:
-                        continue
-                    loaded = item.get("loaded_instances") or []
-                    quantization = item.get("quantization") or {}
-                    capabilities = item.get("capabilities") or {}
-                    reasoning = item.get("reasoning") or {}
-                    models.append({
-                        "id": key,
-                        "key": key,
-                        "name": item.get("display_name") or key,
-                        "publisher": item.get("publisher"),
-                        "type": item.get("type", "llm"),
-                        "architecture": item.get("architecture"),
-                        "quantization": quantization if isinstance(quantization, dict) else quantization,
-                        "parameters": item.get("params_string"),
-                        "size_bytes": item.get("size_bytes"),
-                        "max_context_length": item.get("max_context_length"),
-                        "format": item.get("format"),
-                        "capabilities": capabilities,
-                        "reasoning": reasoning,
-                        "loaded_instances": loaded,
-                        "is_loaded": len(loaded) > 0,
-                    })
-                return {
-                    "connected": True,
-                    "api_mode": "lm_studio_native",
-                    "base_url": MODEL_SERVER_URL,
-                    "models": models,
-                    "integrations": list_lmstudio_integrations(),
-                    "message": None,
-                }
-        except (httpx.HTTPError, ValueError):
-            pass
+    """Return the stable Workspace runtime snapshot using provider adapters."""
+    discovery = await discover_runtime(
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=5.0,
+    )
+    adapter = discovery.adapter
+    if adapter is None:
+        return {
+            "connected": False,
+            "api_mode": "unavailable",
+            "supports_model_management": False,
+            "base_url": MODEL_SERVER_URL,
+            "models": [],
+            "integrations": [],
+            "system_memory": system_memory_snapshot(),
+            "message": discovery.error
+            or "The model server did not return a readable model list.",
+        }
 
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/v1/models",
-                headers=model_server_headers(),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            models = [
-                {
-                    "id": item["id"],
-                    "key": item["id"],
-                    "name": item["id"],
-                    "type": "llm",
-                    "is_loaded": True,
-                    "loaded_instances": [{"id": item["id"], "config": {}}],
-                    "capabilities": {},
-                    "reasoning": {},
-                }
-                for item in payload.get("data", [])
-                if isinstance(item, dict) and item.get("id")
-            ]
-            return {
-                "connected": True,
-                "api_mode": "openai_compatible",
-                "base_url": MODEL_SERVER_URL,
-                "models": models,
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": None,
-            }
-        except (httpx.HTTPError, ValueError) as error:
-            return {
-                "connected": False,
-                "api_mode": "unavailable",
-                "base_url": MODEL_SERVER_URL,
-                "models": [],
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": str(error) or "The model server did not return a readable model list.",
-            }
+    if adapter.api_mode == "lm_studio_native":
+        return {
+            "connected": True,
+            "api_mode": adapter.api_mode,
+            "supports_model_management": adapter.supports_model_management,
+            "base_url": MODEL_SERVER_URL,
+            "models": discovery.models,
+            "integrations": list_lmstudio_integrations(),
+            "message": None,
+        }
+
+    return {
+        "connected": True,
+        "api_mode": adapter.api_mode,
+        "supports_model_management": adapter.supports_model_management,
+        "base_url": MODEL_SERVER_URL,
+        "models": discovery.models,
+        "integrations": [],
+        "system_memory": system_memory_snapshot(),
+        "message": None,
+    }
 
 
 async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        response = await client.request(
-            method,
-            f"{MODEL_SERVER_URL}{endpoint}",
-            headers=model_server_headers(),
-            json=payload if payload is not None else None,
-        )
-        if response.is_error:
-            detail = response.text.strip()
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=detail or f"LM Studio returned HTTP {response.status_code}.",
-            )
-        return response.json() if response.content else {}
+    """Run an LM Studio-native management request through its adapter."""
+    adapter = LMStudioNativeAdapter(
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
+    try:
+        return await adapter.request_json(method, endpoint, payload)
+    except RuntimeAdapterHTTPError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=error.detail,
+        ) from error
 
 
 def decode_json(value, fallback):
@@ -642,10 +594,10 @@ async def load_model(request: ModelLoadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
-    if snapshot["api_mode"] != "lm_studio_native":
+    if not snapshot.get("supports_model_management", False):
         raise HTTPException(
             status_code=501,
-            detail="Model loading requires LM Studio's native API. The compatible chat API can still be used for loaded models.",
+            detail="Model loading requires a runtime with native model-management support. Compatible chat can still be used for loaded models.",
         )
     payload = {"model": request.model, "echo_load_config": True}
     for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
@@ -668,8 +620,8 @@ async def load_model(request: ModelLoadRequest) -> dict:
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
     snapshot = await get_runtime_snapshot()
-    if snapshot["api_mode"] != "lm_studio_native":
-        raise HTTPException(status_code=501, detail="Model unloading requires LM Studio's native API.")
+    if not snapshot.get("supports_model_management", False):
+        raise HTTPException(status_code=501, detail="Model unloading requires a runtime with native model-management support.")
     result = await native_api_request(
         "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
     )
@@ -950,6 +902,12 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         )
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
+    runtime_adapter = create_runtime_adapter(
+        snapshot["api_mode"],
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         started_at = perf_counter()
@@ -1023,82 +981,78 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                     body["context_length"] = request.context_length
 
                 try:
-                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                        async with client.stream(
-                            "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                            headers=model_server_headers(), json=body,
-                        ) as response:
-                            if response.is_error:
-                                detail = (await response.aread()).decode("utf-8", errors="replace")
-                                error_message = detail or f"LM Studio returned HTTP {response.status_code}."
-                                yield make_event({"type": "error", "message": error_message})
-                            else:
-                                async for line in response.aiter_lines():
-                                    if not line.startswith("data:"):
-                                        continue
-                                    raw = line.partition(":")[2].strip()
-                                    if not raw:
-                                        continue
-                                    try:
-                                        event = json.loads(raw)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    sample_resource_tracking(resource_tracking)
-                                    kind = event.get("type", "")
+                    async for event in runtime_adapter.stream_chat(body):
+                        if isinstance(event, RuntimeStreamError):
+                            error_message = event.message
+                            yield make_event({"type": "error", "message": error_message})
+                            continue
+                        sample_resource_tracking(resource_tracking)
+                        kind = event.get("type", "")
 
-                                    if kind == "model_load.start":
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
-                                    elif kind == "model_load.progress":
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
-                                    elif kind == "model_load.end":
-                                        model_load_time = event.get("load_time_seconds")
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
-                                    elif kind == "prompt_processing.start":
-                                        prompt_started_at = perf_counter()
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
-                                    elif kind == "prompt_processing.progress":
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
-                                    elif kind == "prompt_processing.end":
-                                        prompt_ended_at = perf_counter()
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
-                                    elif kind == "reasoning.delta":
-                                        fragment = event.get("content", "")
-                                        if fragment:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += fragment
-                                            yield make_event({"type": "reasoning", "content": fragment})
-                                    elif kind == "message.delta":
-                                        fragment = event.get("content", "")
-                                        if fragment:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += fragment
-                                            yield make_event({"type": "delta", "content": fragment})
-                                    elif kind == "error":
-                                        error = event.get("error") or {}
-                                        error_message = error.get("message") or event.get("message") or "The model reported an error."
-                                        yield make_event({"type": "error", "message": error_message})
-                                    elif kind == "chat.end":
-                                        result = event.get("result") or {}
-                                        stats = result.get("stats") or {}
-                                        # Fill gaps from the final aggregate if a runtime omitted any deltas.
-                                        aggregate_message = "".join(
-                                            output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "message"
-                                        )
-                                        aggregate_reasoning = "".join(
-                                            output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "reasoning"
-                                        )
-                                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                                        if missing_message:
-                                            yield make_event({"type": "delta", "content": missing_message})
-                                        if missing_reasoning:
-                                            yield make_event({"type": "reasoning", "content": missing_reasoning})
+                        if kind == "model_load.start":
+                            yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
+                        elif kind == "model_load.progress":
+                            yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
+                        elif kind == "model_load.end":
+                            model_load_time = event.get("load_time_seconds")
+                            yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
+                        elif kind == "prompt_processing.start":
+                            prompt_started_at = perf_counter()
+                            yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
+                        elif kind == "prompt_processing.progress":
+                            yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
+                        elif kind == "prompt_processing.end":
+                            prompt_ended_at = perf_counter()
+                            yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
+                        elif kind == "reasoning.delta":
+                            fragment = event.get("content", "")
+                            if isinstance(fragment, str) and fragment:
+                                if first_output_at is None:
+                                    first_output_at = perf_counter()
+                                reasoning_text += fragment
+                                yield make_event({"type": "reasoning", "content": fragment})
+                        elif kind == "message.delta":
+                            fragment = event.get("content", "")
+                            if isinstance(fragment, str) and fragment:
+                                if first_output_at is None:
+                                    first_output_at = perf_counter()
+                                response_text += fragment
+                                yield make_event({"type": "delta", "content": fragment})
+                        elif kind == "error":
+                            error = event.get("error")
+                            if not isinstance(error, dict):
+                                error = {}
+                            error_message = error.get("message") or event.get("message") or "The model reported an error."
+                            yield make_event({"type": "error", "message": error_message})
+                        elif kind == "chat.end":
+                            result = event.get("result")
+                            if not isinstance(result, dict):
+                                result = {}
+                            stats_value = result.get("stats")
+                            stats = stats_value if isinstance(stats_value, dict) else {}
+                            outputs = result.get("output")
+                            if not isinstance(outputs, list):
+                                outputs = []
+                            aggregate_message = "".join(
+                                output.get("content", "")
+                                for output in outputs
+                                if isinstance(output, dict)
+                                and output.get("type") == "message"
+                                and isinstance(output.get("content", ""), str)
+                            )
+                            aggregate_reasoning = "".join(
+                                output.get("content", "")
+                                for output in outputs
+                                if isinstance(output, dict)
+                                and output.get("type") == "reasoning"
+                                and isinstance(output.get("content", ""), str)
+                            )
+                            response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                            reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                            if missing_message:
+                                yield make_event({"type": "delta", "content": missing_message})
+                            if missing_reasoning:
+                                yield make_event({"type": "reasoning", "content": missing_reasoning})
                 except httpx.HTTPError as error:
                     error_message = f"LM Studio request failed: {error}"
                     yield make_event({"type": "error", "message": error_message})
@@ -1116,56 +1070,41 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                     "max_tokens": request.max_output_tokens,
                 }
                 try:
-                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                        async with client.stream(
-                            "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                            headers=model_server_headers(), json=body,
-                        ) as response:
-                            if response.is_error:
-                                detail = (await response.aread()).decode("utf-8", errors="replace")
-                                error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                                yield make_event({"type": "error", "message": error_message})
-                            else:
-                                async for line in response.aiter_lines():
-                                    if not line.startswith("data:"):
-                                        continue
-                                    raw = line.partition(":")[2].strip()
-                                    if raw == "[DONE]":
-                                        break
-                                    if not raw:
-                                        continue
-                                    try:
-                                        chunk = json.loads(raw)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    sample_resource_tracking(resource_tracking)
-                                    if isinstance(chunk.get("usage"), dict):
-                                        usage = chunk["usage"]
-                                        stats = {
-                                            "input_tokens": usage.get("prompt_tokens"),
-                                            "total_output_tokens": usage.get("completion_tokens"),
-                                            "tokens_per_second": None,
-                                            "time_to_first_token_seconds": None,
-                                        }
-                                    choices = chunk.get("choices") or []
-                                    if choices:
-                                        delta = choices[0].get("delta") or {}
-                                        thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                        text_delta = delta.get("content") or ""
-                                        if thought:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += thought
-                                            yield make_event({"type": "reasoning", "content": thought})
-                                        if text_delta:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += text_delta
-                                            yield make_event({"type": "delta", "content": text_delta})
+                    async for chunk in runtime_adapter.stream_chat(body):
+                        if isinstance(chunk, RuntimeStreamError):
+                            error_message = chunk.message
+                            yield make_event({"type": "error", "message": error_message})
+                            continue
+                        sample_resource_tracking(resource_tracking)
+                        if isinstance(chunk.get("usage"), dict):
+                            usage = chunk["usage"]
+                            stats = {
+                                "input_tokens": usage.get("prompt_tokens"),
+                                "total_output_tokens": usage.get("completion_tokens"),
+                                "tokens_per_second": None,
+                                "time_to_first_token_seconds": None,
+                            }
+                        choices = chunk.get("choices") or []
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                        text_delta = delta.get("content") or ""
+                        if isinstance(thought, str) and thought:
+                            if first_output_at is None:
+                                first_output_at = perf_counter()
+                            reasoning_text += thought
+                            yield make_event({"type": "reasoning", "content": thought})
+                        if isinstance(text_delta, str) and text_delta:
+                            if first_output_at is None:
+                                first_output_at = perf_counter()
+                            response_text += text_delta
+                            yield make_event({"type": "delta", "content": text_delta})
                 except httpx.HTTPError as error:
                     error_message = f"Runtime request failed: {error}"
                     yield make_event({"type": "error", "message": error_message})
-
 
         except asyncio.CancelledError:
             cancelled = True
@@ -1258,6 +1197,12 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
+    runtime_adapter = create_runtime_adapter(
+        snapshot["api_mode"],
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         request_started = perf_counter()
@@ -1288,174 +1233,160 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             if integration_ids:
                 body["integrations"] = integration_ids
 
-            async def native_events(client, payload):
-                # A server restart can invalidate LM Studio's in-memory response IDs.
-                # Retry once with the local transcript when the prior ID is explicitly stale.
-                async with client.stream(
-                    "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                    headers=model_server_headers(), json=payload,
-                ) as response:
-                    if response.is_error:
-                        detail = (await response.aread()).decode("utf-8", errors="replace")
-                        if payload.get("previous_response_id") and is_stale_native_response_error(response.status_code, detail):
-                            rebuilt = dict(payload)
-                            rebuilt.pop("previous_response_id", None)
-                            rebuilt["input"] = format_native_chat_input(request.messages, 0)
-                            async with client.stream(
-                                "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                                headers=model_server_headers(), json=rebuilt,
-                            ) as retry:
-                                if retry.is_error:
-                                    retry_detail = (await retry.aread()).decode("utf-8", errors="replace")
-                                    yield {"type": "error", "message": retry_detail or f"LM Studio returned HTTP {retry.status_code}."}
-                                    return
-                                async for line in retry.aiter_lines():
-                                    if line.startswith("data:"):
-                                        raw = line.partition(":")[2].strip()
-                                        if raw:
-                                            try:
-                                                yield json.loads(raw)
-                                            except json.JSONDecodeError:
-                                                continue
-                        else:
-                            yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
-                        return
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line.partition(":")[2].strip()
-                        if not raw:
-                            continue
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+            fallback_payload = None
+            if continuing:
+                fallback_payload = dict(body)
+                fallback_payload.pop("previous_response_id", None)
+                fallback_payload["input"] = format_native_chat_input(request.messages, 0)
 
             try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async for event in native_events(client, body):
-                        kind = event.get("type", "")
+                async for event in runtime_adapter.stream_chat(
+                    body,
+                    fallback_payload=fallback_payload,
+                ):
+                    if isinstance(event, RuntimeStreamError):
+                        event = {"type": "error", "message": event.message}
+                    kind = event.get("type", "")
 
-                        if kind == "prompt_processing.start":
-                            prompt_started_at = perf_counter()
-                        elif kind == "prompt_processing.end":
-                            prompt_ended_at = perf_counter()
-                        elif kind == "reasoning.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                reasoning_text += fragment
-                                yield make_event({"type": "reasoning", "content": fragment})
-                        elif kind == "message.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                response_text += fragment
-                                yield make_event({"type": "delta", "content": fragment})
-                        elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
+                    if kind == "prompt_processing.start":
+                        prompt_started_at = perf_counter()
+                    elif kind == "prompt_processing.end":
+                        prompt_ended_at = perf_counter()
+                    elif kind == "reasoning.delta":
+                        fragment = event.get("content", "")
+                        if isinstance(fragment, str) and fragment:
                             if first_generated_at is None:
                                 first_generated_at = perf_counter()
-                            tool_name = event.get("tool") or (event.get("metadata") or {}).get("tool_name") or "Unknown tool"
-                            if kind == "tool_call.start":
+                            reasoning_text += fragment
+                            yield make_event({"type": "reasoning", "content": fragment})
+                    elif kind == "message.delta":
+                        fragment = event.get("content", "")
+                        if isinstance(fragment, str) and fragment:
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            response_text += fragment
+                            yield make_event({"type": "delta", "content": fragment})
+                    elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        metadata = event.get("metadata")
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        tool_name = event.get("tool") or metadata.get("tool_name") or "Unknown tool"
+                        provider_info = event.get("provider_info")
+                        if not isinstance(provider_info, dict):
+                            provider_info = {}
+                        if kind == "tool_call.start":
+                            call = {
+                                "call_id": str(len(tool_calls)),
+                                "tool": tool_name,
+                                "provider_info": provider_info,
+                                "status": "running",
+                            }
+                            tool_calls.append(call)
+                        else:
+                            call = next(
+                                (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
+                                None,
+                            )
+                            if call is None:
                                 call = {
                                     "call_id": str(len(tool_calls)),
                                     "tool": tool_name,
-                                    "provider_info": event.get("provider_info") or {},
+                                    "provider_info": provider_info,
                                     "status": "running",
                                 }
                                 tool_calls.append(call)
-                            else:
-                                call = next(
-                                    (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
-                                    None,
-                                )
-                                if call is None:
-                                    call = {
-                                        "call_id": str(len(tool_calls)),
-                                        "tool": tool_name,
-                                        "provider_info": event.get("provider_info") or {},
-                                        "status": "running",
-                                    }
-                                    tool_calls.append(call)
-                            if kind == "tool_call.arguments":
-                                call["arguments"] = event.get("arguments")
-                            elif kind == "tool_call.success":
-                                call["arguments"] = event.get("arguments", call.get("arguments"))
-                                call["output"] = str(event.get("output", ""))[:12000]
-                                call["status"] = "complete"
-                            elif kind == "tool_call.failure":
-                                call["reason"] = event.get("reason") or "The tool call failed."
-                                call["metadata"] = event.get("metadata") or {}
-                                call["status"] = "failed"
-                            yield make_event({"type": "tool_call", "call": call})
-                        elif kind == "error":
-                            error = event.get("error") or {}
-                            error_message = error.get("message") or event.get("message") or "The model reported an error."
-                            yield make_event({"type": "error", "message": error_message})
-                        elif kind == "chat.end":
-                            result = event.get("result") or {}
-                            usage = result.get("stats") or {}
-                            aggregate_message = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "message"
-                            )
-                            aggregate_reasoning = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "reasoning"
-                            )
-                            response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                            reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                            if missing_message:
-                                yield make_event({"type": "delta", "content": missing_message})
-                            if missing_reasoning:
-                                yield make_event({"type": "reasoning", "content": missing_reasoning})
+                        if kind == "tool_call.arguments":
+                            call["arguments"] = event.get("arguments")
+                        elif kind == "tool_call.success":
+                            call["arguments"] = event.get("arguments", call.get("arguments"))
+                            call["output"] = str(event.get("output", ""))[:12000]
+                            call["status"] = "complete"
+                        elif kind == "tool_call.failure":
+                            call["reason"] = event.get("reason") or "The tool call failed."
+                            failure_metadata = event.get("metadata")
+                            call["metadata"] = failure_metadata if isinstance(failure_metadata, dict) else {}
+                            call["status"] = "failed"
+                        yield make_event({"type": "tool_call", "call": call})
+                    elif kind == "error":
+                        error = event.get("error")
+                        if not isinstance(error, dict):
+                            error = {}
+                        error_message = error.get("message") or event.get("message") or "The model reported an error."
+                        yield make_event({"type": "error", "message": error_message})
+                    elif kind == "chat.end":
+                        result = event.get("result")
+                        if not isinstance(result, dict):
+                            result = {}
+                        usage_value = result.get("stats")
+                        usage = usage_value if isinstance(usage_value, dict) else {}
+                        outputs = result.get("output")
+                        if not isinstance(outputs, list):
+                            outputs = []
+                        aggregate_message = "".join(
+                            output.get("content", "")
+                            for output in outputs
+                            if isinstance(output, dict)
+                            and output.get("type") == "message"
+                            and isinstance(output.get("content", ""), str)
+                        )
+                        aggregate_reasoning = "".join(
+                            output.get("content", "")
+                            for output in outputs
+                            if isinstance(output, dict)
+                            and output.get("type") == "reasoning"
+                            and isinstance(output.get("content", ""), str)
+                        )
+                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                        if missing_message:
+                            yield make_event({"type": "delta", "content": missing_message})
+                        if missing_reasoning:
+                            yield make_event({"type": "reasoning", "content": missing_reasoning})
 
-                            aggregate_tools = [
-                                {
-                                    "call_id": str(index),
-                                    "tool": item.get("tool") or "Unknown tool",
-                                    "arguments": item.get("arguments"),
-                                    "output": str(item.get("output", ""))[:12000],
-                                    "provider_info": item.get("provider_info") or {},
-                                    "status": "complete",
-                                }
-                                for index, item in enumerate(result.get("output") or [])
-                                if item.get("type") == "tool_call"
-                            ]
-                            if aggregate_tools:
-                                for index, aggregate_call in enumerate(aggregate_tools):
-                                    if index < len(tool_calls):
-                                        streamed_call = tool_calls[index]
-                                        call_id = streamed_call.get("call_id", str(index))
-                                        status = streamed_call.get("status")
-                                        merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
-                                        if status == "failed":
-                                            merged_call["status"] = "failed"
-                                            if streamed_call.get("reason"):
-                                                merged_call["reason"] = streamed_call["reason"]
-                                        else:
-                                            merged_call["status"] = "complete"
-                                        tool_calls[index] = merged_call
+                        aggregate_tools = [
+                            {
+                                "call_id": str(index),
+                                "tool": item.get("tool") or "Unknown tool",
+                                "arguments": item.get("arguments"),
+                                "output": str(item.get("output", ""))[:12000],
+                                "provider_info": item.get("provider_info") if isinstance(item.get("provider_info"), dict) else {},
+                                "status": "complete",
+                            }
+                            for index, item in enumerate(outputs)
+                            if isinstance(item, dict) and item.get("type") == "tool_call"
+                        ]
+                        if aggregate_tools:
+                            for index, aggregate_call in enumerate(aggregate_tools):
+                                if index < len(tool_calls):
+                                    streamed_call = tool_calls[index]
+                                    call_id = streamed_call.get("call_id", str(index))
+                                    status = streamed_call.get("status")
+                                    merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
+                                    if status == "failed":
+                                        merged_call["status"] = "failed"
+                                        if streamed_call.get("reason"):
+                                            merged_call["reason"] = streamed_call["reason"]
                                     else:
-                                        tool_calls.append(aggregate_call)
-                                for call in tool_calls:
-                                    if call.get("status") == "running":
-                                        call["status"] = "interrupted"
-                                        call.setdefault("reason", "The chat ended before this tool call returned a result.")
-                                    yield make_event({"type": "tool_call", "call": call})
+                                        merged_call["status"] = "complete"
+                                    tool_calls[index] = merged_call
+                                else:
+                                    tool_calls.append(aggregate_call)
+                            for call in tool_calls:
+                                if call.get("status") == "running":
+                                    call["status"] = "interrupted"
+                                    call.setdefault("reason", "The chat ended before this tool call returned a result.")
+                                yield make_event({"type": "tool_call", "call": call})
 
-                            native_response_id = result.get("response_id")
-                            if native_response_id:
-                                save_native_chat_state(
-                                    request.conversation_id,
-                                    native_response_id,
-                                    request.model,
-                                    len(request.messages) + 1,
-                                )
+                        native_response_id = result.get("response_id")
+                        if isinstance(native_response_id, str) and native_response_id:
+                            save_native_chat_state(
+                                request.conversation_id,
+                                native_response_id,
+                                request.model,
+                                len(request.messages) + 1,
+                            )
             except httpx.HTTPError as error:
                 error_message = f"LM Studio request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
@@ -1467,46 +1398,31 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 "stream_options": {"include_usage": True},
             }
             try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async with client.stream(
-                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                        headers=model_server_headers(), json=body,
-                    ) as response:
-                        if response.is_error:
-                            detail = (await response.aread()).decode("utf-8", errors="replace")
-                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                            yield make_event({"type": "error", "message": error_message})
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line.partition(":")[2].strip()
-                                if raw == "[DONE]":
-                                    break
-                                if not raw:
-                                    continue
-                                try:
-                                    chunk = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(chunk.get("usage"), dict):
-                                    usage = chunk["usage"]
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                delta = choices[0].get("delta") or {}
-                                thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                if thought:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    reasoning_text += thought
-                                    yield make_event({"type": "reasoning", "content": thought})
-                                text_delta = delta.get("content") or ""
-                                if text_delta:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    response_text += text_delta
-                                    yield make_event({"type": "delta", "content": text_delta})
+                async for chunk in runtime_adapter.stream_chat(body):
+                    if isinstance(chunk, RuntimeStreamError):
+                        error_message = chunk.message
+                        yield make_event({"type": "error", "message": error_message})
+                        continue
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    if not isinstance(delta, dict):
+                        continue
+                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    if isinstance(thought, str) and thought:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        reasoning_text += thought
+                        yield make_event({"type": "reasoning", "content": thought})
+                    text_delta = delta.get("content") or ""
+                    if isinstance(text_delta, str) and text_delta:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        response_text += text_delta
+                        yield make_event({"type": "delta", "content": text_delta})
             except httpx.HTTPError as error:
                 error_message = f"Runtime request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
