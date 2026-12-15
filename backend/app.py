@@ -1405,46 +1405,31 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 "stream_options": {"include_usage": True},
             }
             try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async with client.stream(
-                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                        headers=model_server_headers(), json=body,
-                    ) as response:
-                        if response.is_error:
-                            detail = (await response.aread()).decode("utf-8", errors="replace")
-                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                            yield make_event({"type": "error", "message": error_message})
-                        else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line.partition(":")[2].strip()
-                                if raw == "[DONE]":
-                                    break
-                                if not raw:
-                                    continue
-                                try:
-                                    chunk = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(chunk.get("usage"), dict):
-                                    usage = chunk["usage"]
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                delta = choices[0].get("delta") or {}
-                                thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                if thought:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    reasoning_text += thought
-                                    yield make_event({"type": "reasoning", "content": thought})
-                                text_delta = delta.get("content") or ""
-                                if text_delta:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    response_text += text_delta
-                                    yield make_event({"type": "delta", "content": text_delta})
+                async for chunk in runtime_adapter.stream_chat(body):
+                    if isinstance(chunk, RuntimeStreamError):
+                        error_message = chunk.message
+                        yield make_event({"type": "error", "message": error_message})
+                        continue
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    if not isinstance(delta, dict):
+                        continue
+                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    if isinstance(thought, str) and thought:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        reasoning_text += thought
+                        yield make_event({"type": "reasoning", "content": thought})
+                    text_delta = delta.get("content") or ""
+                    if isinstance(text_delta, str) and text_delta:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        response_text += text_delta
+                        yield make_event({"type": "delta", "content": text_delta})
             except httpx.HTTPError as error:
                 error_message = f"Runtime request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
