@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -179,7 +180,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         requests = []
 
         async def handler(request):
-            payload = __import__("json").loads(await request.aread())
+            payload = json.loads(await request.aread())
             requests.append(payload)
             if payload.get("previous_response_id"):
                 return httpx.Response(404, text='{"error":"previous_response_id not found"}')
