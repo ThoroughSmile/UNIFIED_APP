@@ -249,6 +249,48 @@ class MCPConfigServiceTests(unittest.TestCase):
             service.delete_server(created["id"])
             self.assertEqual(service.list_servers(), [])
 
+
+    def test_http_headers_are_stored_outside_the_json_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = MCPConfigRepository(Path(directory) / "servers.json")
+            credentials = MemoryCredentialStore()
+            service = MCPConfigService(repository, credentials)
+            created = service.create_server({
+                "name": "Remote Service",
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": {"Authorization": "Bearer secret-header"},
+            })
+
+            self.assertTrue(created["has_headers"])
+            persisted = (Path(directory) / "servers.json").read_text(encoding="utf-8")
+            self.assertNotIn("secret-header", persisted)
+            self.assertEqual(
+                service.get_credentials(created["id"])["headers"]["Authorization"],
+                "Bearer secret-header",
+            )
+
+    def test_replacing_or_clearing_credentials_removes_old_keyring_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            credentials = MemoryCredentialStore()
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"), credentials)
+            created = service.create_server({
+                "name": "Local Tools",
+                "transport": "stdio",
+                "command": "node",
+                "env": {"API_TOKEN": "old-secret"},
+            })
+            old_reference = service.repository.load()["servers"][0]["credential_refs"]["env"]["API_TOKEN"]
+
+            service.update_server(created["id"], {"env": {"API_TOKEN": "new-secret"}})
+            self.assertNotIn(old_reference, credentials.items)
+            self.assertEqual(service.get_credentials(created["id"])["env"]["API_TOKEN"], "new-secret")
+
+            new_reference = service.repository.load()["servers"][0]["credential_refs"]["env"]["API_TOKEN"]
+            service.update_server(created["id"], {"env": {}})
+            self.assertNotIn(new_reference, credentials.items)
+            self.assertEqual(service.get_credentials(created["id"])["env"], {})
+
     def test_duplicate_ids_and_id_changes_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"))
@@ -320,6 +362,7 @@ class MCPApiRouteTests(unittest.TestCase):
         stored = workspace_module.mcp_config_service.repository.load()["servers"][0]
         self.assertNotIn("env", stored)
         self.assertNotIn("private-environment-value", repr(stored))
+        self.assertIn("credential_refs", stored)
         self.assertEqual(
             workspace_module.mcp_config_service.get_credentials(server["id"])["env"]["API_TOKEN"],
             "private-environment-value",
