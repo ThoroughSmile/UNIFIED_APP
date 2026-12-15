@@ -17,6 +17,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from runtime_adapters import (
+    LMStudioNativeAdapter,
+    RuntimeAdapterHTTPError,
+    discover_runtime,
+)
+
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
@@ -426,112 +432,60 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Prefer LM Studio's native model inventory; fall back to OpenAI-compatible listing."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/api/v1/models",
-                headers=model_server_headers(),
-            )
-            if response.is_success:
-                payload = response.json()
-                raw_models = payload.get("models") or payload.get("data") or []
-                models = []
-                for item in raw_models:
-                    if not isinstance(item, dict):
-                        continue
-                    key = item.get("key") or item.get("id")
-                    if not key:
-                        continue
-                    loaded = item.get("loaded_instances") or []
-                    quantization = item.get("quantization") or {}
-                    capabilities = item.get("capabilities") or {}
-                    reasoning = item.get("reasoning") or {}
-                    models.append({
-                        "id": key,
-                        "key": key,
-                        "name": item.get("display_name") or key,
-                        "publisher": item.get("publisher"),
-                        "type": item.get("type", "llm"),
-                        "architecture": item.get("architecture"),
-                        "quantization": quantization if isinstance(quantization, dict) else quantization,
-                        "parameters": item.get("params_string"),
-                        "size_bytes": item.get("size_bytes"),
-                        "max_context_length": item.get("max_context_length"),
-                        "format": item.get("format"),
-                        "capabilities": capabilities,
-                        "reasoning": reasoning,
-                        "loaded_instances": loaded,
-                        "is_loaded": len(loaded) > 0,
-                    })
-                return {
-                    "connected": True,
-                    "api_mode": "lm_studio_native",
-                    "base_url": MODEL_SERVER_URL,
-                    "models": models,
-                    "integrations": list_lmstudio_integrations(),
-                    "message": None,
-                }
-        except (httpx.HTTPError, ValueError):
-            pass
+    """Return the stable Workspace runtime snapshot using provider adapters."""
+    discovery = await discover_runtime(
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=5.0,
+    )
+    adapter = discovery.adapter
+    if adapter is None:
+        return {
+            "connected": False,
+            "api_mode": "unavailable",
+            "base_url": MODEL_SERVER_URL,
+            "models": [],
+            "integrations": [],
+            "system_memory": system_memory_snapshot(),
+            "message": discovery.error
+            or "The model server did not return a readable model list.",
+        }
 
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/v1/models",
-                headers=model_server_headers(),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            models = [
-                {
-                    "id": item["id"],
-                    "key": item["id"],
-                    "name": item["id"],
-                    "type": "llm",
-                    "is_loaded": True,
-                    "loaded_instances": [{"id": item["id"], "config": {}}],
-                    "capabilities": {},
-                    "reasoning": {},
-                }
-                for item in payload.get("data", [])
-                if isinstance(item, dict) and item.get("id")
-            ]
-            return {
-                "connected": True,
-                "api_mode": "openai_compatible",
-                "base_url": MODEL_SERVER_URL,
-                "models": models,
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": None,
-            }
-        except (httpx.HTTPError, ValueError) as error:
-            return {
-                "connected": False,
-                "api_mode": "unavailable",
-                "base_url": MODEL_SERVER_URL,
-                "models": [],
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": str(error) or "The model server did not return a readable model list.",
-            }
+    if adapter.api_mode == "lm_studio_native":
+        return {
+            "connected": True,
+            "api_mode": adapter.api_mode,
+            "base_url": MODEL_SERVER_URL,
+            "models": discovery.models,
+            "integrations": list_lmstudio_integrations(),
+            "message": None,
+        }
+
+    return {
+        "connected": True,
+        "api_mode": adapter.api_mode,
+        "base_url": MODEL_SERVER_URL,
+        "models": discovery.models,
+        "integrations": [],
+        "system_memory": system_memory_snapshot(),
+        "message": None,
+    }
 
 
 async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        response = await client.request(
-            method,
-            f"{MODEL_SERVER_URL}{endpoint}",
-            headers=model_server_headers(),
-            json=payload if payload is not None else None,
-        )
-        if response.is_error:
-            detail = response.text.strip()
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=detail or f"LM Studio returned HTTP {response.status_code}.",
-            )
-        return response.json() if response.content else {}
+    """Run an LM Studio-native management request through its adapter."""
+    adapter = LMStudioNativeAdapter(
+        MODEL_SERVER_URL,
+        model_server_headers(),
+        timeout=HTTP_TIMEOUT,
+    )
+    try:
+        return await adapter.request_json(method, endpoint, payload)
+    except RuntimeAdapterHTTPError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail=error.detail,
+        ) from error
 
 
 def decode_json(value, fallback):
