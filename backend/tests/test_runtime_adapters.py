@@ -14,6 +14,7 @@ from runtime_adapters import (
     OpenAICompatibleAdapter,
     RuntimeAdapterHTTPError,
     RuntimeCapabilityError,
+    RuntimeEvent,
     RuntimeStreamError,
     discover_runtime,
 )
@@ -175,7 +176,10 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         events = [event async for event in adapter.stream_chat({"model": "qwen-test", "input": "test"})]
 
-        self.assertEqual(events, [{"type": "message.delta", "content": "valid native frame"}])
+        self.assertEqual(
+            events,
+            [RuntimeEvent("text_delta", {"content": "valid native frame"})],
+        )
 
     async def test_native_stream_retries_stale_previous_response_id_once(self):
         requests = []
@@ -212,7 +216,10 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0]["previous_response_id"], "stale-response")
         self.assertNotIn("previous_response_id", requests[1])
         self.assertEqual(requests[1]["input"], fallback["input"])
-        self.assertEqual(events, [{"type": "message.delta", "content": "rebuilt transcript answer"}])
+        self.assertEqual(
+            events,
+            [RuntimeEvent("text_delta", {"content": "rebuilt transcript answer"})],
+        )
 
     async def test_native_stream_returns_non_stale_http_error_without_retry(self):
         requests = []
@@ -254,8 +261,80 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
 
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "compatible answer")
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0], RuntimeEvent("text_delta", {"content": "compatible answer"}))
+        self.assertEqual(events[1], RuntimeEvent("finished", {}))
+
+
+    async def test_native_stream_maps_progress_tool_and_aggregate_frames(self):
+        async def handler(_request):
+            frames = [
+                {"type": "prompt_processing.start"},
+                {"type": "model_load.end", "load_time_seconds": 1.25},
+                {"type": "reasoning.delta", "content": "internal"},
+                {"type": "tool_call.start", "tool": "search", "provider_info": {"plugin_id": "mcp/project"}},
+                {"type": "tool_call.arguments", "tool": "search", "arguments": {"query": "readme"}},
+                {"type": "tool_call.success", "tool": "search", "arguments": {"query": "readme"}, "output": "found"},
+                {"type": "chat.end", "result": {
+                    "response_id": "resp-1",
+                    "stats": {"input_tokens": 5, "total_output_tokens": 8},
+                    "output": [
+                        {"type": "message", "content": "answer"},
+                        {"type": "reasoning", "content": "internal"},
+                        {"type": "tool_call", "tool": "search", "arguments": {"query": "readme"}, "output": "found"},
+                    ],
+                }},
+            ]
+            body = "".join("data: " + json.dumps(frame) + "\\n\\n" for frame in frames)
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = LMStudioNativeAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "input": "test"})]
+
+        self.assertEqual([event.kind for event in events], [
+            "progress", "progress", "reasoning_delta", "tool_started",
+            "tool_arguments", "tool_succeeded", "finished",
+        ])
+        self.assertEqual(events[0].data, {
+            "stage": "prompt_processing", "progress": 0, "label": "Processing prompt",
+        })
+        self.assertEqual(events[1].data["duration_seconds"], 1.25)
+        self.assertEqual(events[3].data["provider_info"], {"plugin_id": "mcp/project"})
+        self.assertEqual(events[-1].data["response_id"], "resp-1")
+        self.assertEqual(events[-1].data["usage"]["input_tokens"], 5)
+        self.assertEqual(events[-1].data["message"], "answer")
+        self.assertEqual(events[-1].data["reasoning"], "internal")
+        self.assertEqual(events[-1].data["tool_calls"][0]["output"], "found")
+
+    async def test_openai_stream_maps_usage_reasoning_and_text_to_common_events(self):
+        async def handler(_request):
+            frame = {
+                "usage": {"prompt_tokens": 7, "completion_tokens": 11},
+                "choices": [{
+                    "delta": {
+                        "reasoning": "thinking",
+                        "content": "visible",
+                    },
+                }],
+            }
+            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
+
+        self.assertEqual([event.kind for event in events], [
+            "usage", "reasoning_delta", "text_delta", "finished",
+        ])
+        self.assertEqual(events[0].data, {"prompt_tokens": 7, "completion_tokens": 11})
+        self.assertEqual(events[1].data, {"content": "thinking"})
+        self.assertEqual(events[2].data, {"content": "visible"})
 
     async def test_openai_stream_normalizes_http_failures(self):
         async def handler(_request):
