@@ -13,7 +13,7 @@ if not exist "frontend\node_modules" (
     exit /b 1
 )
 
-"%~dp0backend\.venv\Scripts\python.exe" -c "import psutil" >nul 2>nul
+"%~dp0backend\.venv\Scripts\python.exe" -c "import psutil, keyring" >nul 2>nul
 if errorlevel 1 (
     echo Backend dependencies have changed. Run setup.bat again, then start.bat.
     pause
