@@ -372,13 +372,6 @@ def format_native_chat_input(messages: list, start_index: int = 0) -> str:
     )
 
 
-def is_stale_native_response_error(status_code: int, detail: str) -> bool:
-    lowered = detail.casefold()
-    return status_code in {400, 404} and "previous_response_id" in lowered and any(
-        marker in lowered for marker in ("not found", "not exist", "invalid", "unknown")
-    )
-
-
 def start_resource_tracking() -> dict:
     # Prime psutil's non-blocking CPU sampler; the first reading is not meaningful.
     psutil.cpu_percent(interval=None)
