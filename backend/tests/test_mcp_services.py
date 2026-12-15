@@ -2,6 +2,9 @@ import os
 import sys
 import tempfile
 import unittest
+
+from fastapi.testclient import TestClient
+import app as workspace_module
 from pathlib import Path
 
 TEST_BACKEND = Path(__file__).resolve().parents[1]
@@ -218,3 +221,79 @@ class MCPConfigServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MCPApiRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-api-")
+        self.original_service = workspace_module.mcp_config_service
+        workspace_module.mcp_config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json")
+        )
+        self.client_context = TestClient(workspace_module.app, base_url="http://127.0.0.1:8000")
+        self.client = self.client_context.__enter__()
+
+    def tearDown(self):
+        self.client_context.__exit__(None, None, None)
+        workspace_module.mcp_config_service = self.original_service
+        self.temp_dir.cleanup()
+
+    def test_routes_create_list_patch_and_delete_without_returning_secrets(self):
+        created = self.client.post("/api/mcp/servers", json={
+            "name": "Local Tools",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs", "--token", "private-argument"],
+            "env": {"API_TOKEN": "private-environment-value"},
+        })
+        self.assertEqual(created.status_code, 200)
+        server = created.json()["server"]
+        self.assertTrue(server["has_env"])
+        self.assertNotIn("command", server)
+        self.assertNotIn("args", server)
+        self.assertNotIn("env", server)
+        self.assertNotIn("private-argument", created.text)
+        self.assertNotIn("private-environment-value", created.text)
+
+        listed = self.client.get("/api/mcp/servers")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["servers"], [server])
+        self.assertNotIn("private-environment-value", listed.text)
+
+        updated = self.client.patch(f"/api/mcp/servers/{server['id']}", json={"enabled": False})
+        self.assertEqual(updated.status_code, 200)
+        self.assertFalse(updated.json()["server"]["enabled"])
+        stored = workspace_module.mcp_config_service.repository.load()["servers"][0]
+        self.assertEqual(stored["env"]["API_TOKEN"], "private-environment-value")
+
+        deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json()["deleted"])
+        self.assertEqual(self.client.get("/api/mcp/servers").json()["servers"], [])
+
+    def test_routes_return_conflict_for_duplicate_ids(self):
+        payload = {
+            "id": "same-id",
+            "name": "First MCP",
+            "transport": "stdio",
+            "command": "node",
+        }
+        self.assertEqual(self.client.post("/api/mcp/servers", json=payload).status_code, 200)
+        duplicate = dict(payload, name="Second MCP")
+        response = self.client.post("/api/mcp/servers", json=duplicate)
+        self.assertEqual(response.status_code, 409)
+
+    def test_routes_reject_insecure_remote_credentials(self):
+        response = self.client.post("/api/mcp/servers", json={
+            "name": "Remote MCP",
+            "transport": "http",
+            "url": "http://example.com/mcp",
+            "headers": {"Authorization": "Bearer secret"},
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("require HTTPS", response.json()["detail"])
+
+    def test_routes_return_not_found_for_missing_server(self):
+        response = self.client.delete("/api/mcp/servers/missing")
+        self.assertEqual(response.status_code, 404)
+
