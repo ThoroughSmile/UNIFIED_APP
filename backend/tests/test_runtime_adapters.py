@@ -285,7 +285,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }},
             ]
-            body = "".join("data: " + json.dumps(frame) + "\\n\\n" for frame in frames)
+            body = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
         adapter = LMStudioNativeAdapter(
@@ -320,7 +320,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                     },
                 }],
             }
-            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            body = "data: " + json.dumps(frame) + "\n\n" + "data: [DONE]\n\n"
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
         adapter = OpenAICompatibleAdapter(
