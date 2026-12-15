@@ -373,7 +373,7 @@ class MCPApiRouteTests(unittest.TestCase):
             "name": "Local Tools",
             "transport": "stdio",
             "command": "node",
-            "args": ["server.mjs", "--token", "private-argument"],
+            "args": ["server.mjs", "--mode", "private-argument"],
             "env": {"API_TOKEN": "private-environment-value"},
         })
         self.assertEqual(created.status_code, 200)
