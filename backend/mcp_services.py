@@ -114,6 +114,11 @@ class MCPConfigRepository:
                 raise MCPConfigError("MCP configuration must contain a list of server objects.")
             if len(servers) > MAX_SERVERS:
                 raise MCPConfigError(f"MCP configuration cannot contain more than {MAX_SERVERS} servers.")
+            if any("env" in server or "headers" in server for server in servers):
+                raise MCPConfigError(
+                    "Plaintext MCP credentials were found in the configuration file. "
+                    "They must be moved into the operating-system credential store before use."
+                )
             data["schema_version"] = SCHEMA_VERSION
             data["servers"] = servers
             return data
@@ -126,6 +131,8 @@ class MCPConfigRepository:
             raise MCPConfigError("MCP configuration must contain a list of server objects.")
         if len(servers) > MAX_SERVERS:
             raise MCPConfigError(f"MCP configuration cannot contain more than {MAX_SERVERS} servers.")
+        if any("env" in server or "headers" in server for server in servers):
+            raise MCPConfigError("Plaintext MCP credentials cannot be saved in the configuration file.")
 
         output = dict(data)
         output["schema_version"] = SCHEMA_VERSION
