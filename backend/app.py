@@ -578,6 +578,25 @@ class ModelUnloadRequest(BaseModel):
     instance_id: str = Field(min_length=1)
 
 
+def unsupported_lab_settings(
+    request: LabRunRequest,
+    runtime_capabilities: dict[str, Any],
+) -> list[str]:
+    """Identify non-default Model Lab options absent from the adapter contract."""
+    supported_options = set(runtime_capabilities.get("chat_options", []))
+    return [
+        name
+        for name, is_requested in (
+            ("top_k", request.top_k is not None),
+            ("min_p", request.min_p is not None),
+            ("repeat_penalty", request.repeat_penalty != 1.0),
+            ("reasoning", request.reasoning != "auto"),
+            ("context_length", request.context_length is not None),
+        )
+        if is_requested and name not in supported_options
+    ]
+
+
 class LabFeedbackRequest(BaseModel):
     rating: int | None = Field(default=None, ge=1, le=5)
     notes: str = Field(default="", max_length=4000)
@@ -937,18 +956,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         loaded_config = loaded_instances[0].get("config", {}) if loaded_instances else {}
         model_reasoning = model_info.get("reasoning") or {}
         runtime_capabilities = snapshot.get("runtime_capabilities", {})
-        supported_chat_options = set(runtime_capabilities.get("chat_options", []))
-        unsupported_settings = [
-            name
-            for name, is_requested in (
-                ("top_k", request.top_k is not None),
-                ("min_p", request.min_p is not None),
-                ("repeat_penalty", request.repeat_penalty != 1.0),
-                ("reasoning", request.reasoning != "auto"),
-                ("context_length", request.context_length is not None),
-            )
-            if is_requested and name not in supported_chat_options
-        ]
+        unsupported_settings = unsupported_lab_settings(request, runtime_capabilities)
 
         settings = {
             "runtime_api": snapshot["api_mode"],
