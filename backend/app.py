@@ -1607,8 +1607,8 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
 def delete_mcp_server(server_id: str) -> dict:
     """Delete a stored MCP definition without stopping or deleting external software."""
     try:
-        mcp_config_service.delete_server(server_id)
-        return {"deleted": True}
+        cleanup_pending = mcp_config_service.delete_server(server_id)
+        return {"deleted": True, "credential_cleanup_pending": cleanup_pending}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPConfigError as error:
