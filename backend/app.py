@@ -1240,174 +1240,160 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             if integration_ids:
                 body["integrations"] = integration_ids
 
-            async def native_events(client, payload):
-                # A server restart can invalidate LM Studio's in-memory response IDs.
-                # Retry once with the local transcript when the prior ID is explicitly stale.
-                async with client.stream(
-                    "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                    headers=model_server_headers(), json=payload,
-                ) as response:
-                    if response.is_error:
-                        detail = (await response.aread()).decode("utf-8", errors="replace")
-                        if payload.get("previous_response_id") and is_stale_native_response_error(response.status_code, detail):
-                            rebuilt = dict(payload)
-                            rebuilt.pop("previous_response_id", None)
-                            rebuilt["input"] = format_native_chat_input(request.messages, 0)
-                            async with client.stream(
-                                "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                                headers=model_server_headers(), json=rebuilt,
-                            ) as retry:
-                                if retry.is_error:
-                                    retry_detail = (await retry.aread()).decode("utf-8", errors="replace")
-                                    yield {"type": "error", "message": retry_detail or f"LM Studio returned HTTP {retry.status_code}."}
-                                    return
-                                async for line in retry.aiter_lines():
-                                    if line.startswith("data:"):
-                                        raw = line.partition(":")[2].strip()
-                                        if raw:
-                                            try:
-                                                yield json.loads(raw)
-                                            except json.JSONDecodeError:
-                                                continue
-                        else:
-                            yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
-                        return
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line.partition(":")[2].strip()
-                        if not raw:
-                            continue
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+            fallback_payload = None
+            if continuing:
+                fallback_payload = dict(body)
+                fallback_payload.pop("previous_response_id", None)
+                fallback_payload["input"] = format_native_chat_input(request.messages, 0)
 
             try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async for event in native_events(client, body):
-                        kind = event.get("type", "")
+                async for event in runtime_adapter.stream_chat(
+                    body,
+                    fallback_payload=fallback_payload,
+                ):
+                    if isinstance(event, RuntimeStreamError):
+                        event = {"type": "error", "message": event.message}
+                    kind = event.get("type", "")
 
-                        if kind == "prompt_processing.start":
-                            prompt_started_at = perf_counter()
-                        elif kind == "prompt_processing.end":
-                            prompt_ended_at = perf_counter()
-                        elif kind == "reasoning.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                reasoning_text += fragment
-                                yield make_event({"type": "reasoning", "content": fragment})
-                        elif kind == "message.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                response_text += fragment
-                                yield make_event({"type": "delta", "content": fragment})
-                        elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
+                    if kind == "prompt_processing.start":
+                        prompt_started_at = perf_counter()
+                    elif kind == "prompt_processing.end":
+                        prompt_ended_at = perf_counter()
+                    elif kind == "reasoning.delta":
+                        fragment = event.get("content", "")
+                        if isinstance(fragment, str) and fragment:
                             if first_generated_at is None:
                                 first_generated_at = perf_counter()
-                            tool_name = event.get("tool") or (event.get("metadata") or {}).get("tool_name") or "Unknown tool"
-                            if kind == "tool_call.start":
+                            reasoning_text += fragment
+                            yield make_event({"type": "reasoning", "content": fragment})
+                    elif kind == "message.delta":
+                        fragment = event.get("content", "")
+                        if isinstance(fragment, str) and fragment:
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            response_text += fragment
+                            yield make_event({"type": "delta", "content": fragment})
+                    elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        metadata = event.get("metadata")
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        tool_name = event.get("tool") or metadata.get("tool_name") or "Unknown tool"
+                        provider_info = event.get("provider_info")
+                        if not isinstance(provider_info, dict):
+                            provider_info = {}
+                        if kind == "tool_call.start":
+                            call = {
+                                "call_id": str(len(tool_calls)),
+                                "tool": tool_name,
+                                "provider_info": provider_info,
+                                "status": "running",
+                            }
+                            tool_calls.append(call)
+                        else:
+                            call = next(
+                                (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
+                                None,
+                            )
+                            if call is None:
                                 call = {
                                     "call_id": str(len(tool_calls)),
                                     "tool": tool_name,
-                                    "provider_info": event.get("provider_info") or {},
+                                    "provider_info": provider_info,
                                     "status": "running",
                                 }
                                 tool_calls.append(call)
-                            else:
-                                call = next(
-                                    (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
-                                    None,
-                                )
-                                if call is None:
-                                    call = {
-                                        "call_id": str(len(tool_calls)),
-                                        "tool": tool_name,
-                                        "provider_info": event.get("provider_info") or {},
-                                        "status": "running",
-                                    }
-                                    tool_calls.append(call)
-                            if kind == "tool_call.arguments":
-                                call["arguments"] = event.get("arguments")
-                            elif kind == "tool_call.success":
-                                call["arguments"] = event.get("arguments", call.get("arguments"))
-                                call["output"] = str(event.get("output", ""))[:12000]
-                                call["status"] = "complete"
-                            elif kind == "tool_call.failure":
-                                call["reason"] = event.get("reason") or "The tool call failed."
-                                call["metadata"] = event.get("metadata") or {}
-                                call["status"] = "failed"
-                            yield make_event({"type": "tool_call", "call": call})
-                        elif kind == "error":
-                            error = event.get("error") or {}
-                            error_message = error.get("message") or event.get("message") or "The model reported an error."
-                            yield make_event({"type": "error", "message": error_message})
-                        elif kind == "chat.end":
-                            result = event.get("result") or {}
-                            usage = result.get("stats") or {}
-                            aggregate_message = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "message"
-                            )
-                            aggregate_reasoning = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "reasoning"
-                            )
-                            response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                            reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                            if missing_message:
-                                yield make_event({"type": "delta", "content": missing_message})
-                            if missing_reasoning:
-                                yield make_event({"type": "reasoning", "content": missing_reasoning})
+                        if kind == "tool_call.arguments":
+                            call["arguments"] = event.get("arguments")
+                        elif kind == "tool_call.success":
+                            call["arguments"] = event.get("arguments", call.get("arguments"))
+                            call["output"] = str(event.get("output", ""))[:12000]
+                            call["status"] = "complete"
+                        elif kind == "tool_call.failure":
+                            call["reason"] = event.get("reason") or "The tool call failed."
+                            failure_metadata = event.get("metadata")
+                            call["metadata"] = failure_metadata if isinstance(failure_metadata, dict) else {}
+                            call["status"] = "failed"
+                        yield make_event({"type": "tool_call", "call": call})
+                    elif kind == "error":
+                        error = event.get("error")
+                        if not isinstance(error, dict):
+                            error = {}
+                        error_message = error.get("message") or event.get("message") or "The model reported an error."
+                        yield make_event({"type": "error", "message": error_message})
+                    elif kind == "chat.end":
+                        result = event.get("result")
+                        if not isinstance(result, dict):
+                            result = {}
+                        usage_value = result.get("stats")
+                        usage = usage_value if isinstance(usage_value, dict) else {}
+                        outputs = result.get("output")
+                        if not isinstance(outputs, list):
+                            outputs = []
+                        aggregate_message = "".join(
+                            output.get("content", "")
+                            for output in outputs
+                            if isinstance(output, dict)
+                            and output.get("type") == "message"
+                            and isinstance(output.get("content", ""), str)
+                        )
+                        aggregate_reasoning = "".join(
+                            output.get("content", "")
+                            for output in outputs
+                            if isinstance(output, dict)
+                            and output.get("type") == "reasoning"
+                            and isinstance(output.get("content", ""), str)
+                        )
+                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
+                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
+                        if missing_message:
+                            yield make_event({"type": "delta", "content": missing_message})
+                        if missing_reasoning:
+                            yield make_event({"type": "reasoning", "content": missing_reasoning})
 
-                            aggregate_tools = [
-                                {
-                                    "call_id": str(index),
-                                    "tool": item.get("tool") or "Unknown tool",
-                                    "arguments": item.get("arguments"),
-                                    "output": str(item.get("output", ""))[:12000],
-                                    "provider_info": item.get("provider_info") or {},
-                                    "status": "complete",
-                                }
-                                for index, item in enumerate(result.get("output") or [])
-                                if item.get("type") == "tool_call"
-                            ]
-                            if aggregate_tools:
-                                for index, aggregate_call in enumerate(aggregate_tools):
-                                    if index < len(tool_calls):
-                                        streamed_call = tool_calls[index]
-                                        call_id = streamed_call.get("call_id", str(index))
-                                        status = streamed_call.get("status")
-                                        merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
-                                        if status == "failed":
-                                            merged_call["status"] = "failed"
-                                            if streamed_call.get("reason"):
-                                                merged_call["reason"] = streamed_call["reason"]
-                                        else:
-                                            merged_call["status"] = "complete"
-                                        tool_calls[index] = merged_call
+                        aggregate_tools = [
+                            {
+                                "call_id": str(index),
+                                "tool": item.get("tool") or "Unknown tool",
+                                "arguments": item.get("arguments"),
+                                "output": str(item.get("output", ""))[:12000],
+                                "provider_info": item.get("provider_info") if isinstance(item.get("provider_info"), dict) else {},
+                                "status": "complete",
+                            }
+                            for index, item in enumerate(outputs)
+                            if isinstance(item, dict) and item.get("type") == "tool_call"
+                        ]
+                        if aggregate_tools:
+                            for index, aggregate_call in enumerate(aggregate_tools):
+                                if index < len(tool_calls):
+                                    streamed_call = tool_calls[index]
+                                    call_id = streamed_call.get("call_id", str(index))
+                                    status = streamed_call.get("status")
+                                    merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
+                                    if status == "failed":
+                                        merged_call["status"] = "failed"
+                                        if streamed_call.get("reason"):
+                                            merged_call["reason"] = streamed_call["reason"]
                                     else:
-                                        tool_calls.append(aggregate_call)
-                                for call in tool_calls:
-                                    if call.get("status") == "running":
-                                        call["status"] = "interrupted"
-                                        call.setdefault("reason", "The chat ended before this tool call returned a result.")
-                                    yield make_event({"type": "tool_call", "call": call})
+                                        merged_call["status"] = "complete"
+                                    tool_calls[index] = merged_call
+                                else:
+                                    tool_calls.append(aggregate_call)
+                            for call in tool_calls:
+                                if call.get("status") == "running":
+                                    call["status"] = "interrupted"
+                                    call.setdefault("reason", "The chat ended before this tool call returned a result.")
+                                yield make_event({"type": "tool_call", "call": call})
 
-                            native_response_id = result.get("response_id")
-                            if native_response_id:
-                                save_native_chat_state(
-                                    request.conversation_id,
-                                    native_response_id,
-                                    request.model,
-                                    len(request.messages) + 1,
-                                )
+                        native_response_id = result.get("response_id")
+                        if isinstance(native_response_id, str) and native_response_id:
+                            save_native_chat_state(
+                                request.conversation_id,
+                                native_response_id,
+                                request.model,
+                                len(request.messages) + 1,
+                            )
             except httpx.HTTPError as error:
                 error_message = f"LM Studio request failed: {error}"
                 yield make_event({"type": "error", "message": error_message})
