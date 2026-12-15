@@ -368,7 +368,7 @@ class OSKeyringCredentialStore:
         "darwin": {("keyring.backends.macOS", "Keyring")},
         "linux": {
             ("keyring.backends.SecretService", "Keyring"),
-            ("keyring.backends.kwallet", "DBusKeyring"),
+            ("keyring.backends.libsecret", "Keyring"),
         },
     }
 
@@ -396,7 +396,7 @@ class OSKeyringCredentialStore:
                 if identity not in allowed or not isinstance(priority, (int, float)) or priority < 1:
                     raise CredentialStoreError(
                         "No supported native credential store is available. Configure Windows Credential Manager, "
-                        "macOS Keychain, or Linux Secret Service/KWallet. Insecure or third-party fallback stores are refused."
+                        "macOS Keychain, or Linux Secret Service. Insecure or third-party fallback stores are refused."
                     )
             except CredentialStoreError:
                 raise
