@@ -36,7 +36,7 @@ _SENSITIVE_QUERY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SENSITIVE_ARGUMENT_PATTERN = re.compile(
-    r"(?i)(?:--?)(?:api[-_]?key|access[-_]?token|auth(?:orization)?|token|secret|password|passwd)(?:=|$)|(?:authorization\\s*[:=])|\\b(?:Bearer|Basic)\\s+[^\\s,;]+",
+    r"(?i)(?:--?)(?:api[-_]?key|access[-_]?token|auth(?:orization)?|token|secret|password|passwd)(?:=|$)|(?:authorization\s*[:=])|\b(?:Bearer|Basic)\s+[^\s,;]+",
 )
 
 
