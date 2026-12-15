@@ -55,11 +55,51 @@ class RuntimeEvent:
     data: dict[str, Any]
 
 
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    """Capabilities implemented by the Workspace adapter boundary.
+
+    These describe what Workspace knows how to request or normalize. They do
+    not claim that every model served by a provider supports every option.
+    Model-specific facts remain in the provider's inventory metadata.
+    """
+
+    model_inventory: bool = False
+    chat_stream: bool = False
+    model_load: bool = False
+    model_unload: bool = False
+    response_continuation: bool = False
+    native_integrations: bool = False
+    normalizes_reasoning_events: bool = False
+    normalizes_tool_events: bool = False
+    chat_options: frozenset[str] = frozenset()
+    model_load_options: frozenset[str] = frozenset()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model_inventory": self.model_inventory,
+            "chat_stream": self.chat_stream,
+            "model_load": self.model_load,
+            "model_unload": self.model_unload,
+            "response_continuation": self.response_continuation,
+            "native_integrations": self.native_integrations,
+            "normalizes_reasoning_events": self.normalizes_reasoning_events,
+            "normalizes_tool_events": self.normalizes_tool_events,
+            "chat_options": sorted(self.chat_options),
+            "model_load_options": sorted(self.model_load_options),
+        }
+
+
+UNAVAILABLE_RUNTIME_CAPABILITIES = RuntimeCapabilities()
+
 class RuntimeAdapter(Protocol):
     """Small provider contract used by the Workspace backend."""
 
     api_mode: str
     supports_model_management: bool
+    capabilities: RuntimeCapabilities
 
     async def list_models(self) -> list[dict[str, Any]]:
         """Return the provider inventory in Workspace's normalized model shape."""
@@ -84,6 +124,10 @@ class RuntimeAdapter(Protocol):
 class _HTTPRuntimeAdapter:
     api_mode = "unknown"
     supports_model_management = False
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+    )
     provider_name = "Runtime"
 
     def __init__(
@@ -336,6 +380,33 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
 
     api_mode = "lm_studio_native"
     supports_model_management = True
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        model_load=True,
+        model_unload=True,
+        response_continuation=True,
+        native_integrations=True,
+        normalizes_reasoning_events=True,
+        normalizes_tool_events=True,
+        chat_options=frozenset({
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty",
+            "max_output_tokens",
+            "reasoning",
+            "context_length",
+            "system_prompt",
+        }),
+        model_load_options=frozenset({
+            "context_length",
+            "eval_batch_size",
+            "flash_attention",
+            "offload_kv_cache_to_gpu",
+        }),
+    )
     provider_name = "LM Studio"
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -372,7 +443,8 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
                 if isinstance(quantization_value, (dict, str)) else {}
             )
             capabilities_value = item.get("capabilities")
-            capabilities = capabilities_value if isinstance(capabilities_value, dict) else {}
+            capabilities_reported = isinstance(capabilities_value, dict)
+            capabilities = capabilities_value if capabilities_reported else {}
             reasoning_value = item.get("reasoning")
             reasoning = reasoning_value if isinstance(reasoning_value, dict) else {}
 
@@ -391,6 +463,7 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
                 "max_context_length": item.get("max_context_length"),
                 "format": item.get("format"),
                 "capabilities": capabilities,
+                "capabilities_reported": capabilities_reported,
                 "reasoning": reasoning,
                 "loaded_instances": loaded,
                 "is_loaded": len(loaded) > 0,
@@ -469,6 +542,17 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
 
     api_mode = "openai_compatible"
     supports_model_management = False
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        normalizes_reasoning_events=True,
+        chat_options=frozenset({
+            "temperature",
+            "top_p",
+            "max_output_tokens",
+            "system_prompt",
+        }),
+    )
     provider_name = "OpenAI-compatible runtime"
 
     async def list_models(self) -> list[dict[str, Any]]:
@@ -496,6 +580,7 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
                 "is_loaded": True,
                 "loaded_instances": [{"id": model_id, "config": {}}],
                 "capabilities": {},
+                "capabilities_reported": False,
                 "reasoning": {},
             })
         return models
