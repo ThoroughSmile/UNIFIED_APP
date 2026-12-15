@@ -14,6 +14,7 @@ from runtime_adapters import (
     OpenAICompatibleAdapter,
     RuntimeAdapterHTTPError,
     RuntimeCapabilityError,
+    RuntimeCapabilities,
     RuntimeEvent,
     RuntimeStreamError,
     discover_runtime,
@@ -27,6 +28,76 @@ def mock_client_factory(handler):
             **kwargs,
         )
     return create_client
+
+
+
+
+def run_async(coro):
+    import asyncio
+    return asyncio.run(coro)
+
+
+
+
+class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_native_and_compatible_adapters_report_only_implemented_capabilities(self):
+        native = LMStudioNativeAdapter("http://runtime.test").capabilities.as_dict()
+        compatible = OpenAICompatibleAdapter("http://runtime.test").capabilities.as_dict()
+
+        self.assertTrue(native["model_inventory"])
+        self.assertTrue(native["chat_stream"])
+        self.assertTrue(native["model_load"])
+        self.assertTrue(native["model_unload"])
+        self.assertTrue(native["response_continuation"])
+        self.assertTrue(native["native_integrations"])
+        self.assertTrue(native["normalizes_reasoning_events"])
+        self.assertTrue(native["normalizes_tool_events"])
+        self.assertEqual(
+            set(native["model_load_options"]),
+            {"context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"},
+        )
+        self.assertEqual(
+            set(native["chat_options"]),
+            {
+                "temperature", "top_p", "top_k", "min_p", "repeat_penalty",
+                "max_output_tokens", "reasoning", "context_length", "system_prompt",
+            },
+        )
+
+        self.assertTrue(compatible["model_inventory"])
+        self.assertTrue(compatible["chat_stream"])
+        self.assertFalse(compatible["model_load"])
+        self.assertFalse(compatible["model_unload"])
+        self.assertFalse(compatible["response_continuation"])
+        self.assertFalse(compatible["native_integrations"])
+        self.assertTrue(compatible["normalizes_reasoning_events"])
+        self.assertFalse(compatible["normalizes_tool_events"])
+        self.assertEqual(
+            set(compatible["chat_options"]),
+            {"temperature", "top_p", "max_output_tokens", "system_prompt"},
+        )
+        self.assertEqual(compatible["model_load_options"], [])
+
+    def test_model_capability_provenance_distinguishes_reported_from_missing(self):
+        async def handler(_request):
+            return httpx.Response(200, json={"models": [
+                {"key": "reported", "capabilities": {"vision": False}},
+                {"key": "not-reported"},
+            ]})
+
+        adapter = LMStudioNativeAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        models = await adapter.list_models()
+
+        self.assertEqual(models[0]["capabilities"], {"vision": False})
+        self.assertTrue(models[0]["capabilities_reported"])
+        self.assertEqual(models[1]["capabilities"], {})
+        self.assertFalse(models[1]["capabilities_reported"])
+
+        compatible = OpenAICompatibleAdapter("http://runtime.test")
+        self.assertFalse(compatible.capabilities.model_load)
 
 
 class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
