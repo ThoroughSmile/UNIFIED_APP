@@ -157,5 +157,119 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
             await adapter.request_json("POST", "/v1/models", None)
 
 
+    async def test_native_stream_ignores_non_object_frames_and_preserves_valid_events(self):
+        async def handler(_request):
+            body = (
+                "data: []\\n\\n"
+                "data: \\"not-an-object\\"\\n\\n"
+                "data: {invalid json\\n\\n"
+                'data: {"type":"message.delta","content":"valid native frame"}\\n\\n'
+            )
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = LMStudioNativeAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "input": "test"})]
+
+        self.assertEqual(events, [{"type": "message.delta", "content": "valid native frame"}])
+
+    async def test_native_stream_retries_stale_previous_response_id_once(self):
+        requests = []
+
+        async def handler(request):
+            payload = __import__("json").loads(await request.aread())
+            requests.append(payload)
+            if payload.get("previous_response_id"):
+                return httpx.Response(404, text='{"error":"previous_response_id not found"}')
+            return httpx.Response(
+                200,
+                content='data: {"type":"message.delta","content":"rebuilt transcript answer"}\\n\\n',
+                headers={"content-type": "text/event-stream"},
+            )
+
+        adapter = LMStudioNativeAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        primary = {
+            "model": "qwen-test",
+            "input": "follow-up",
+            "previous_response_id": "stale-response",
+        }
+        fallback = {
+            "model": "qwen-test",
+            "input": "earlier question\\n\\nEarlier answer\\n\\nCurrent question",
+        }
+        events = [
+            event async for event in adapter.stream_chat(primary, fallback_payload=fallback)
+        ]
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["previous_response_id"], "stale-response")
+        self.assertNotIn("previous_response_id", requests[1])
+        self.assertEqual(requests[1]["input"], fallback["input"])
+        self.assertEqual(events, [{"type": "message.delta", "content": "rebuilt transcript answer"}])
+
+    async def test_native_stream_returns_non_stale_http_error_without_retry(self):
+        requests = []
+
+        async def handler(_request):
+            requests.append(True)
+            return httpx.Response(503, text="runtime is starting")
+
+        adapter = LMStudioNativeAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [
+            event async for event in adapter.stream_chat(
+                {"model": "qwen-test", "previous_response_id": "stale"},
+                fallback_payload={"model": "qwen-test", "input": "rebuilt"},
+            )
+        ]
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(events), 1)
+        self.assertIsInstance(events[0], RuntimeStreamError)
+        self.assertEqual(events[0].status_code, 503)
+        self.assertEqual(events[0].message, "runtime is starting")
+
+    async def test_openai_stream_stops_at_done_and_ignores_non_object_frames(self):
+        async def handler(_request):
+            body = (
+                "data: []\\n\\n"
+                'data: {"choices":[{"delta":{"content":"compatible answer"}}]}\\n\\n'
+                "data: [DONE]\\n\\n"
+                'data: {"choices":[{"delta":{"content":"must not be emitted"}}]}\\n\\n'
+            )
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["choices"][0]["delta"]["content"], "compatible answer")
+
+    async def test_openai_stream_normalizes_http_failures(self):
+        async def handler(_request):
+            return httpx.Response(429, text="too many requests")
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
+
+        self.assertEqual(len(events), 1)
+        self.assertIsInstance(events[0], RuntimeStreamError)
+        self.assertEqual(events[0].status_code, 429)
+        self.assertEqual(events[0].message, "too many requests")
+
+
 if __name__ == "__main__":
     unittest.main()
