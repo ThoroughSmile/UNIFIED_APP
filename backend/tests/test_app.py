@@ -676,6 +676,96 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertIn("Current question", sent[1]["input"])
         self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_rebuilt")
 
+    def test_openai_compatible_runtime_disables_native_model_management_routes(self):
+        seen = []
+
+        async def mock_handler(outgoing):
+            seen.append((outgoing.method, outgoing.url.path))
+            if outgoing.url.path == "/api/v1/models":
+                return httpx.Response(404, text="native API unavailable")
+            if outgoing.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
+            return httpx.Response(404, text="unexpected request")
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            status = self.client.get("/api/status")
+            load = self.client.post("/api/models/load", json={"model": "qwen-test"})
+            unload = self.client.post("/api/models/unload", json={"instance_id": "loaded-1"})
+
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["api_mode"], "openai_compatible")
+        self.assertFalse(status.json()["supports_model_management"])
+        self.assertEqual(status.json()["models"][0]["id"], "qwen-test")
+        self.assertEqual(load.status_code, 501)
+        self.assertEqual(unload.status_code, 501)
+        self.assertFalse(any(
+            method == "POST" and path.startswith("/api/v1/")
+            for method, path in seen
+        ))
+
+    def test_lmstudio_runtime_keeps_native_model_management_options(self):
+        seen = []
+
+        async def mock_handler(outgoing):
+            if outgoing.url.path == "/api/v1/models" and outgoing.method == "GET":
+                return httpx.Response(200, json={"models": [{"key": "qwen-test"}]})
+            if outgoing.url.path == "/api/v1/models/load":
+                payload = json.loads(outgoing.content)
+                seen.append(("load", payload))
+                return httpx.Response(200, json={"success": True, "instance_id": "loaded-1"})
+            if outgoing.url.path == "/api/v1/models/unload":
+                payload = json.loads(outgoing.content)
+                seen.append(("unload", payload))
+                return httpx.Response(200, json={"success": True})
+            return httpx.Response(404, text="unexpected endpoint")
+
+        def client_factory(*args, **kwargs):
+            return ORIGINAL_ASYNC_CLIENT(
+                *args,
+                transport=httpx.MockTransport(mock_handler),
+                **kwargs,
+            )
+
+        with (
+            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
+            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
+        ):
+            status = self.client.get("/api/status")
+            load = self.client.post("/api/models/load", json={
+                "model": "qwen-test",
+                "context_length": 4096,
+                "eval_batch_size": 128,
+                "flash_attention": True,
+                "offload_kv_cache_to_gpu": False,
+            })
+            unload = self.client.post("/api/models/unload", json={"instance_id": "loaded-1"})
+
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.json()["supports_model_management"])
+        self.assertEqual(load.status_code, 200)
+        self.assertEqual(unload.status_code, 200)
+        self.assertEqual(seen, [
+            ("load", {
+                "model": "qwen-test",
+                "echo_load_config": True,
+                "context_length": 4096,
+                "eval_batch_size": 128,
+                "flash_attention": True,
+                "offload_kv_cache_to_gpu": False,
+            }),
+            ("unload", {"instance_id": "loaded-1"}),
+        ])
+
     def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
         with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
             config_path = Path(folder) / "mcp.json"
