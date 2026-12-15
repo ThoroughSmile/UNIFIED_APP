@@ -29,7 +29,7 @@ class RuntimeAdapterHTTPError(RuntimeAdapterError):
         self.detail = detail
 
 
-class RuntimeAdapterResponseError(RuntimeAdapterError, ValueError):
+class RuntimeAdapterResponseError(RuntimeAdapterError):
     """A runtime returned JSON that does not match its documented shape."""
 
 
@@ -59,7 +59,7 @@ class _HTTPRuntimeAdapter:
     api_mode = "unknown"
     supports_model_management = False
     provider_name = "Runtime"
-    
+
     def __init__(
         self,
         base_url: str,
