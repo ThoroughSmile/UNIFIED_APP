@@ -123,7 +123,7 @@ class MCPServerValidatorTests(unittest.TestCase):
             })
 
     def test_rejects_remote_http_token_query_parameter(self):
-        with self.assertRaisesRegex(MCPConfigError, "require HTTPS"):
+        with self.assertRaisesRegex(MCPConfigError, "Token-like query parameters cannot be stored"):
             MCPServerValidator.normalize({
                 "name": "Remote MCP",
                 "transport": "http",
