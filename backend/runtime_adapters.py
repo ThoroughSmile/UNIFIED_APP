@@ -231,7 +231,8 @@ def _normalize_native_frame(frame: dict[str, Any]) -> list[RuntimeEvent]:
         if kind == "tool_call.arguments":
             data["arguments"] = frame.get("arguments")
         elif kind == "tool_call.success":
-            data["arguments"] = frame.get("arguments")
+            if "arguments" in frame:
+                data["arguments"] = frame["arguments"]
             data["output"] = frame.get("output")
         elif kind == "tool_call.failure":
             data["reason"] = frame.get("reason")
