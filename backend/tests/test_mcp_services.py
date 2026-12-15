@@ -259,7 +259,7 @@ class MCPConfigServiceTests(unittest.TestCase):
                 "name": "Local Tools",
                 "transport": "stdio",
                 "command": "node",
-                "args": ["server.mjs", "--token", "private-arg"],
+                "args": ["server.mjs", "--mode", "private-arg"],
                 "env": {"API_TOKEN": "private-env"},
             })
 
