@@ -35,6 +35,9 @@ _SENSITIVE_QUERY_PATTERN = re.compile(
     r"(?:token|secret|password|credential|authorization|api[-_]?key|access[-_]?key|auth)",
     re.IGNORECASE,
 )
+_SENSITIVE_ARGUMENT_PATTERN = re.compile(
+    r"(?i)(?:--?)(?:api[-_]?key|access[-_]?token|auth(?:orization)?|token|secret|password|passwd)(?:=|$)|(?:authorization\\s*[:=])|\\b(?:Bearer|Basic)\\s+[^\\s,;]+",
+)
 
 
 class MCPConfigError(ValueError):
@@ -258,6 +261,11 @@ class MCPServerValidator:
                 cls._string(value, "Argument", MAX_ARGUMENT_LENGTH)
                 for value in raw_args
             ]
+            if any(_SENSITIVE_ARGUMENT_PATTERN.search(argument) for argument in args):
+                raise MCPConfigError(
+                    "Credential-like command arguments cannot be stored in the MCP configuration file. "
+                    "Use environment variables for local MCP credentials instead."
+                )
             cwd = cls._string(merged.get("cwd", ""), "Working directory", 1_024)
             if "headers" in payload:
                 raise MCPConfigError("HTTP headers can only be configured for HTTP MCP servers.")
@@ -297,10 +305,10 @@ class MCPServerValidator:
             for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
         )
         is_loopback = hostname.casefold() in _LOOPBACK_HOSTS
-        if parsed.scheme == "http" and not is_loopback and sensitive_query:
+        if sensitive_query:
             raise MCPConfigError(
-                "Token-like query parameters require HTTPS for remote MCP endpoints. "
-                "Plain HTTP is allowed only for loopback endpoints."
+                "Token-like query parameters cannot be stored in MCP endpoint URLs. "
+                "Use an HTTP header so the credential can be kept in the operating-system credential store."
             )
 
         record["url"] = url
