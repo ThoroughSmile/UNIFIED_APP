@@ -276,6 +276,7 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
             events = self._stream_once(client, "/api/v1/chat", payload)
             first = await anext(events, None)
             if isinstance(first, RuntimeStreamError):
+                await events.aclose()
                 if (
                     fallback_payload is not None
                     and payload.get("previous_response_id")
