@@ -14,7 +14,6 @@ from runtime_adapters import (
     OpenAICompatibleAdapter,
     RuntimeAdapterHTTPError,
     RuntimeCapabilityError,
-    RuntimeCapabilities,
     RuntimeEvent,
     RuntimeStreamError,
     discover_runtime,
@@ -30,11 +29,6 @@ def mock_client_factory(handler):
     return create_client
 
 
-
-
-def run_async(coro):
-    import asyncio
-    return asyncio.run(coro)
 
 
 
@@ -78,7 +72,7 @@ class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(compatible["model_load_options"], [])
 
-    def test_model_capability_provenance_distinguishes_reported_from_missing(self):
+    async def test_model_capability_provenance_distinguishes_reported_from_missing(self):
         async def handler(_request):
             return httpx.Response(200, json={"models": [
                 {"key": "reported", "capabilities": {"vision": False}},
@@ -93,7 +87,9 @@ class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(models[0]["capabilities"], {"vision": False})
         self.assertTrue(models[0]["capabilities_reported"])
+        self.assertTrue(models[0]["capabilities_reported"])
         self.assertEqual(models[1]["capabilities"], {})
+        self.assertFalse(models[1]["capabilities_reported"])
         self.assertFalse(models[1]["capabilities_reported"])
 
         compatible = OpenAICompatibleAdapter("http://runtime.test")
