@@ -46,6 +46,14 @@ class RuntimeStreamError:
     status_code: int
 
 
+@dataclass(frozen=True)
+class RuntimeEvent:
+    """Provider-neutral event emitted by a runtime adapter."""
+
+    kind: str
+    data: dict[str, Any]
+
+
 class RuntimeAdapter(Protocol):
     """Small provider contract used by the Workspace backend."""
 
@@ -68,8 +76,8 @@ class RuntimeAdapter(Protocol):
         payload: dict[str, Any],
         *,
         fallback_payload: dict[str, Any] | None = None,
-    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
-        """Yield provider frames, or a typed stream error, without changing the UI contract."""
+    ) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
+        """Yield normalized runtime events, or a typed stream error."""
 
 
 class _HTTPRuntimeAdapter:
@@ -159,6 +167,166 @@ class _HTTPRuntimeAdapter:
                     continue
                 if isinstance(event, dict):
                     yield event
+
+
+def _text_value(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _normalize_native_frame(frame: dict[str, Any]) -> list[RuntimeEvent]:
+    """Translate one LM Studio native SSE frame into provider-neutral events."""
+    kind = frame.get("type", "")
+    if kind in {"model_load.start", "model_load.progress", "model_load.end"}:
+        progress = 0 if kind == "model_load.start" else (
+            1 if kind == "model_load.end" else frame.get("progress", 0)
+        )
+        data = {
+            "stage": "model_load",
+            "progress": progress,
+            "label": "Model loaded" if kind == "model_load.end" else "Loading model",
+        }
+        if kind == "model_load.end":
+            data["duration_seconds"] = frame.get("load_time_seconds")
+        return [RuntimeEvent("progress", data)]
+
+    if kind in {
+        "prompt_processing.start",
+        "prompt_processing.progress",
+        "prompt_processing.end",
+    }:
+        progress = 0 if kind == "prompt_processing.start" else (
+            1 if kind == "prompt_processing.end" else frame.get("progress", 0)
+        )
+        return [RuntimeEvent("progress", {
+            "stage": "prompt_processing",
+            "progress": progress,
+            "label": "Prompt processed" if kind == "prompt_processing.end" else "Processing prompt",
+        })]
+
+    if kind == "reasoning.delta":
+        content = _text_value(frame.get("content"))
+        return [RuntimeEvent("reasoning_delta", {"content": content})] if content else []
+    if kind == "message.delta":
+        content = _text_value(frame.get("content"))
+        return [RuntimeEvent("text_delta", {"content": content})] if content else []
+
+    tool_event_kinds = {
+        "tool_call.start": "tool_started",
+        "tool_call.arguments": "tool_arguments",
+        "tool_call.success": "tool_succeeded",
+        "tool_call.failure": "tool_failed",
+    }
+    if kind in tool_event_kinds:
+        metadata = frame.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        provider_info = frame.get("provider_info")
+        if not isinstance(provider_info, dict):
+            provider_info = {}
+        tool_name = frame.get("tool") or metadata.get("tool_name") or "Unknown tool"
+        data = {
+            "tool": tool_name if isinstance(tool_name, str) else "Unknown tool",
+            "provider_info": provider_info,
+        }
+        if kind == "tool_call.arguments":
+            data["arguments"] = frame.get("arguments")
+        elif kind == "tool_call.success":
+            data["arguments"] = frame.get("arguments")
+            data["output"] = frame.get("output")
+        elif kind == "tool_call.failure":
+            data["reason"] = frame.get("reason")
+            data["metadata"] = metadata
+        return [RuntimeEvent(tool_event_kinds[kind], data)]
+
+    if kind == "error":
+        error = frame.get("error")
+        error_message = error.get("message") if isinstance(error, dict) else None
+        message = error_message or frame.get("message") or "The model reported an error."
+        return [RuntimeEvent("error", {"message": str(message)})]
+
+    if kind == "chat.end":
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        stats = result.get("stats")
+        if not isinstance(stats, dict):
+            stats = {}
+        outputs = result.get("output")
+        if not isinstance(outputs, list):
+            outputs = []
+
+        message = "".join(
+            _text_value(item.get("content"))
+            for item in outputs
+            if isinstance(item, dict) and item.get("type") == "message"
+        )
+        reasoning = "".join(
+            _text_value(item.get("content"))
+            for item in outputs
+            if isinstance(item, dict) and item.get("type") == "reasoning"
+        )
+        tool_calls = []
+        for item in outputs:
+            if not isinstance(item, dict) or item.get("type") != "tool_call":
+                continue
+            provider_info = item.get("provider_info")
+            tool_calls.append({
+                "tool": item.get("tool") if isinstance(item.get("tool"), str) else "Unknown tool",
+                "arguments": item.get("arguments"),
+                "output": item.get("output"),
+                "provider_info": provider_info if isinstance(provider_info, dict) else {},
+            })
+        response_id = result.get("response_id")
+        return [RuntimeEvent("finished", {
+            "response_id": response_id if isinstance(response_id, str) else None,
+            "usage": stats,
+            "message": message,
+            "reasoning": reasoning,
+            "tool_calls": tool_calls,
+        })]
+
+    return []
+
+
+def _normalize_openai_frame(frame: dict[str, Any]) -> list[RuntimeEvent]:
+    """Translate one OpenAI-compatible chunk into provider-neutral events."""
+    normalized: list[RuntimeEvent] = []
+    usage = frame.get("usage")
+    if isinstance(usage, dict):
+        normalized.append(RuntimeEvent("usage", usage))
+
+    choices = frame.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return normalized
+    delta = choices[0].get("delta")
+    if not isinstance(delta, dict):
+        return normalized
+
+    reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        normalized.append(RuntimeEvent("reasoning_delta", {"content": reasoning}))
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        normalized.append(RuntimeEvent("text_delta", {"content": content}))
+    return normalized
+
+
+async def _normalize_native_frames(
+    frames: AsyncIterator[dict[str, Any] | RuntimeStreamError],
+    initial: dict[str, Any] | RuntimeStreamError | None = None,
+) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
+    if isinstance(initial, RuntimeStreamError):
+        yield initial
+        return
+    if isinstance(initial, dict):
+        for event in _normalize_native_frame(initial):
+            yield event
+    async for frame in frames:
+        if isinstance(frame, RuntimeStreamError):
+            yield frame
+            return
+        for event in _normalize_native_frame(frame):
+            yield event
 
 
 class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
@@ -267,31 +435,30 @@ class LMStudioNativeAdapter(_HTTPRuntimeAdapter):
         payload: dict[str, Any],
         *,
         fallback_payload: dict[str, Any] | None = None,
-    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+    ) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
         if not isinstance(payload, dict):
             raise TypeError("LM Studio chat payload must be a JSON object.")
         if fallback_payload is not None and not isinstance(fallback_payload, dict):
             raise TypeError("The LM Studio transcript fallback must be a JSON object.")
         async with self._new_client() as client:
-            events = self._stream_once(client, "/api/v1/chat", payload)
-            first = await anext(events, None)
+            frames = self._stream_once(client, "/api/v1/chat", payload)
+            first = await anext(frames, None)
             if isinstance(first, RuntimeStreamError):
-                await events.aclose()
+                await frames.aclose()
                 if (
                     fallback_payload is not None
                     and payload.get("previous_response_id")
                     and is_stale_native_response_error(first.status_code, first.message)
                 ):
-                    async for event in self._stream_once(
+                    retry_frames = self._stream_once(
                         client, "/api/v1/chat", fallback_payload
-                    ):
+                    )
+                    async for event in _normalize_native_frames(retry_frames):
                         yield event
                     return
                 yield first
                 return
-            if first is not None:
-                yield first
-            async for event in events:
+            async for event in _normalize_native_frames(frames, initial=first):
                 yield event
 
 
@@ -336,19 +503,24 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
         payload: dict[str, Any],
         *,
         fallback_payload: dict[str, Any] | None = None,
-    ) -> AsyncIterator[dict[str, Any] | RuntimeStreamError]:
+    ) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
         if fallback_payload is not None:
             raise RuntimeCapabilityError(
                 "OpenAI-compatible chat does not use LM Studio native response-ID fallback."
             )
         async with self._new_client() as client:
-            async for event in self._stream_once(
+            async for frame in self._stream_once(
                 client,
                 "/v1/chat/completions",
                 payload,
                 done_marker="[DONE]",
             ):
-                yield event
+                if isinstance(frame, RuntimeStreamError):
+                    yield frame
+                    return
+                for event in _normalize_openai_frame(frame):
+                    yield event
+            yield RuntimeEvent("finished", {})
 
 
 def is_stale_native_response_error(status_code: int, detail: str) -> bool:
