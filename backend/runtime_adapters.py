@@ -1,8 +1,9 @@
-"""Provider adapters for model inventory and runtime management.
+"""Provider adapters for model inventory, management, and normalized chat events.
 
 The Workspace API deliberately keeps its existing response shape. This module
-owns provider-specific discovery and management HTTP details so future runtime
-providers can be added without expanding the FastAPI route handlers.
+owns provider-specific HTTP discovery and stream decoding, then emits a small
+provider-neutral RuntimeEvent contract so Workspace handlers do not need to
+parse native LM Studio frames or OpenAI-compatible choices/delta chunks.
 """
 from __future__ import annotations
 
