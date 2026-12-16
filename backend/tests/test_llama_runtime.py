@@ -29,6 +29,75 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.manager = LlamaCppRuntimeManager(self.temp.name)
 
+    def test_detect_existing_llama_server_on_path(self):
+        executable = Path(self.temp.name) / ("llama-server.exe" if os.name == "nt" else "llama-server")
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        executable.write_bytes(signature + bytes(64))
+        with patch("llama_runtime.shutil.which", return_value=str(executable)):
+            detected = self.manager.detect_existing_binary()
+        self.assertEqual(detected, executable.resolve())
+        self.assertEqual(self.manager.binary_path, executable.resolve())
+        self.assertEqual(self.manager.status()["runtime_source"], "existing")
+
+    def test_huggingface_blob_url_is_normalized_and_other_hosts_are_rejected(self):
+        from llama_runtime import normalize_huggingface_model_url
+        self.assertEqual(
+            normalize_huggingface_model_url(
+                "https://huggingface.co/org/model/blob/main/model-Q4.gguf"
+            ),
+            "https://huggingface.co/org/model/resolve/main/model-Q4.gguf",
+        )
+        with self.assertRaisesRegex(LlamaRuntimeError, "Hugging Face"):
+            normalize_huggingface_model_url("https://example.com/model.gguf")
+
+    def test_download_model_stores_valid_gguf(self):
+        payload = b"GGUF" + (b"\\x00" * 128)
+
+        class Response:
+            status_code = 200
+            headers = {"content-length": str(len(payload))}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def raise_for_status(self): return None
+            def iter_bytes(self, chunk_size): yield payload
+
+        class Client:
+            def __init__(self, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def stream(self, method, url): return Response()
+
+        self.manager.http_client_factory = Client
+        model = self.manager.download_model(
+            "https://huggingface.co/org/model/resolve/main/Qwen-test-Q4_K_M.gguf"
+        )
+        self.assertEqual(model["id"], "Qwen-test-Q4_K_M.gguf")
+        self.assertEqual(
+            (self.manager.models_directory / model["id"]).read_bytes(),
+            payload,
+        )
+
+    def test_download_model_rejects_non_gguf_payload(self):
+        class Response:
+            status_code = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def raise_for_status(self): return None
+            def iter_bytes(self, chunk_size): yield b"not-a-gguf-model"
+
+        class Client:
+            def __init__(self, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def stream(self, method, url): return Response()
+
+        self.manager.http_client_factory = Client
+        with self.assertRaisesRegex(LlamaRuntimeError, "GGUF"):
+            self.manager.download_model(
+                "https://huggingface.co/org/model/resolve/main/model.gguf"
+            )
+
     def test_archive_path_rejects_traversal_and_absolute_names(self):
         root = Path(self.temp.name) / "extract"
         root.mkdir()
