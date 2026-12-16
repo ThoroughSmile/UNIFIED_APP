@@ -209,8 +209,8 @@ class MCPHTTPProbeTests(unittest.TestCase):
         def handler(request):
             payload = json.loads(request.content)
             body = (
-                'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\\n\\n'
-                + f'data: {{"jsonrpc":"2.0","id":{payload["id"]},"result":{{"tools":[{{"name":"read_file"}}]}}}}\\n\\n'
+                'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+                + f'data: {{"jsonrpc":"2.0","id":{payload["id"]},"result":{{"tools":[{{"name":"read_file"}}]}}}}\n\n'
             )
             return httpx.Response(
                 200,
@@ -226,9 +226,11 @@ class MCPHTTPProbeTests(unittest.TestCase):
     def test_unsupported_protocol_with_advertised_legacy_version_uses_legacy_initialize(self):
         methods = []
         def handler(request):
+            if request.method == "DELETE":
+                return httpx.Response(200)
             payload = json.loads(request.content)
             methods.append((payload.get("method"), dict(request.headers)))
-            if payload.get("method") == "tools/list" and "MCP-Protocol-Version" in request.headers:
+            if payload.get("method") == "tools/list" and "Mcp-Method" in request.headers:
                 return httpx.Response(400, json={
                     "jsonrpc": "2.0",
                     "id": payload["id"],
@@ -275,7 +277,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
         def handler(request):
             payload = json.loads(request.content)
             methods.append(payload.get("method"))
-            if payload.get("method") == "tools/list" and "MCP-Protocol-Version" in request.headers:
+            if payload.get("method") == "tools/list" and "Mcp-Method" in request.headers:
                 return httpx.Response(400, text="legacy endpoint expects initialize")
             if payload.get("method") == "initialize":
                 return httpx.Response(200, json={
