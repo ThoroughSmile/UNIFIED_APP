@@ -19,6 +19,7 @@ from llama_runtime import (
     RUNTIME_ASSETS,
     RUNTIME_RELEASE,
     _safe_archive_path,
+    _validate_server_binary,
 )
 
 
@@ -133,6 +134,26 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "--alias", "test.gguf",
             "--jinja",
         ])
+
+    def test_windows_pe_and_linux_elf_binary_signatures_are_recognized(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-runtime-signature-") as folder:
+            root = Path(folder)
+            windows_binary = root / "llama-server.exe"
+            windows_binary.write_bytes(b"MZ" + bytes(64))
+            linux_binary = root / "llama-server"
+            linux_binary.write_bytes(bytes((0x7F, 0x45, 0x4C, 0x46)) + bytes(64))
+
+            _validate_server_binary(windows_binary, system="Windows")
+            _validate_server_binary(linux_binary, system="Linux")
+
+    def test_binary_signature_validation_rejects_invalid_header(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-runtime-signature-") as folder:
+            invalid_binary = Path(folder) / "not-a-server"
+            invalid_binary.write_bytes(b"not executable")
+            with self.assertRaisesRegex(LlamaRuntimeError, "file signature"):
+                _validate_server_binary(invalid_binary, system="Linux")
+            with self.assertRaisesRegex(LlamaRuntimeError, "file signature"):
+                _validate_server_binary(invalid_binary, system="Windows")
 
     def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):
         self.assertIn(("Windows", "x86_64"), RUNTIME_ASSETS)

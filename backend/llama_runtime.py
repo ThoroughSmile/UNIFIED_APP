@@ -185,6 +185,24 @@ def _safe_extract_tar(archive: Path, destination: Path) -> None:
         unresolved = remaining
 
 
+def _validate_server_binary(binary: Path, *, system: str | None = None) -> None:
+    """Check that the extracted llama-server is a regular PE or ELF executable."""
+    current_system = system or platform.system()
+    if binary.is_symlink() or not binary.is_file() or binary.stat().st_size < 4:
+        raise LlamaRuntimeError("The downloaded llama-server path is not a regular executable file.")
+    with binary.open("rb") as executable_file:
+        signature = executable_file.read(4)
+    expected_signature = (
+        b"MZ"
+        if current_system == "Windows"
+        else bytes((0x7F, 0x45, 0x4C, 0x46))
+    )
+    if not signature.startswith(expected_signature):
+        raise LlamaRuntimeError(
+            "The downloaded llama-server executable has an unexpected file signature."
+        )
+
+
 class LlamaCppRuntimeManager:
     """Own runtime installation, GGUF model files, and one llama-server process."""
 
@@ -304,15 +322,7 @@ class LlamaCppRuntimeManager:
                 if not binaries:
                     raise LlamaRuntimeError("The downloaded archive does not contain llama-server.")
                 binary = sorted(binaries, key=lambda item: (len(item.parts), str(item)))[0]
-                if not binary.is_file() or binary.is_symlink():
-                    raise LlamaRuntimeError("The downloaded llama-server path is not a regular executable file.")
-                with binary.open("rb") as executable_file:
-                    signature = executable_file.read(4)
-                expected_signature = b"MZ" if os.name == "nt" else b"\\x7fELF"
-                if not signature.startswith(expected_signature):
-                    raise LlamaRuntimeError(
-                        "The downloaded llama-server executable has an unexpected file signature."
-                    )
+                _validate_server_binary(binary)
                 if os.name != "nt":
                     binary.chmod(binary.stat().st_mode | 0o100)
 
