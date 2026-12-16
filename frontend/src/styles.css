@@ -338,3 +338,94 @@ textarea { line-height: 1.6; resize: vertical; }
   .mcp-form-grid { grid-template-columns: 1fr; }
   .mcp-form-grid .mcp-env-field { grid-column: auto; }
 }
+
+
+/* Simple first-run settings and model management */
+.settings-page {
+  width: min(1080px, 100%);
+  margin: 0 auto;
+  padding: 24px 26px 42px;
+  display: grid;
+  gap: 16px;
+}
+.settings-section .section-heading { align-items: center; }
+.settings-section .section-heading h2 { color: #f0eff7; font-size: 16px; margin: 0 0 6px; font-weight: 600; }
+.settings-section .section-heading p { color: #9695a3; font-size: 11px; line-height: 1.5; margin: 0; }
+.engine-state {
+  flex: 0 0 auto;
+  border: 1px solid #63434a;
+  color: #d1a3a8;
+  background: #2b2024;
+  border-radius: 20px;
+  padding: 5px 10px;
+  font-size: 10px;
+}
+.engine-state.ready {
+  border-color: #376c58;
+  color: #8fc9a8;
+  background: #1d3029;
+}
+.settings-actions, .model-add-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.model-download-form { margin-top: 16px; }
+.model-download-form > label { display: block; color: #aaa9b8; font-size: 10px; font-weight: 600; margin-bottom: 7px; }
+.model-download-row { display: flex; align-items: center; gap: 8px; }
+.model-download-row input { flex: 1; min-width: 0; }
+.settings-model-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 16px;
+}
+.settings-model-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  border: 1px solid #30313b;
+  border-radius: 8px;
+  background: #1a1b23;
+  color: #e7e5ef;
+  padding: 11px 12px;
+}
+.settings-model-item:hover, .settings-model-item.selected {
+  border-color: #776ec0;
+  background: #23232f;
+}
+.settings-model-name { overflow-wrap: anywhere; font-size: 11px; font-weight: 600; }
+.settings-model-size { color: #858594; font-size: 10px; }
+.settings-model-item .model-state { font-size: 9px; white-space: nowrap; }
+.settings-selected-model {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(230px, auto);
+  gap: 18px;
+  align-items: end;
+  border-top: 1px solid #30313b;
+  margin-top: 16px;
+  padding-top: 15px;
+}
+.settings-selected-model > div > strong { display: block; color: #f0eff7; font-size: 12px; margin-bottom: 8px; }
+.settings-model-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.settings-model-controls .load-context { width: 130px; }
+.settings-empty { margin-top: 14px; padding: 22px 12px; }
+@media (max-width: 760px) {
+  .settings-page { padding: 13px 11px 28px; }
+  .model-download-row { align-items: stretch; flex-direction: column; }
+  .model-download-row .button { width: 100%; }
+  .settings-selected-model { grid-template-columns: 1fr; }
+  .settings-model-controls { display: grid; grid-template-columns: 1fr 1fr; }
+  .settings-model-controls .load-context { width: auto; grid-column: 1 / -1; }
+  .settings-model-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .settings-model-item .model-state { grid-column: 1 / -1; }
+}
