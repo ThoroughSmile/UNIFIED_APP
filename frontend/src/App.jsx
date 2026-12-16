@@ -1568,7 +1568,7 @@ export default function App() {
                     </div>
                     <div className="form-field">
                       <label htmlFor="mcp-new-args">Arguments <span className="optional">One argument per line</span></label>
-                      <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="-m\nmy_mcp_server" />
+                      <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="--config path.json" />
                     </div>
                     <div className="form-field">
                       <label htmlFor="mcp-new-cwd">Working directory <span className="optional">Optional</span></label>
@@ -1592,7 +1592,7 @@ export default function App() {
               {mcpMessage && <p className="mcp-status-message">{mcpMessage}</p>}
               {!mcpServers.length ? (
                 <div className="empty-state mcp-empty">
-                  No MCP servers are configured. This panel manages connections and tool approvals for existing server definitions; adding server commands and credentials is not part of this screen yet.
+                  No MCP servers are configured yet. Use “Add a local stdio server” above to create one.
                 </div>
               ) : (
                 <div className="mcp-server-list">
