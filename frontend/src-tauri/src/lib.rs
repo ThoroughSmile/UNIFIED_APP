@@ -55,10 +55,8 @@ fn request_backend_shutdown(token: &str) -> io::Result<()> {
 
     let mut response = [0_u8; 512];
     let read = stream.read(&mut response)?;
-    let status_line = String::from_utf8_lossy(&response[..read])
-        .lines()
-        .next()
-        .unwrap_or_default();
+    let response_text = String::from_utf8_lossy(&response[..read]);
+    let status_line = response_text.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -195,12 +193,11 @@ fn stop_backend(app: &tauri::AppHandle) {
         }
     }
 
-    if !state.exited.load(Ordering::Acquire) {
-        if let Some(child) = child_slot.as_mut() {
+    if let Some(child) = child_slot.take() {
+        if !state.exited.load(Ordering::Acquire) {
             let _ = child.kill();
         }
     }
-    let _ = child_slot.take();
 }
 
 pub fn run() {
