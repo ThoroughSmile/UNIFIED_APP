@@ -57,6 +57,7 @@ from mcp_orchestration import (
     MCPToolOrchestrationError,
     MCPToolOrchestrator,
 )
+from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
 
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
@@ -64,9 +65,10 @@ MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
 LMSTUDIO_MCP_CONFIG_PATH = Path(
     os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
 ).expanduser()
-DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DEFAULT_DATA_DIR = resolve_workspace_data_directory()
+LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MCP_CONFIG_PATH = Path(
-    os.getenv("WORKSPACE_MCP_CONFIG_PATH", str(DEFAULT_DATA_DIR / "mcp_servers.json"))
+    os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
 ).expanduser()
 mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
 mcp_process_supervisor = MCPProcessSupervisor()
@@ -82,7 +84,9 @@ mcp_tool_orchestrator = MCPToolOrchestrator(
     mcp_connection_registry,
     mcp_discovery_service,
 )
-DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
+DATABASE_PATH = Path(
+    os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
+).expanduser()
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
 app = FastAPI(title=APP_NAME, version="0.3.0")
@@ -342,6 +346,12 @@ def initialize_database() -> None:
 
 @app.on_event("startup")
 def on_startup() -> None:
+    migrate_legacy_workspace_data(
+        LEGACY_DATA_DIR,
+        DEFAULT_DATA_DIR,
+        migrate_database=not bool(os.getenv("WORKSPACE_DB_PATH")),
+        migrate_mcp_config=not bool(os.getenv("WORKSPACE_MCP_CONFIG_PATH")),
+    )
     initialize_database()
 
 

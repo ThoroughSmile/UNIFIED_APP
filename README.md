@@ -63,12 +63,14 @@ The default model load context is 10,240 tokens. It can be changed before loadin
 
 ## Local data
 
-Workspace data is stored under data/:
-- workspace.sqlite3 contains saved conversations, test prompts, test results, ratings, and notes.
-- The data/ directory and SQLite database files are excluded from Git.
+Workspace stores its database and app-owned MCP configuration in the current user's application-data directory:
+- Windows: `%LOCALAPPDATA%\\Local AI Workspace`
+- macOS: `~/Library/Application Support/Local AI Workspace`
+- Linux: `$XDG_DATA_HOME/local-ai-workspace`, or `~/.local/share/local-ai-workspace` when `XDG_DATA_HOME` is unset or not absolute.
 
-Existing conversation databases are migrated automatically when the backend starts. Existing conversation history is retained. The configured SQLite database directory must be a real directory, and the database plus its SQLite sidecar paths (`-wal`, `-shm`, and `-journal`) must be regular files; symbolic links at those paths are rejected rather than followed. On POSIX, the default Workspace data directory is restricted to mode `0700`, and the database and sidecar files are set to `0600`; Windows uses the inherited ACLs of the current account.
+On first startup after this change, Workspace copies the existing repo-local `data/workspace.sqlite3` and `data/mcp_servers.json` into the new location when the corresponding destination does not already exist. The database is copied through SQLite's backup API so committed WAL data is included. Existing destination data is never overwritten, explicit `WORKSPACE_DB_PATH` and `WORKSPACE_MCP_CONFIG_PATH` overrides are respected, and the old repo-local files are left in place.
 
+The data directory is restricted to the current user on POSIX systems. The SQLite database and sidecar files must be regular files; symbolic links at those paths are rejected. Windows uses the inherited ACLs of the current account.
 ## Configuration
 
 The backend defaults to http://127.0.0.1:1234. Optional environment variables:
