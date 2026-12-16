@@ -281,3 +281,41 @@ textarea { line-height: 1.6; resize: vertical; }
 }
 .conversation-action:hover { background: #292735; color: #f0eff8; }
 .conversation-action.danger:hover { background: #42272c; color: #ffadb6; }
+
+
+.mcp-page { padding: 18px 24px 34px; max-width: 1180px; margin: 0 auto; width: 100%; }
+.mcp-overview { display: grid; gap: 14px; }
+.mcp-overview .section-heading { align-items: center; }
+.mcp-trust-note { margin: 0; }
+.mcp-status-message { margin: 0; color: #8fc9a8; font-size: 11px; line-height: 1.5; }
+.mcp-empty { padding: 24px; line-height: 1.6; }
+.mcp-server-list { display: grid; gap: 12px; }
+.mcp-server-card { min-width: 0; padding: 14px; border: 1px solid #343541; border-radius: 9px; background: #1a1b23; }
+.mcp-server-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.mcp-server-heading h3 { margin: 0; color: #eceaf4; font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-server-meta { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 6px; color: #858594; font-size: 9px; }
+.mcp-server-meta span + span::before { content: "·"; margin-right: 7px; color: #595966; }
+.mcp-state-pill { flex: 0 0 auto; border: 1px solid #3b3c48; border-radius: 20px; padding: 4px 8px; color: #aaa9b8; font-size: 9px; }
+.mcp-state-pill.connected { border-color: #376c58; color: #8fc9a8; background: #1d3029; }
+.mcp-state-pill.disabled { color: #c49a9f; border-color: #63434a; background: #2b2024; }
+.mcp-server-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+.mcp-server-actions .button { min-width: 94px; }
+.mcp-connected-note, .mcp-limitation { margin: 9px 0 0; color: #89899a; font-size: 10px; line-height: 1.5; }
+.mcp-tools { margin-top: 14px; border-top: 1px solid #30313b; padding-top: 12px; }
+.mcp-tools-heading { margin-bottom: 5px; color: #888798; font-size: 9px; font-weight: 700; letter-spacing: .12em; }
+.mcp-tool-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 11px 2px; border-top: 1px solid #292a34; }
+.mcp-tool-main { min-width: 0; flex: 1; }
+.mcp-tool-main > strong { color: #e0deea; font-size: 11px; overflow-wrap: anywhere; }
+.mcp-tool-main > p { margin: 4px 0 0; color: #9998a7; font-size: 10px; line-height: 1.5; }
+.mcp-approval { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; color: #aaa9b8; font-size: 10px; white-space: nowrap; cursor: pointer; }
+.mcp-approval input { accent-color: #9a8cff; width: 14px; height: 14px; margin: 0; }
+.mcp-tool-schema { margin-top: 6px; color: #89899a; font-size: 9px; }
+.mcp-tool-schema summary { cursor: pointer; }
+.mcp-tool-schema pre { max-height: 180px; overflow: auto; padding: 8px; border-radius: 5px; background: #13141a; color: #aeadbc; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .mcp-page { padding: 12px 11px 24px; }
+  .mcp-server-heading { align-items: flex-start; }
+  .mcp-server-actions .button { flex: 1 1 auto; }
+  .mcp-tool-row { gap: 8px; }
+  .mcp-approval { align-items: flex-start; white-space: normal; }
+}
