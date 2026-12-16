@@ -206,8 +206,11 @@ class MCPConnectionRegistry:
         try:
             config = self.config_service.repository.load()
         except Exception as error:
+            with self._lock:
+                for server_id in list(self._connections):
+                    self._disconnect_locked(server_id, reason="configuration_unavailable")
             raise MCPConnectionRegistryError(
-                "The MCP configuration could not be read; connection status is unavailable."
+                "The MCP configuration could not be read; active sessions were stopped."
             ) from error
         servers = config.get("servers") if isinstance(config, dict) else None
         if not isinstance(servers, list):
