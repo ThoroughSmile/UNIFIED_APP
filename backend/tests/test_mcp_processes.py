@@ -25,12 +25,12 @@ class MCPProcessSupervisorTests(unittest.TestCase):
         return record
 
     def test_starts_stdio_child_exposes_protocol_pipes_and_stops_cleanly(self):
-        script = (
-            "import os, sys; "
-            "print('ready', flush=True); "
-            "print(os.environ['MCP_TEST_SECRET'], file=sys.stderr, flush=True); "
-            "for line in sys.stdin: print('reply:' + line.strip(), flush=True)"
-        )
+        script = """import os, sys
+print('ready', flush=True)
+print(os.environ['MCP_TEST_SECRET'], file=sys.stderr, flush=True)
+for line in sys.stdin:
+    print('reply:' + line.strip(), flush=True)
+"""
         supervisor = MCPProcessSupervisor(max_stderr_lines=4)
         managed = supervisor.start(
             self._server(script),
@@ -103,7 +103,13 @@ class MCPProcessSupervisorTests(unittest.TestCase):
             supervisor.start(self._server("print('duplicate')"))
 
         with self.assertRaisesRegex(MCPProcessError, "Could not start"):
-            supervisor.start(self._server("print('no')", command="not-a-real-mcp-command-xyz"))
+            supervisor.start(
+                self._server(
+                    "print('no')",
+                    id="bad-command",
+                    command="not-a-real-mcp-command-xyz",
+                )
+            )
 
         self.assertTrue(managed.is_running)
 
