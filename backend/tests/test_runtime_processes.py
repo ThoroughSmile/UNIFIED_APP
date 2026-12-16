@@ -1,9 +1,13 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
 
 from runtime_processes import (
     LMStudioRuntimeController,
@@ -179,6 +183,7 @@ class LMStudioRuntimeControllerTests(unittest.TestCase):
 
         daemon_commands = [entry[0][1:3] for entry in self.commands if entry[0][1] == "daemon"]
         self.assertEqual(daemon_commands, [
+            ["daemon", "status"],
             ["daemon", "status"],
             ["daemon", "status"],
             ["daemon", "status"],
