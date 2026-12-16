@@ -246,6 +246,12 @@ export default function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [mcpServers, setMcpServers] = useState([]);
+  const [mcpConnections, setMcpConnections] = useState([]);
+  const [mcpTools, setMcpTools] = useState({});
+  const [mcpBusy, setMcpBusy] = useState("");
+  const [mcpError, setMcpError] = useState("");
+  const [mcpMessage, setMcpMessage] = useState("");
   const chatAbortRef = useRef(null);
   const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
@@ -317,11 +323,118 @@ export default function App() {
     }
   }, []);
 
+  const refreshMcpData = useCallback(async () => {
+    try {
+      const [serverData, connectionData] = await Promise.all([
+        apiJson("/api/mcp/servers"),
+        apiJson("/api/mcp/connections"),
+      ]);
+      setMcpServers(serverData.servers || []);
+      setMcpConnections(connectionData.connections || []);
+      setMcpError("");
+      return { servers: serverData.servers || [], connections: connectionData.connections || [] };
+    } catch (error) {
+      setMcpError("Could not load MCP configuration: " + error.message);
+      return null;
+    }
+  }, []);
+
+  async function inspectMcpServer(serverId) {
+    setMcpBusy(serverId + ":inspect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const data = await apiJson("/api/mcp/servers/" + encodeURIComponent(serverId) + "/test", { method: "POST" });
+      setMcpTools((current) => ({ ...current, [serverId]: data.tools || [] }));
+      setMcpMessage("Discovered " + (data.visible_tools ?? data.tools?.length ?? 0) + " tool(s).");
+    } catch (error) {
+      setMcpError("Discovery failed: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function connectMcpServer(server) {
+    if (server.transport !== "stdio" || !server.enabled) return;
+    setMcpBusy(server.id + ":connect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/connect", { method: "POST" });
+      const data = await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/test", { method: "POST" });
+      setMcpTools((current) => ({ ...current, [server.id]: data.tools || [] }));
+      await refreshMcpData();
+      setMcpMessage(server.name + " connected. Approved tools are available to chat.");
+    } catch (error) {
+      setMcpError("Could not connect to " + server.name + ": " + error.message);
+      await refreshMcpData();
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function disconnectMcpServer(server) {
+    setMcpBusy(server.id + ":disconnect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/connections/" + encodeURIComponent(server.id), { method: "DELETE" });
+      await refreshMcpData();
+      setMcpMessage(server.name + " disconnected.");
+    } catch (error) {
+      setMcpError("Could not disconnect " + server.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function setMcpServerEnabled(server, enabled) {
+    setMcpBusy(server.id + ":enable");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      });
+      await refreshMcpData();
+      setMcpMessage(server.name + (enabled ? " enabled." : " disabled and disconnected."));
+    } catch (error) {
+      setMcpError("Could not update " + server.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function setMcpToolApproval(server, tool, enabled) {
+    setMcpBusy(server.id + ":" + tool.name);
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson(
+        "/api/mcp/servers/" + encodeURIComponent(server.id)
+          + "/tools/" + encodeURIComponent(tool.name) + "/permission",
+        { method: "POST", body: JSON.stringify({ enabled }) },
+      );
+      await refreshMcpData();
+      setMcpMessage(
+        tool.name + (enabled
+          ? " approved. Reconnect the server to make it available to chat."
+          : " approval revoked."),
+      );
+    } catch (error) {
+      setMcpError("Could not update approval for " + tool.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
   useEffect(() => {
     refreshConnection();
     refreshLabData();
     refreshConversations();
-  }, [refreshConnection, refreshLabData, refreshConversations]);
+    refreshMcpData();
+  }, [refreshConnection, refreshLabData, refreshConversations, refreshMcpData]);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -878,12 +991,16 @@ export default function App() {
           <button className={tab === "chat" ? "active" : ""} type="button" onClick={() => setTab("chat")}>
             <span>▤</span> Chat
           </button>
+          <button className={tab === "mcp" ? "active" : ""} type="button" onClick={() => { setTab("mcp"); refreshMcpData(); }}>
+            <span>⌘</span> MCP
+          </button>
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
+          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : tab === "chat" ? "CONVERSATIONS" : "MCP SERVERS"}</span>
           {tab === "lab" && <button type="button" onClick={refreshConnection} title="Refresh models">↻</button>}
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
+          {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh MCP servers">↻</button>}
         </div>
 
         {tab === "lab" ? (
@@ -907,7 +1024,7 @@ export default function App() {
               <p className="sidebar-empty">{connection.connected ? "No models found." : "Model server unavailable."}</p>
             )}
           </div>
-        ) : (
+        ) : tab === "chat" ? (
           <div className="conversation-history">
             <input
               className="conversation-search"
@@ -938,6 +1055,19 @@ export default function App() {
               <p className="sidebar-empty">{conversationSearch.trim() ? "No matching conversations." : "No saved conversations yet."}</p>
             )}
           </div>
+        ) : (
+          <div className="sidebar-model-list">
+            {mcpServers.map((server) => (
+              <button className="sidebar-model" key={server.id} type="button" onClick={() => setTab("mcp")} title={server.name}>
+                <span className="model-dot" />
+                <span className="sidebar-model-text">
+                  <strong>{server.name}</strong>
+                  <small>{server.transport.toUpperCase()} · {server.enabled ? "Enabled" : "Disabled"}</small>
+                </span>
+              </button>
+            ))}
+            {!mcpServers.length && <p className="sidebar-empty">No MCP servers configured.</p>}
+          </div>
         )}
 
         <div className="sidebar-runtime">
@@ -950,13 +1080,13 @@ export default function App() {
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "lab" ? "Model Lab" : "Chat"}</h1>
+            <h1>{tab === "lab" ? "Model Lab" : tab === "chat" ? "Chat" : "MCP Servers"}</h1>
           </div>
           <div className="topbar-right">
             <span className={"connection-pill" + (connection.connected ? " online" : "")}>
               <i />{connection.connected ? "Connected" : "Disconnected"}
             </span>
-            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); }} title="Refresh workspace">↻</button>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh workspace">↻</button>
           </div>
         </header>
 
@@ -1344,6 +1474,129 @@ export default function App() {
                 </div>
               </div>
             </form>
+          </div>
+        ) : (
+          <div className="mcp-page">
+            <section className="panel mcp-overview">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">MODEL CONTEXT PROTOCOL</div>
+                  <h2>MCP servers</h2>
+                  <p>Connect local servers and choose which tools the model is allowed to use in chat.</p>
+                </div>
+                <button className="button secondary" type="button" onClick={refreshMcpData} disabled={Boolean(mcpBusy)}>Refresh</button>
+              </div>
+              <div className="notice mcp-trust-note">
+                <strong>Tool access is explicit, but not per-call.</strong>
+                <span>Approving a tool allows a connected model to invoke it automatically. Local MCP processes run with your operating-system permissions and are not sandboxed. Only approve servers and tools you trust.</span>
+              </div>
+              {mcpError && <div className="notice error"><strong>MCP error</strong><span>{mcpError}</span></div>}
+              {mcpMessage && <p className="mcp-status-message">{mcpMessage}</p>}
+              {!mcpServers.length ? (
+                <div className="empty-state mcp-empty">
+                  No MCP servers are configured. This panel manages connections and tool approvals for existing server definitions; adding server commands and credentials is not part of this screen yet.
+                </div>
+              ) : (
+                <div className="mcp-server-list">
+                  {mcpServers.map((server) => {
+                    const connectionState = mcpConnections.find((item) => item.server_id === server.id);
+                    const connected = connectionState?.connected === true;
+                    const tools = mcpTools[server.id] || [];
+                    const busy = mcpBusy.startsWith(server.id + ":");
+                    return (
+                      <article className="mcp-server-card" key={server.id}>
+                        <div className="mcp-server-heading">
+                          <div>
+                            <h3>{server.name}</h3>
+                            <div className="mcp-server-meta">
+                              <span>{server.transport.toUpperCase()}</span>
+                              <span>{server.transport === "stdio" ? (connected ? "Connected" : "Disconnected") : "HTTP · request-scoped"}</span>
+                              <span>{server.enabled ? "Enabled" : "Disabled"}</span>
+                            </div>
+                          </div>
+                          <span className={"mcp-state-pill" + (connected ? " connected" : server.enabled ? "" : " disabled")}>
+                            {connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
+                          </span>
+                        </div>
+                        <div className="mcp-server-actions">
+                          <button
+                            className="button secondary"
+                            type="button"
+                            onClick={() => inspectMcpServer(server.id)}
+                            disabled={!server.enabled || busy || Boolean(mcpBusy)}
+                          >
+                            {mcpBusy === server.id + ":inspect" ? "Discovering…" : tools.length ? "Refresh tools" : "Discover tools"}
+                          </button>
+                          {server.transport === "stdio" && (
+                            connected ? (
+                              <button className="button secondary" type="button" onClick={() => disconnectMcpServer(server)} disabled={busy || Boolean(mcpBusy)}>
+                                {mcpBusy === server.id + ":disconnect" ? "Disconnecting…" : "Disconnect"}
+                              </button>
+                            ) : (
+                              <button className="button primary" type="button" onClick={() => connectMcpServer(server)} disabled={!server.enabled || busy || Boolean(mcpBusy)}>
+                                {mcpBusy === server.id + ":connect" ? "Connecting…" : "Connect"}
+                              </button>
+                            )
+                          )}
+                          <button
+                            className="button secondary"
+                            type="button"
+                            onClick={() => setMcpServerEnabled(server, !server.enabled)}
+                            disabled={busy || Boolean(mcpBusy)}
+                          >
+                            {server.enabled ? "Disable server" : "Enable server"}
+                          </button>
+                        </div>
+                        {server.transport === "http" && (
+                          <p className="mcp-limitation">HTTP discovery is available. Model-side HTTP tool execution is not implemented yet.</p>
+                        )}
+                        {connected && (
+                          <p className="mcp-connected-note">
+                            {connectionState.tool_count} tool(s) discovered · protocol {connectionState.protocol_version || "negotiated"}
+                          </p>
+                        )}
+                        {tools.length > 0 && (
+                          <div className="mcp-tools">
+                            <div className="mcp-tools-heading">DISCOVERED TOOLS · {tools.length}</div>
+                            {tools.map((tool) => {
+                              const approved = (server.allowed_tools || []).includes(tool.name);
+                              const canApprove = server.transport === "stdio" && server.enabled;
+                              return (
+                                <div className="mcp-tool-row" key={tool.name}>
+                                  <div className="mcp-tool-main">
+                                    <strong>{tool.name}</strong>
+                                    {tool.description && <p>{tool.description}</p>}
+                                    {tool.inputSchema && (
+                                      <details className="mcp-tool-schema">
+                                        <summary>Input schema</summary>
+                                        <pre>{JSON.stringify(tool.inputSchema, null, 2)}</pre>
+                                      </details>
+                                    )}
+                                  </div>
+                                  <label className="mcp-approval">
+                                    <input
+                                      type="checkbox"
+                                      checked={approved}
+                                      disabled={!canApprove || Boolean(mcpBusy)}
+                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                      aria-label={(approved ? "Revoke approval for " : "Approve ") + tool.name}
+                                    />
+                                    <span>{approved ? "Approved" : "Not approved"}</span>
+                                  </label>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {server.transport === "stdio" && !tools.length && (
+                          <p className="mcp-limitation">Discover tools to review and approve them. The model can use approved tools only while this server is connected.</p>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </main>
