@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -31,10 +32,10 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
     def test_detects_python_server_and_uses_local_virtual_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            scripts = root / ".venv" / "Scripts"
+            scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
             scripts.mkdir(parents=True)
-            python = scripts / "python.exe"
-            python.write_bytes(b"MZ")
+            python = scripts / ("python.exe" if os.name == "nt" else "python")
+            python.write_bytes(b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46)))
             server = root / "server.py"
             server.write_text("pass", encoding="utf-8")
             result = discover_mcp_server_directory(str(root))
