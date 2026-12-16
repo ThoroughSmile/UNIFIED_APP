@@ -350,21 +350,21 @@ class MCPConnectionRegistry:
             raise MCPConnectionRegistryError(
                 "The MCP server or its permissions changed during tool execution; discard the result."
             )
-            if not isinstance(result, dict):
-                raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
-            safe_result = _redact_value(result, _secret_values(credentials))
-            try:
-                encoded_result = json.dumps(
-                    safe_result,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            except (TypeError, ValueError) as error:
-                raise MCPConnectionRegistryError("The MCP tool returned a non-JSON result.") from error
-            if len(encoded_result) > MAX_TOOL_RESULT_BYTES:
-                raise MCPConnectionRegistryError("MCP tool results exceed the 512 KiB safety limit.")
-            return {"server_id": server_id, "tool": tool_name, "result": safe_result}
+        if not isinstance(result, dict):
+            raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
+        safe_result = _redact_value(result, _secret_values(credentials))
+        try:
+            encoded_result = json.dumps(
+                safe_result,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise MCPConnectionRegistryError("The MCP tool returned a non-JSON result.") from error
+        if len(encoded_result) > MAX_TOOL_RESULT_BYTES:
+            raise MCPConnectionRegistryError("MCP tool results exceed the 512 KiB safety limit.")
+        return {"server_id": server_id, "tool": tool_name, "result": safe_result}
 
     def disconnect_all(self) -> dict[str, bool]:
         """Release every retained process during application shutdown."""
