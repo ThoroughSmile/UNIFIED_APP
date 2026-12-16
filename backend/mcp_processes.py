@@ -391,13 +391,19 @@ class MCPProcessSupervisor:
         terminate_timeout: float = 1.0,
     ) -> int | None:
         with self._lock:
-            managed = self._processes.pop(server_id, None)
-        if managed is None:
-            return None
-        return managed.stop(
-            graceful_timeout=graceful_timeout,
-            terminate_timeout=terminate_timeout,
-        )
+            managed = self._processes.get(server_id)
+            if managed is None:
+                return None
+            # Retain the child in the registry if stopping raises so a later
+            # cleanup attempt can retry it. Keep the lock through stop to
+            # prevent a concurrent start from racing this process shutdown.
+            result = managed.stop(
+                graceful_timeout=graceful_timeout,
+                terminate_timeout=terminate_timeout,
+            )
+            if self._processes.get(server_id) is managed:
+                self._processes.pop(server_id, None)
+            return result
 
     def stop_all(
         self,
