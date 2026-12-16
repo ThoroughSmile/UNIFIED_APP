@@ -488,6 +488,7 @@ class MCPStdioProbe:
                     # reinterpreted as a legacy initialize handshake.
                     protocol_version = self._select_modern_error_version(error.data)
                     protocol_era = "modern"
+                    modern_capabilities = {"tools": {}}
                 else:
                     protocol_version = self._discover_legacy(managed, reader, deadline)
             except MCPRequestTimeout:
