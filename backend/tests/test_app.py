@@ -1184,6 +1184,41 @@ class MCPConnectionApiTests(unittest.TestCase):
             "arguments": {"query": "sample"},
         }])
 
+
+    def test_http_tool_call_route_dispatches_to_request_scoped_probe(self):
+        server = self.config_service.create_server({
+            "name": "Remote HTTP fixture",
+            "transport": "http",
+            "url": "http://127.0.0.1:8765/mcp",
+            "allowed_tools": ["remote_lookup"],
+        })
+        calls = []
+
+        def load_server(server_id):
+            self.assertEqual(server_id, server["id"])
+            return server
+
+        def call_tool(server_id, tool_name, arguments):
+            calls.append((server_id, tool_name, arguments))
+            return {"server_id": server_id, "tool": tool_name, "result": {"ok": True}}
+
+        discovery = SimpleNamespace(
+            config_service=self.config_service,
+            _load_server=load_server,
+            call_tool=call_tool,
+        )
+        with patch.object(workspace_module, "mcp_discovery_service", discovery):
+            response = self.client.post(
+                f"/api/mcp/servers/{server['id']}/tools/remote_lookup/call",
+                json={"arguments": {"query": "sample"}},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(calls, [
+            (server["id"], "remote_lookup", {"query": "sample"}),
+        ])
+        self.assertEqual(self.registry.tool_calls, [])
+
     def test_server_updates_and_deletes_disconnect_retained_sessions(self):
         server = self._create_server()
 
