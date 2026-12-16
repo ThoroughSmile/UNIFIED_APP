@@ -70,7 +70,6 @@ class WorkspaceDataPathTests(unittest.TestCase):
 
             source_database = legacy / "workspace.sqlite3"
             connection = sqlite3.connect(source_database)
-            self.addCleanup(connection.close)
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("CREATE TABLE saved_items (value TEXT NOT NULL)")
             connection.execute("INSERT INTO saved_items VALUES ('committed WAL value')")
@@ -81,15 +80,19 @@ class WorkspaceDataPathTests(unittest.TestCase):
             source_config.write_text('{"schema_version":1,"servers":[]}\n', encoding="utf-8")
 
             migrated = migrate_legacy_workspace_data(legacy, target)
+            connection.close()
 
             self.assertEqual(
                 migrated,
                 ["workspace.sqlite3", "mcp_servers.json"],
             )
-            with sqlite3.connect(target / "workspace.sqlite3") as migrated_connection:
+            migrated_connection = sqlite3.connect(target / "workspace.sqlite3")
+            try:
                 value = migrated_connection.execute(
                     "SELECT value FROM saved_items"
                 ).fetchone()[0]
+            finally:
+                migrated_connection.close()
             self.assertEqual(value, "committed WAL value")
             self.assertEqual(
                 (target / "mcp_servers.json").read_text(encoding="utf-8"),
@@ -113,13 +116,15 @@ class WorkspaceDataPathTests(unittest.TestCase):
             legacy.mkdir()
             target.mkdir()
 
-            with sqlite3.connect(legacy / "workspace.sqlite3") as connection:
-                connection.execute("CREATE TABLE legacy_value (value TEXT)")
-                connection.execute("INSERT INTO legacy_value VALUES ('old')")
+            legacy_connection = sqlite3.connect(legacy / "workspace.sqlite3")
+            legacy_connection.execute("CREATE TABLE legacy_value (value TEXT)")
+            legacy_connection.execute("INSERT INTO legacy_value VALUES ('old')")
+            legacy_connection.close()
 
-            with sqlite3.connect(target / "workspace.sqlite3") as connection:
-                connection.execute("CREATE TABLE current_value (value TEXT)")
-                connection.execute("INSERT INTO current_value VALUES ('keep')")
+            current_connection = sqlite3.connect(target / "workspace.sqlite3")
+            current_connection.execute("CREATE TABLE current_value (value TEXT)")
+            current_connection.execute("INSERT INTO current_value VALUES ('keep')")
+            current_connection.close()
 
             (legacy / "mcp_servers.json").write_text('{"servers":[]}\n', encoding="utf-8")
             (target / "mcp_servers.json").write_text('{"servers":[{"id":"current"}]}\n', encoding="utf-8")
@@ -127,11 +132,16 @@ class WorkspaceDataPathTests(unittest.TestCase):
             migrated = migrate_legacy_workspace_data(legacy, target)
 
             self.assertEqual(migrated, [])
-            with sqlite3.connect(target / "workspace.sqlite3") as connection:
+            verification_connection = sqlite3.connect(target / "workspace.sqlite3")
+            try:
                 self.assertEqual(
-                    connection.execute("SELECT value FROM current_value").fetchone()[0],
+                    verification_connection.execute(
+                        "SELECT value FROM current_value"
+                    ).fetchone()[0],
                     "keep",
                 )
+            finally:
+                verification_connection.close()
             self.assertIn('"current"', (target / "mcp_servers.json").read_text(encoding="utf-8"))
 
     def test_explicit_path_overrides_skip_their_legacy_migrations(self):
