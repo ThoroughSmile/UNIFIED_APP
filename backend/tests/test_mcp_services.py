@@ -182,6 +182,31 @@ class MCPServerValidatorTests(unittest.TestCase):
             })
 
 
+    def test_disabled_tool_names_are_validated_and_normalized(self):
+        record = MCPServerValidator.normalize({
+            "name": "Local MCP",
+            "command": "node",
+            "disabled_tools": ["delete_file", "write_file"],
+        })
+        self.assertEqual(record["disabled_tools"], ["delete_file", "write_file"])
+
+        for invalid in (
+            None,
+            "delete_file",
+            [""],
+            [" padded "],
+            ["duplicate", "duplicate"],
+            [42],
+            ["x" * 161],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(MCPConfigError):
+                MCPServerValidator.normalize({
+                    "name": "Invalid Policy",
+                    "command": "node",
+                    "disabled_tools": invalid,
+                })
+
+
 class MCPConfigRepositoryTests(unittest.TestCase):
     def test_load_missing_file_returns_empty_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -263,6 +288,25 @@ class MCPConfigRepositoryTests(unittest.TestCase):
 
 
 class MCPConfigServiceTests(unittest.TestCase):
+    def test_tool_deny_list_persists_and_is_returned_as_public_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = MCPConfigRepository(Path(directory) / "servers.json")
+            service = MCPConfigService(repository, MemoryCredentialStore())
+            created = service.create_server({
+                "name": "Local Tools",
+                "transport": "stdio",
+                "command": "node",
+                "disabled_tools": ["delete_file"],
+            })
+
+            self.assertEqual(created["disabled_tools"], ["delete_file"])
+            stored = repository.load()["servers"][0]
+            self.assertEqual(stored["disabled_tools"], ["delete_file"])
+
+            updated = service.update_server(created["id"], {"enabled": False})
+            self.assertFalse(updated["enabled"])
+            self.assertEqual(updated["disabled_tools"], ["delete_file"])
+
     def test_crud_preserves_secrets_on_partial_update_and_redacts_api_records(self):
         with tempfile.TemporaryDirectory() as directory:
             service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"), MemoryCredentialStore())
