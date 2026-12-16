@@ -1346,7 +1346,12 @@ async def stream_chat_events_with_mcp_tools(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
                 executed_calls += 1
-                result = orchestrator.execute(catalog, function_name, arguments)
+                result = await asyncio.to_thread(
+                    orchestrator.execute,
+                    catalog,
+                    function_name,
+                    arguments,
+                )
                 tool_content = orchestrator.result_for_model(result)
                 yield RuntimeEvent("tool_succeeded", {
                     **call_data,
