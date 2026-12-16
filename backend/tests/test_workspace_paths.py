@@ -119,11 +119,13 @@ class WorkspaceDataPathTests(unittest.TestCase):
             legacy_connection = sqlite3.connect(legacy / "workspace.sqlite3")
             legacy_connection.execute("CREATE TABLE legacy_value (value TEXT)")
             legacy_connection.execute("INSERT INTO legacy_value VALUES ('old')")
+            legacy_connection.commit()
             legacy_connection.close()
 
             current_connection = sqlite3.connect(target / "workspace.sqlite3")
             current_connection.execute("CREATE TABLE current_value (value TEXT)")
             current_connection.execute("INSERT INTO current_value VALUES ('keep')")
+            current_connection.commit()
             current_connection.close()
 
             (legacy / "mcp_servers.json").write_text('{"servers":[]}\n', encoding="utf-8")
