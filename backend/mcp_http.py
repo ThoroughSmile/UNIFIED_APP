@@ -306,6 +306,7 @@ class _PinnedHTTPConnection:
         *,
         headers: Mapping[str, str],
         content: bytes | None = None,
+        deadline: float | None = None,
     ) -> httpx.Response:
         candidates = (
             [self._selected_index]
@@ -323,11 +324,25 @@ class _PinnedHTTPConnection:
 
             request_headers = dict(headers)
             request_headers["Host"] = destination.host_header
+            request_timeout = self.timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if new_client:
+                        client.close()
+                    raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
+                request_timeout = httpx.Timeout(
+                    connect=min(self.timeout.connect, remaining),
+                    read=min(self.timeout.read, remaining),
+                    write=min(self.timeout.write, remaining),
+                    pool=min(self.timeout.pool, remaining),
+                )
             request = client.build_request(
                 method,
                 destination.url,
                 headers=request_headers,
                 content=content,
+                timeout=request_timeout,
             )
             if destination.sni_hostname:
                 request.extensions["sni_hostname"] = destination.sni_hostname
@@ -483,6 +498,9 @@ class MCPHTTPProbe:
         return None
 
     def _read_response(self, response: httpx.Response, deadline: float | None = None) -> bytes:
+        content_encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+        if content_encoding not in {"", "identity"}:
+            raise MCPHTTPProbeError("The remote MCP returned a compressed body; identity encoding is required.")
         content_length = response.headers.get("Content-Length")
         if content_length:
             try:
@@ -496,9 +514,9 @@ class MCPHTTPProbe:
             for chunk in response.iter_bytes():
                 if deadline is not None and time.monotonic() >= deadline:
                     raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
-                body.extend(chunk)
-                if len(body) > MAX_RESPONSE_BYTES:
+                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
                     raise MCPHTTPProbeError("The remote MCP response exceeded the 2 MiB safety limit.")
+                body.extend(chunk)
         except httpx.HTTPError as error:
             raise MCPHTTPProbeError(
                 f"The remote MCP response stream failed ({type(error).__name__})."
@@ -529,6 +547,7 @@ class MCPHTTPProbe:
         headers.update(
             {
                 "Accept": "application/json, text/event-stream",
+                "Accept-Encoding": "identity",
                 "Content-Type": "application/json",
                 "User-Agent": f"{CLIENT_NAME}/{CLIENT_VERSION}",
             }
@@ -538,7 +557,12 @@ class MCPHTTPProbe:
         if modern:
             headers["Mcp-Method"] = str(message.get("method", ""))
 
-        response = connection.send("POST", headers=headers, content=encoded)
+        response = connection.send(
+            "POST",
+            headers=headers,
+            content=encoded,
+            deadline=deadline,
+        )
         try:
             status = response.status_code
             response_headers = dict(response.headers)
@@ -888,7 +912,11 @@ class MCPHTTPProbe:
         if protocol_version != "2025-03-26":
             headers["MCP-Protocol-Version"] = protocol_version
         try:
-            response = connection.send("DELETE", headers=headers)
+            response = connection.send(
+                "DELETE",
+                headers=headers,
+                deadline=time.monotonic() + 2.0,
+            )
             response.close()
         except (MCPHTTPProbeError, httpx.HTTPError):
             # Session deletion is best-effort; a server may not implement DELETE.
