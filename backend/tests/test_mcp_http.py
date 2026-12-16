@@ -185,11 +185,12 @@ class MCPHTTPProbeTests(unittest.TestCase):
             if cursor:
                 return httpx.Response(200, json={
                     "jsonrpc": "2.0", "id": payload["id"],
-                    "result": {"tools": [{"name": "second_tool"}]},
+                    "result": {"resultType": "complete", "tools": [{"name": "second_tool"}]},
                 })
             return httpx.Response(200, json={
                 "jsonrpc": "2.0", "id": payload["id"],
                 "result": {
+                    "resultType": "complete",
                     "tools": [{"name": "read_file"}, {"name": "delete_file"}],
                     "nextCursor": "next",
                 },
@@ -211,7 +212,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
             payload = json.loads(request.content)
             body = (
                 'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
-                + f'data: {{"jsonrpc":"2.0","id":{payload["id"]},"result":{{"tools":[{{"name":"read_file"}}]}}}}\n\n'
+                + f'data: {{"jsonrpc":"2.0","id":{payload["id"]},"result":{{"resultType":"complete","tools":[{{"name":"read_file"}}]}}}}\n\n'
             )
             return httpx.Response(
                 200,
