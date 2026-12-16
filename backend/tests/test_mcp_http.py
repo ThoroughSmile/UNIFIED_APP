@@ -14,6 +14,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from mcp_policy import MCPToolPolicyError
 from mcp_http import (
     LATEST_PROTOCOL_VERSION,
     MCPDestinationPolicy,
@@ -356,6 +357,206 @@ class MCPHTTPProbeTests(unittest.TestCase):
         with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("127.0.0.1")):
             probe.discover_tools(server["id"])
         self.assertEqual(observed[0], ("127.0.0.1", "localhost:8443", "localhost"))
+
+
+    def test_modern_tool_call_uses_current_approval_and_required_http_headers(self):
+        observed = []
+        def handler(request):
+            payload = json.loads(request.content)
+            method = payload.get("method")
+            observed.append((request, payload))
+            if method == "tools/list":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{
+                            "name": "lookup",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "region": {"type": "string", "x-mcp-header": "Region"},
+                                    "query": {"type": "string"},
+                                },
+                                "required": ["region", "query"],
+                            },
+                        }],
+                    },
+                })
+            if method == "tools/call":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "content": [{"type": "text", "text": "lookup complete"}],
+                        "isError": False,
+                    },
+                })
+            return httpx.Response(404)
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["lookup"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            result = probe.call_tool(
+                server["id"],
+                "lookup",
+                {"region": "us-west1", "query": "test"},
+            )
+
+        self.assertEqual(result["tool"], "lookup")
+        self.assertEqual(result["result"]["content"][0]["text"], "lookup complete")
+        self.assertEqual(len(observed), 2)
+        call_request, call_payload = observed[1]
+        self.assertEqual(call_payload["method"], "tools/call")
+        self.assertEqual(call_payload["params"]["name"], "lookup")
+        self.assertEqual(call_payload["params"]["arguments"]["region"], "us-west1")
+        self.assertEqual(call_request.headers["MCP-Protocol-Version"], LATEST_PROTOCOL_VERSION)
+        self.assertEqual(call_request.headers["Mcp-Method"], "tools/call")
+        self.assertEqual(call_request.headers["Mcp-Name"], "lookup")
+        self.assertEqual(call_request.headers["Mcp-Param-Region"], "us-west1")
+
+    def test_modern_tool_call_base64_encodes_non_ascii_parameter_header_values(self):
+        observed = []
+        def handler(request):
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/list":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0", "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{
+                            "name": "lookup",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "region": {"type": "string", "x-mcp-header": "Region"},
+                                },
+                            },
+                        }],
+                    },
+                })
+            observed.append(request.headers.get("Mcp-Param-Region"))
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0", "id": payload["id"],
+                "result": {"resultType": "complete", "content": []},
+            })
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["lookup"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            probe.call_tool(server["id"], "lookup", {"region": "Québec"})
+
+        self.assertTrue(observed[0].startswith("=?base64?"))
+        encoded = observed[0][len("=?base64?"):-2]
+        import base64
+        self.assertEqual(base64.b64decode(encoded).decode("utf-8"), "Québec")
+
+    def test_modern_tool_call_fails_closed_without_explicit_approval(self):
+        calls = []
+        def handler(request):
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/call":
+                calls.append(payload)
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0", "id": payload["id"],
+                "result": {
+                    "resultType": "complete",
+                    "tools": [{"name": "lookup"}],
+                },
+            })
+
+        _, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            with self.assertRaises(MCPToolPolicyError):
+                probe.call_tool(server["id"], "lookup", {})
+
+        self.assertEqual(calls, [])
+
+    def test_legacy_tool_call_uses_and_deletes_request_scoped_session(self):
+        observed_methods = []
+        observed_call_headers = []
+        def handler(request):
+            if request.method == "DELETE":
+                observed_methods.append("delete")
+                return httpx.Response(200)
+            payload = json.loads(request.content)
+            method = payload.get("method")
+            observed_methods.append(method)
+            if method == "tools/list" and "Mcp-Method" in request.headers:
+                return httpx.Response(400, text="legacy endpoint expects initialize")
+            if method == "initialize":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"protocolVersion": "2025-11-25"},
+                }, headers={"Mcp-Session-Id": "fixture-session"})
+            if method == "notifications/initialized":
+                return httpx.Response(202)
+            if method == "tools/list":
+                self.assertEqual(request.headers.get("Mcp-Session-Id"), "fixture-session")
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": "remote_echo"}]},
+                })
+            if method == "tools/call":
+                observed_call_headers.append(request.headers.get("Mcp-Session-Id"))
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": "legacy result"}]},
+                })
+            return httpx.Response(404)
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["remote_echo"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            result = probe.call_tool(server["id"], "remote_echo", {"message": "hello"})
+
+        self.assertEqual(result["result"]["content"][0]["text"], "legacy result")
+        self.assertEqual(observed_call_headers, ["fixture-session"])
+        self.assertEqual(observed_methods[-1], "delete")
+
+    def test_remote_tool_arguments_are_bounded_before_network_access(self):
+        _, probe, server = self._fixture(
+            "https://mcp.example.test/mcp",
+            lambda _request: self.fail("The network must not be reached."),
+        )
+        with self.assertRaisesRegex(MCPHTTPProbeError, "256 KiB"):
+            probe.call_tool(server["id"], "lookup", {"value": "x" * (256 * 1024)})
+
+    def test_invalid_http_parameter_header_schema_hides_only_that_tool(self):
+        def handler(request):
+            payload = json.loads(request.content)
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0", "id": payload["id"],
+                "result": {
+                    "resultType": "complete",
+                    "tools": [
+                        {
+                            "name": "invalid",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "values": {
+                                        "type": "array",
+                                        "items": {"type": "string", "x-mcp-header": "Value"},
+                                    },
+                                },
+                            },
+                        },
+                        {"name": "valid"},
+                    ],
+                },
+            })
+
+        _, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            result = probe.discover_tools(server["id"])
+
+        self.assertEqual([tool["name"] for tool in result.tools], ["valid"])
 
 
 if __name__ == "__main__":
