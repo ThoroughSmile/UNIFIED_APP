@@ -52,6 +52,11 @@ from mcp_stdio import (
 )
 from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
 from mcp_policy import MCPToolPolicyError
+from mcp_orchestration import (
+    MCPToolCatalog,
+    MCPToolOrchestrationError,
+    MCPToolOrchestrator,
+)
 
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
@@ -71,6 +76,11 @@ mcp_discovery_service = MCPDiscoveryService(
     mcp_config_service,
     mcp_stdio_probe,
     MCPHTTPProbe(mcp_config_service),
+)
+mcp_tool_orchestrator = MCPToolOrchestrator(
+    mcp_config_service,
+    mcp_connection_registry,
+    mcp_discovery_service,
 )
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
@@ -1221,13 +1231,208 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
     return {"success": True}
 
 
+MAX_MCP_TOOL_CALLS_PER_TURN = 8
+MAX_MCP_TOOL_ROUNDS = 3
+
+
+async def stream_chat_events_with_mcp_tools(
+    runtime_adapter: Any,
+    body: dict[str, Any],
+    fallback_payload: dict[str, Any] | None,
+    catalog: MCPToolCatalog,
+    orchestrator: MCPToolOrchestrator,
+):
+    """Run bounded model -> approved MCP tool -> model rounds.
+
+    Tool calls are executed sequentially. The registry rechecks the live server
+    configuration and per-tool approval for every invocation.
+    """
+    if runtime_adapter.api_mode != "openai_compatible" or not catalog.definitions:
+        async for event in runtime_adapter.stream_chat(
+            body,
+            fallback_payload=fallback_payload,
+        ):
+            yield event
+        return
+
+    messages = [dict(message) for message in body.get("messages", [])]
+    executed_calls = 0
+
+    for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
+        request_body = dict(body)
+        request_body["messages"] = messages
+        if tool_round < MAX_MCP_TOOL_ROUNDS:
+            request_body["tools"] = catalog.definitions
+            request_body["tool_choice"] = "auto"
+        else:
+            request_body.pop("tools", None)
+            request_body.pop("tool_choice", None)
+
+        requested_calls: list[dict[str, Any]] = []
+        round_text = ""
+        async for event in runtime_adapter.stream_chat(request_body):
+            if isinstance(event, RuntimeStreamError):
+                yield event
+                return
+            if not isinstance(event, RuntimeEvent):
+                continue
+            if event.kind == "tool_call_requested":
+                requested_calls.append(event.data)
+                continue
+            if event.kind == "tool_call_rejected":
+                data = event.data
+                yield RuntimeEvent("tool_failed", {
+                    "call_id": str(data.get("id") or ""),
+                    "tool": str(data.get("name") or "Unknown MCP tool"),
+                    "reason": str(data.get("reason") or "The model returned an invalid tool call."),
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+                continue
+            if event.kind == "text_delta":
+                fragment = event.data.get("content", "")
+                if isinstance(fragment, str):
+                    round_text += fragment
+            yield event
+
+        if not requested_calls:
+            return
+
+        if tool_round >= MAX_MCP_TOOL_ROUNDS:
+            for index, call in enumerate(requested_calls):
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = f"mcp-call-{tool_round}-{index}"
+                name = call.get("name")
+                yield RuntimeEvent("tool_started", {
+                    "call_id": call_id,
+                    "tool": name if isinstance(name, str) else "Unknown MCP tool",
+                    "arguments": call.get("arguments", {}),
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+                yield RuntimeEvent("tool_failed", {
+                    "call_id": call_id,
+                    "tool": name if isinstance(name, str) else "Unknown MCP tool",
+                    "reason": "The maximum MCP tool-call rounds were reached; this additional call was not executed.",
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+            return
+
+        assistant_tool_calls: list[dict[str, Any]] = []
+        tool_messages: list[dict[str, Any]] = []
+        for index, call in enumerate(requested_calls):
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                call_id = f"mcp-call-{tool_round}-{index}"
+            function_name = call.get("name")
+            if not isinstance(function_name, str) or not function_name:
+                function_name = "unknown_mcp_tool"
+            arguments = call.get("arguments")
+            if not isinstance(arguments, dict):
+                arguments = {}
+
+            target = catalog.targets.get(function_name)
+            display_name = target.display_name if target is not None else function_name
+            call_data = {
+                "call_id": call_id,
+                "tool": display_name,
+                "arguments": arguments,
+                "provider_info": {"source": "workspace_mcp"},
+            }
+            yield RuntimeEvent("tool_started", call_data)
+
+            try:
+                if executed_calls >= MAX_MCP_TOOL_CALLS_PER_TURN:
+                    raise MCPToolOrchestrationError(
+                        f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
+                    )
+                executed_calls += 1
+                result = orchestrator.execute(catalog, function_name, arguments)
+                tool_content = orchestrator.result_for_model(result)
+                yield RuntimeEvent("tool_succeeded", {
+                    **call_data,
+                    "output": tool_content[:12_000],
+                })
+            except (
+                MCPToolOrchestrationError,
+                MCPToolPolicyError,
+                MCPConnectionRegistryError,
+                MCPStdioProbeError,
+                CredentialStoreError,
+            ) as error:
+                reason = str(error)[:600]
+                tool_content = json.dumps({"error": reason}, ensure_ascii=False)
+                yield RuntimeEvent("tool_failed", {
+                    **call_data,
+                    "reason": reason,
+                })
+            except Exception:
+                reason = "The MCP tool execution failed; its result was discarded."
+                tool_content = json.dumps({"error": reason})
+                yield RuntimeEvent("tool_failed", {
+                    **call_data,
+                    "reason": reason,
+                })
+
+            try:
+                encoded_arguments = json.dumps(
+                    arguments,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                encoded_arguments = "{}"
+            assistant_tool_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "arguments": encoded_arguments,
+                },
+            })
+            tool_messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_content,
+            })
+
+        if not assistant_tool_calls:
+            return
+        messages.append({
+            "role": "assistant",
+            "content": round_text or None,
+            "tool_calls": assistant_tool_calls,
+        })
+        messages.extend(tool_messages)
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
         raise HTTPException(status_code=503, detail="The model server is not connected.")
+
+    mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+    if (
+        mcp_connection_registry.config_service is mcp_config_service
+        and mcp_discovery_service.config_service is mcp_config_service
+    ):
+        try:
+            mcp_tool_catalog = mcp_tool_orchestrator.build_catalog()
+        except MCPToolOrchestrationError:
+            # Chat remains available when MCP configuration is unavailable;
+            # in that case no MCP functions are sent to the model.
+            mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+
+    effective_api_mode = snapshot["api_mode"]
+    if mcp_tool_catalog.definitions and effective_api_mode == "lm_studio_native":
+        # The native Responses-style endpoint cannot accept Workspace-owned
+        # function schemas. Use the same runtime's OpenAI-compatible chat route
+        # for this turn only, leaving ordinary native chats unchanged.
+        effective_api_mode = "openai_compatible"
+
     runtime_adapter = create_runtime_adapter(
-        snapshot["api_mode"],
+        effective_api_mode,
         MODEL_SERVER_URL,
         model_server_headers(),
         timeout=HTTP_TIMEOUT,
@@ -1238,16 +1443,17 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         first_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
-        usage = {}
+        usage: dict[str, Any] = {}
         response_text = ""
         reasoning_text = ""
-        tool_calls: list[dict] = []
+        tool_calls: list[dict[str, Any]] = []
         error_message = None
         native_response_id = None
         integration_ids = snapshot.get("integrations") or []
 
         fallback_payload = None
-        if snapshot["api_mode"] == "lm_studio_native":
+        chat_messages = [message.model_dump() for message in request.messages]
+        if effective_api_mode == "lm_studio_native":
             state = get_native_chat_state(request.conversation_id)
             continuing = bool(state["response_id"] and state["model_id"] == request.model)
             start_index = state["message_count"] if continuing else 0
@@ -1268,15 +1474,18 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         else:
             body = {
                 "model": request.model,
-                "messages": [message.model_dump() for message in request.messages],
+                "messages": chat_messages,
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
 
         try:
-            async for event in runtime_adapter.stream_chat(
+            async for event in stream_chat_events_with_mcp_tools(
+                runtime_adapter,
                 body,
-                fallback_payload=fallback_payload,
+                fallback_payload,
+                mcp_tool_catalog,
+                mcp_tool_orchestrator,
             ):
                 if isinstance(event, RuntimeStreamError):
                     error_message = event.message
@@ -1307,17 +1516,36 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         response_text += fragment
                         yield make_event({"type": "delta", "content": fragment})
                 elif event.kind == "usage":
-                    usage = data
-                elif event.kind in {"tool_started", "tool_arguments", "tool_succeeded", "tool_failed"}:
+                    for key, value in data.items():
+                        if (
+                            key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                            and isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                        ):
+                            usage[key] = usage.get(key, 0) + value
+                        else:
+                            usage[key] = value
+                elif event.kind in {
+                    "tool_started",
+                    "tool_arguments",
+                    "tool_succeeded",
+                    "tool_failed",
+                }:
                     if first_generated_at is None:
                         first_generated_at = perf_counter()
                     tool_name = data.get("tool") or "Unknown tool"
                     provider_info = data.get("provider_info")
                     if not isinstance(provider_info, dict):
                         provider_info = {}
+                    call_id_value = data.get("call_id")
+                    call_id = (
+                        call_id_value
+                        if isinstance(call_id_value, str) and call_id_value
+                        else str(len(tool_calls))
+                    )
                     if event.kind == "tool_started":
                         call = {
-                            "call_id": str(len(tool_calls)),
+                            "call_id": call_id,
                             "tool": tool_name,
                             "provider_info": provider_info,
                             "status": "running",
@@ -1325,12 +1553,15 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         tool_calls.append(call)
                     else:
                         call = next(
-                            (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
+                            (
+                                item for item in reversed(tool_calls)
+                                if item["call_id"] == call_id and item["status"] == "running"
+                            ),
                             None,
                         )
                         if call is None:
                             call = {
-                                "call_id": str(len(tool_calls)),
+                                "call_id": call_id,
                                 "tool": tool_name,
                                 "provider_info": provider_info,
                                 "status": "running",
@@ -1340,7 +1571,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         call["arguments"] = data.get("arguments")
                     elif event.kind == "tool_succeeded":
                         call["arguments"] = data.get("arguments", call.get("arguments"))
-                        call["output"] = str(data.get("output", ""))[:12000]
+                        call["output"] = str(data.get("output", ""))[:12_000]
                         call["status"] = "complete"
                     elif event.kind == "tool_failed":
                         call["reason"] = data.get("reason") or "The tool call failed."
@@ -1352,7 +1583,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     error_message = data.get("message") or "The model reported an error."
                     yield make_event({"type": "error", "message": error_message})
                 elif event.kind == "finished":
-                    if snapshot["api_mode"] == "lm_studio_native":
+                    if effective_api_mode == "lm_studio_native":
                         usage_value = data.get("usage")
                         usage = usage_value if isinstance(usage_value, dict) else {}
                         aggregate_message = data.get("message") if isinstance(data.get("message"), str) else ""
@@ -1372,7 +1603,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                                 "call_id": str(index),
                                 "tool": item.get("tool") or "Unknown tool",
                                 "arguments": item.get("arguments"),
-                                "output": str(item.get("output", ""))[:12000],
+                                "output": str(item.get("output", ""))[:12_000],
                                 "provider_info": item.get("provider_info") if isinstance(item.get("provider_info"), dict) else {},
                                 "status": "complete",
                             }
@@ -1412,13 +1643,14 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         except httpx.HTTPError as error:
             error_message = (
                 "LM Studio request failed: " + str(error)
-                if snapshot["api_mode"] == "lm_studio_native"
+                if effective_api_mode == "lm_studio_native"
                 else "Runtime request failed: " + str(error)
             )
             yield make_event({"type": "error", "message": error_message})
+
         finished = perf_counter()
         elapsed = finished - request_started
-        if snapshot["api_mode"] == "lm_studio_native":
+        if effective_api_mode == "lm_studio_native":
             prompt_tokens = usage.get("input_tokens")
             completion_tokens = usage.get("total_output_tokens")
             tokens_per_second = usage.get("tokens_per_second")
@@ -1456,8 +1688,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "total_duration_ms": round(elapsed * 1000, 1),
-            "runtime_api": snapshot["api_mode"],
-            "integrations_available": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "runtime_api": effective_api_mode,
+            "integrations_available": len(integration_ids) if effective_api_mode == "lm_studio_native" else 0,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
         }
