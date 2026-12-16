@@ -515,7 +515,7 @@ class WorkspaceApiTests(unittest.TestCase):
         async def fake_snapshot():
             return {
                 "connected": True,
-                "api_mode": "lm_studio_native",
+                "api_mode": "openai_compatible",
                 "models": [{
                     "id": "test/model",
                     "name": "Cancellation test model",
@@ -1243,7 +1243,6 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         snapshot = {
             "connected": True,
             "api_mode": "lm_studio_native",
-            "integrations": ["mcp/native-plugin"],
         }
 
         async def fake_snapshot():
