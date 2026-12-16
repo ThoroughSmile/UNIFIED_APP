@@ -109,6 +109,74 @@ jobs:
       - name: Build Windows desktop installer
         working-directory: frontend
         run: npm run desktop:build
+      - name: Smoke test packaged backend sidecar
+        shell: pwsh
+        run: |
+          $sidecars = Get-ChildItem "frontend/src-tauri/binaries/workspace-backend-*.exe"
+          $sidecar = $sidecars | Select-Object -First 1
+          if (-not $sidecar) {
+            throw "The Tauri build did not produce the packaged backend sidecar."
+          }
+
+          $tokenBytes = New-Object byte[] 32
+          [System.Security.Cryptography.RandomNumberGenerator]::Fill($tokenBytes)
+          $token = [Convert]::ToHexString($tokenBytes).ToLowerInvariant()
+          $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $token
+          $backend = Start-Process -FilePath $sidecar.FullName -PassThru -WindowStyle Hidden
+          $healthy = $false
+
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $backend.Refresh()
+              if ($backend.HasExited) {
+                throw "The packaged backend exited during startup with code $($backend.ExitCode)."
+              }
+
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 2
+                if ($health.status -eq "ok") {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                # The API may not be listening yet; continue until the startup deadline.
+              }
+              Start-Sleep -Milliseconds 300
+            }
+
+            if (-not $healthy) {
+              throw "The packaged backend did not become healthy within 45 seconds."
+            }
+
+            $shutdownParameters = @{
+              Method = "Post"
+              Uri = "http://127.0.0.1:8000/api/desktop/shutdown"
+              Headers = @{ "X-Workspace-Desktop-Token" = $token }
+              TimeoutSec = 5
+            }
+            $shutdown = Invoke-RestMethod @shutdownParameters
+            if ($shutdown.status -ne "shutting_down") {
+              throw "The packaged backend did not accept the graceful shutdown request."
+            }
+
+            if (-not $backend.WaitForExit(20000)) {
+              throw "The packaged backend did not exit after its graceful shutdown request."
+            }
+            $backend.Refresh()
+            if (-not $backend.HasExited) {
+              throw "The packaged backend process remained active after graceful shutdown."
+            }
+            Write-Host "Packaged backend health and graceful shutdown checks passed."
+          } finally {
+            $backend.Refresh()
+            if (-not $backend.HasExited) {
+              Stop-Process -Id $backend.Id -Force
+              $backend.WaitForExit(5000) | Out-Null
+            }
+            Remove-Item Env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN -ErrorAction SilentlyContinue
+          }
+
       - name: Verify installer output
         shell: pwsh
         run: |
