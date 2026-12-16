@@ -180,11 +180,21 @@ class MCPDiscoveryService:
             raise MCPDiscoveryError("The configured MCP transport is unsupported.")
         return server
 
-    def test_server(self, server_id: str) -> dict[str, Any]:
+    def test_server(
+        self,
+        server_id: str,
+        *,
+        cached_discovery: Any | None = None,
+    ) -> dict[str, Any]:
         server = self._load_server(server_id)
         transport = server["transport"]
-        probe = self.stdio_probe if transport == "stdio" else self.http_probe
-        discovery = probe.discover_tools(server_id)
+        if cached_discovery is not None and transport != "stdio":
+            raise MCPDiscoveryError("Only local stdio sessions can supply cached MCP discovery.")
+        if cached_discovery is not None:
+            discovery = cached_discovery
+        else:
+            probe = self.stdio_probe if transport == "stdio" else self.http_probe
+            discovery = probe.discover_tools(server_id)
 
         try:
             credentials = self.config_service.get_credentials(server_id)
