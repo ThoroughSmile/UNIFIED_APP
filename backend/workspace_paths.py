@@ -56,12 +56,12 @@ def ensure_workspace_data_directory(directory: str | Path) -> Path:
     try:
         info = path.lstat()
     except FileNotFoundError:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
             info = path.lstat()
         except OSError as error:
             raise WorkspaceDataMigrationError(
-                f"Could not inspect the Workspace data directory: {error}"
+                f"Could not create or inspect the Workspace data directory: {error}"
             ) from error
     except OSError as error:
         raise WorkspaceDataMigrationError(
@@ -89,17 +89,6 @@ def _lstat_if_present(path: Path) -> os.stat_result | None:
         return None
     except OSError as error:
         raise WorkspaceDataMigrationError(f"Could not inspect {path.name}: {error}") from error
-
-
-def _require_regular_file(path: Path, label: str) -> os.stat_result:
-    info = _lstat_if_present(path)
-    if info is None:
-        raise WorkspaceDataMigrationError(f"The legacy {label} file is missing.")
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise WorkspaceDataMigrationError(
-            f"The legacy {label} path must be a regular file, not a symbolic link."
-        )
-    return info
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -155,7 +144,7 @@ def _migrate_sqlite_database(legacy_directory: Path, target_directory: Path) -> 
         source_connection.close()
         source_connection = None
 
-        with temporary.open("rb") as migrated_file:
+        with temporary.open("rb+") as migrated_file:
             os.fsync(migrated_file.fileno())
         if os.name != "nt":
             temporary.chmod(0o600)

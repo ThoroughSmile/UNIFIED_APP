@@ -12,7 +12,6 @@ sys.path.insert(0, str(BACKEND_DIRECTORY))
 
 from workspace_paths import (  # noqa: E402
     WorkspaceDataMigrationError,
-    ensure_workspace_data_directory,
     migrate_legacy_workspace_data,
     resolve_workspace_data_directory,
 )
@@ -71,6 +70,7 @@ class WorkspaceDataPathTests(unittest.TestCase):
 
             source_database = legacy / "workspace.sqlite3"
             connection = sqlite3.connect(source_database)
+            self.addCleanup(connection.close)
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("CREATE TABLE saved_items (value TEXT NOT NULL)")
             connection.execute("INSERT INTO saved_items VALUES ('committed WAL value')")
