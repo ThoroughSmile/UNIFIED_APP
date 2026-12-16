@@ -4,7 +4,7 @@ AI Workspace is a local-first Windows desktop application for chatting with loca
 
 **[Download the latest Windows installer](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)**
 
-The installer is a normal Windows setup executable. The source-code ZIP is for developers and does not contain the installer.
+The installer is a normal Windows setup executable. The source-code ZIP is for developers and does not contain the installer. This test build is unsigned, so Windows may show a SmartScreen warning.
 
 ## Chat
 
