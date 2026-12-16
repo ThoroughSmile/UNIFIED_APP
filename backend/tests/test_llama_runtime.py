@@ -155,6 +155,28 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             with self.assertRaisesRegex(LlamaRuntimeError, "file signature"):
                 _validate_server_binary(invalid_binary, system="Windows")
 
+    def test_server_binary_search_skips_a_non_binary_launcher_with_the_same_name(self):
+        root = Path(self.temp.name) / "candidate-root"
+        wrapper = root / "llama-server"
+        real_binary = root / "runtime" / "llama-server"
+        real_binary.parent.mkdir(parents=True)
+        root.mkdir(exist_ok=True)
+        wrapper.write_text("#!/bin/sh" + chr(10) + "echo wrapper" + chr(10), encoding="utf-8")
+        real_binary.write_bytes(bytes((0x7F, 0x45, 0x4C, 0x46)) + bytes(128))
+
+        from llama_runtime import _find_server_binary
+        selected = _find_server_binary(root, "llama-server", system="Linux")
+        self.assertEqual(selected, real_binary.resolve())
+
+    def test_server_binary_search_reports_candidate_headers_when_none_are_valid(self):
+        root = Path(self.temp.name) / "invalid-candidates"
+        root.mkdir()
+        candidate = root / "llama-server"
+        candidate.write_bytes(b"#!/b" + bytes(32))
+        from llama_runtime import _find_server_binary
+        with self.assertRaisesRegex(LlamaRuntimeError, "header=232f62"):
+            _find_server_binary(root, "llama-server", system="Linux")
+
     def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):
         self.assertIn(("Windows", "x86_64"), RUNTIME_ASSETS)
         self.assertIn(("Linux", "x86_64"), RUNTIME_ASSETS)

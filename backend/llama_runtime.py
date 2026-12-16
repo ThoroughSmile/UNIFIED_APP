@@ -203,6 +203,44 @@ def _validate_server_binary(binary: Path, *, system: str | None = None) -> None:
         )
 
 
+def _find_server_binary(
+    extraction_root: Path,
+    binary_name: str,
+    *,
+    system: str | None = None,
+) -> Path:
+    """Find the real PE/ELF server binary, ignoring non-binary launch wrappers."""
+    root = extraction_root.resolve()
+    rejected: list[str] = []
+    candidates = sorted(
+        extraction_root.rglob(binary_name),
+        key=lambda item: (len(item.parts), str(item)),
+    )
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                rejected.append(f"{candidate.relative_to(extraction_root)}: not an internal file")
+                continue
+            _validate_server_binary(resolved, system=system)
+            return resolved
+        except (OSError, RuntimeError, ValueError) as error:
+            try:
+                relative = candidate.relative_to(extraction_root)
+            except ValueError:
+                relative = candidate
+            try:
+                header = candidate.read_bytes()[:4].hex()
+            except OSError:
+                header = "unreadable"
+            rejected.append(f"{relative}: header={header} ({error})")
+
+    detail = "; ".join(rejected[:12]) or "no matching file was present"
+    raise LlamaRuntimeError(
+        f"The llama.cpp archive contains no valid {binary_name} executable. Candidates: {detail}"
+    )
+
+
 class LlamaCppRuntimeManager:
     """Own runtime installation, GGUF model files, and one llama-server process."""
 
@@ -318,11 +356,11 @@ class LlamaCppRuntimeManager:
                 else:
                     _safe_extract_tar(archive_path, extracted)
 
-                binaries = list(extracted.rglob(asset["binary"]))
-                if not binaries:
-                    raise LlamaRuntimeError("The downloaded archive does not contain llama-server.")
-                binary = sorted(binaries, key=lambda item: (len(item.parts), str(item)))[0]
-                _validate_server_binary(binary)
+                binary = _find_server_binary(
+                    extracted,
+                    asset["binary"],
+                    system=platform.system(),
+                )
                 if os.name != "nt":
                     binary.chmod(binary.stat().st_mode | 0o100)
 
