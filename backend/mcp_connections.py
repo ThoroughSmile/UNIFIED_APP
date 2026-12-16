@@ -244,6 +244,13 @@ class MCPConnectionRegistry:
 
     def discovery_result(self, server_id: str) -> MCPDiscoveryResult | None:
         """Return a validated cached inventory without starting a second child."""
+        current_server = self._load_server(server_id)
+        if current_server.get("transport") != "stdio":
+            raise MCPStdioTransportError(
+                "Tool invocation currently supports connected local stdio MCP servers only."
+            )
+        if current_server.get("enabled") is not True:
+            raise MCPStdioServerDisabledError("The MCP server is disabled.")
         with self._lock:
             status = self.status(server_id)
             if not status.connected:
