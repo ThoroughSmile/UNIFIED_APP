@@ -1,0 +1,244 @@
+"""Bounded routing of explicitly approved MCP tools into model function calls."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from mcp_policy import MCPToolPolicy, MCPToolPolicyError
+
+
+MAX_MODEL_TOOLS = 64
+MAX_TOOL_SCHEMA_BYTES = 32 * 1024
+MAX_TOOL_CATALOG_BYTES = 128 * 1024
+MAX_TOOL_DESCRIPTION_LENGTH = 4_000
+MAX_TOOL_RESULT_BYTES = 64 * 1024
+
+
+class MCPToolOrchestrationError(RuntimeError):
+    """The model-facing MCP tool catalog or routing request is invalid."""
+
+
+@dataclass(frozen=True)
+class MCPToolTarget:
+    server_id: str
+    server_name: str
+    tool_name: str
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.server_name} / {self.tool_name}" if self.server_name else self.tool_name
+
+
+@dataclass(frozen=True)
+class MCPToolCatalog:
+    """One chat-turn snapshot of tools the user approved and currently connected."""
+
+    definitions: list[dict[str, Any]]
+    targets: dict[str, MCPToolTarget]
+
+
+class MCPToolOrchestrator:
+    """Expose only approved tools on healthy stdio sessions and route calls safely.
+
+    The registry performs the authoritative permission and inventory check again
+    when a call is executed. The catalog is only a model-facing snapshot.
+    """
+
+    def __init__(self, config_service: Any, connection_registry: Any, discovery_service: Any):
+        self.config_service = config_service
+        self.connection_registry = connection_registry
+        self.discovery_service = discovery_service
+
+    @staticmethod
+    def _slug(value: str, limit: int) -> str:
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_-").lower()
+        return (slug or "tool")[:limit]
+
+    @classmethod
+    def _function_name(cls, server_id: str, tool_name: str) -> str:
+        digest = hashlib.sha256(f"{server_id}\0{tool_name}".encode("utf-8")).hexdigest()[:12]
+        return (
+            f"mcp_{cls._slug(server_id, 10)}_"
+            f"{cls._slug(tool_name, 24)}_{digest}"
+        )
+
+    def build_catalog(self) -> MCPToolCatalog:
+        """Build an OpenAI function catalog from connected, explicitly approved tools."""
+        try:
+            status_rows = self.connection_registry.list_status()
+            config = self.config_service.repository.load()
+        except Exception as error:
+            raise MCPToolOrchestrationError(
+                "MCP state could not be verified; no MCP tools will be offered to the model."
+            ) from error
+
+        servers = config.get("servers") if isinstance(config, Mapping) else None
+        if not isinstance(servers, list):
+            raise MCPToolOrchestrationError("The MCP server configuration is invalid.")
+
+        connected: set[str] = set()
+        for row in status_rows if isinstance(status_rows, list) else []:
+            if not isinstance(row, Mapping):
+                continue
+            if row.get("connected") is True and isinstance(row.get("server_id"), str):
+                connected.add(row["server_id"])
+
+        definitions: list[dict[str, Any]] = []
+        targets: dict[str, MCPToolTarget] = {}
+        total_bytes = 0
+
+        for server in servers:
+            if not isinstance(server, Mapping):
+                continue
+            server_id = server.get("id")
+            if (
+                not isinstance(server_id, str)
+                or server_id not in connected
+                or server.get("enabled") is not True
+                or server.get("transport") != "stdio"
+            ):
+                continue
+
+            try:
+                cached = self.connection_registry.discovery_result(server_id)
+                if cached is None:
+                    continue
+                discovery = self.discovery_service.test_server(
+                    server_id,
+                    cached_discovery=cached,
+                )
+            except Exception:
+                # A single unavailable or stale server must never expose tools.
+                continue
+
+            safe_tools = discovery.get("tools") if isinstance(discovery, Mapping) else None
+            if not isinstance(safe_tools, list):
+                continue
+            server_name = ""
+            server_meta = discovery.get("server")
+            if isinstance(server_meta, Mapping) and isinstance(server_meta.get("name"), str):
+                server_name = server_meta["name"]
+
+            for tool in safe_tools:
+                if not isinstance(tool, Mapping):
+                    continue
+                tool_name = tool.get("name")
+                if not isinstance(tool_name, str):
+                    continue
+                try:
+                    MCPToolPolicy.authorize_tool_call(server, tool_name, safe_tools)
+                except MCPToolPolicyError:
+                    continue
+
+                raw_schema = tool.get("inputSchema")
+                schema: dict[str, Any] = (
+                    dict(raw_schema) if isinstance(raw_schema, Mapping)
+                    else {"type": "object", "properties": {}}
+                )
+                if schema.get("type", "object") != "object":
+                    continue
+                try:
+                    schema_bytes = json.dumps(
+                        schema,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                except (TypeError, ValueError):
+                    continue
+                if len(schema_bytes) > MAX_TOOL_SCHEMA_BYTES:
+                    continue
+
+                description = tool.get("description")
+                if not isinstance(description, str):
+                    description = ""
+                description = description[:MAX_TOOL_DESCRIPTION_LENGTH]
+                alias = self._function_name(server_id, tool_name)
+                target = MCPToolTarget(server_id, server_name, tool_name)
+                if alias in targets and targets[alias] != target:
+                    raise MCPToolOrchestrationError(
+                        "Two MCP tools produced the same model-facing function name."
+                    )
+
+                definition = {
+                    "type": "function",
+                    "function": {
+                        "name": alias,
+                        "description": description,
+                        "parameters": schema,
+                    },
+                }
+                encoded = json.dumps(
+                    definition,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                if len(definitions) >= MAX_MODEL_TOOLS:
+                    raise MCPToolOrchestrationError(
+                        f"The connected MCP configuration exceeds the {MAX_MODEL_TOOLS}-tool model limit."
+                    )
+                total_bytes += len(encoded)
+                if total_bytes > MAX_TOOL_CATALOG_BYTES:
+                    raise MCPToolOrchestrationError(
+                        "The approved MCP tool catalog exceeds the 128 KiB model-request limit."
+                    )
+                definitions.append(definition)
+                targets[alias] = target
+
+        return MCPToolCatalog(definitions=definitions, targets=targets)
+
+    def execute(
+        self,
+        catalog: MCPToolCatalog,
+        function_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Route a model function name to the registry's re-authorized tool call."""
+        if not isinstance(catalog, MCPToolCatalog):
+            raise MCPToolOrchestrationError("The MCP tool catalog is unavailable.")
+        target = catalog.targets.get(function_name)
+        if target is None:
+            raise MCPToolOrchestrationError("The requested MCP function is not in the approved tool catalog.")
+        if not isinstance(arguments, dict):
+            raise MCPToolOrchestrationError("MCP function arguments must be a JSON object.")
+        try:
+            return self.connection_registry.call_tool(
+                target.server_id,
+                target.tool_name,
+                arguments,
+            )
+        except Exception:
+            # Let the caller present a generic failure; do not pass transport or
+            # process diagnostics to the model as if they were tool output.
+            raise
+
+    @staticmethod
+    def result_for_model(result: Mapping[str, Any]) -> str:
+        """Serialize a safe result and cap the amount reintroduced into model context."""
+        try:
+            content = json.dumps(
+                result,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError) as error:
+            raise MCPToolOrchestrationError("The MCP tool result could not be serialized.") from error
+        encoded = content.encode("utf-8")
+        if len(encoded) <= MAX_TOOL_RESULT_BYTES:
+            return content
+        preview = encoded[: MAX_TOOL_RESULT_BYTES // 2].decode("utf-8", errors="ignore")
+        return json.dumps(
+            {
+                "truncated": True,
+                "notice": "The MCP tool result exceeded the model context limit; only a preview is included.",
+                "preview": preview,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
