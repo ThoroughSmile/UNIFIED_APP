@@ -286,7 +286,7 @@ class MCPServerValidator:
                 not tool_name
                 or tool_name != tool_name.strip()
                 or len(tool_name) > MAX_TOOL_NAME_LENGTH
-                or any(character in tool_name for character in ("\\x00", "\\r", "\\n"))
+                or any(character in tool_name for character in ("\x00", "\r", "\n"))
             ):
                 raise MCPConfigError(
                     f"Allowed tool names must be non-empty, trimmed strings of at most {MAX_TOOL_NAME_LENGTH} characters."
