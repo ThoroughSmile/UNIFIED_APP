@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -55,6 +56,9 @@ sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 from fastapi.testclient import TestClient
 import app as workspace_module
 from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
+from mcp_discovery import MCPDiscoveryService
+from mcp_services import MCPConfigRepository, MCPConfigService
+
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
@@ -828,6 +832,126 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertIn("system_ram_peak_gb", metrics)
         self.assertIn("system_cpu_average_percent", metrics)
         self.assertGreaterEqual(metrics["system_ram_peak_percent"], 0)
+
+
+
+
+class MCPDiscoveryApiTests(unittest.TestCase):
+    class MemoryCredentialStore:
+        def __init__(self):
+            self.values = {}
+
+        def set_secret(self, reference, value):
+            self.values[reference] = value
+
+        def get_secret(self, reference):
+            return self.values.get(reference)
+
+        def delete_secret(self, reference):
+            self.values.pop(reference, None)
+
+    class FakeProbe:
+        def __init__(self, result):
+            self.result = result
+            self.calls = []
+
+        def discover_tools(self, server_id):
+            self.calls.append(server_id)
+            return self.result
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-discovery-api-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"),
+            self.MemoryCredentialStore(),
+        )
+        self.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
+        self.client = self.client_context.__enter__()
+        self.addCleanup(self.client_context.__exit__, None, None, None)
+
+    def _install_service(self, server, tools):
+        discovery = SimpleNamespace(
+            server_id=server["id"],
+            protocol_version="2025-11-25",
+            protocol_era="legacy" if server["transport"] == "http" else None,
+            tools=tools,
+            total_tools=len(tools),
+            page_count=1,
+        )
+        stdio = self.FakeProbe(discovery)
+        http = self.FakeProbe(discovery)
+        service = MCPDiscoveryService(self.config_service, stdio, http)
+        self.addCleanup(patch.stopall)
+        patcher = patch.object(workspace_module, "mcp_discovery_service", service)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return stdio, http
+
+    def test_test_route_dispatches_stdio_and_returns_redacted_public_metadata(self):
+        server = self.config_service.create_server({
+            "name": "Local Files",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs"],
+            "env": {"API_TOKEN": "Bearer api-test-secret"},
+        })
+        stdio, http = self._install_service(server, [{
+            "name": "read_file",
+            "description": "Uses Bearer api-test-secret",
+            "inputSchema": {"type": "object", "properties": {
+                "token": {"type": "string", "description": "api-test-secret"},
+            }},
+            "internal_debug": "do-not-return",
+        }])
+
+        response = self.client.post(f"/api/mcp/servers/{server['id']}/test")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(stdio.calls, [server["id"]])
+        self.assertEqual(http.calls, [])
+        result = response.json()
+        self.assertEqual(result["server"], {
+            "id": server["id"],
+            "name": "Local Files",
+            "transport": "stdio",
+        })
+        self.assertEqual(result["visible_tools"], 1)
+        self.assertNotIn("command", response.text)
+        self.assertNotIn("server.mjs", response.text)
+        self.assertNotIn("api-test-secret", response.text)
+        self.assertNotIn("internal_debug", response.text)
+        self.assertIn("[REDACTED]", response.text)
+
+    def test_test_route_dispatches_http_and_includes_protocol_era(self):
+        server = self.config_service.create_server({
+            "name": "Remote Search",
+            "transport": "http",
+            "url": "https://mcp.example.test/mcp",
+        })
+        _, http = self._install_service(server, [{"name": "search"}])
+
+        response = self.client.post(f"/api/mcp/servers/{server['id']}/test")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(http.calls, [server["id"]])
+        self.assertEqual(response.json()["protocol_era"], "legacy")
+        self.assertNotIn("mcp.example.test", response.text)
+
+    def test_test_route_rejects_missing_and_disabled_servers(self):
+        server = self.config_service.create_server({
+            "name": "Disabled MCP",
+            "transport": "stdio",
+            "command": "node",
+        })
+        self.config_service.update_server(server["id"], {"enabled": False})
+        _, _ = self._install_service(server, [])
+
+        missing = self.client.post("/api/mcp/servers/missing/test")
+        disabled = self.client.post(f"/api/mcp/servers/{server['id']}/test")
+
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(disabled.status_code, 409)
 
 
 if __name__ == "__main__":
