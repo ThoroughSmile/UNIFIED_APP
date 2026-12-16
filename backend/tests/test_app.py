@@ -61,6 +61,7 @@ from mcp_services import MCPConfigRepository, MCPConfigService
 from mcp_connections import MCPConnectionStatus
 from mcp_orchestration import MCPToolCatalog, MCPToolTarget
 from runtime_adapters import RuntimeEvent
+from runtime_processes import RuntimeControlError
 
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -1363,6 +1364,88 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
         self.assertEqual(metrics["runtime_api"], "openai_compatible")
         self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
+
+
+class RuntimeLifecycleApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
+        self.client = self.client_context.__enter__()
+        self.addCleanup(self.client_context.__exit__, None, None, None)
+        self.calls = []
+        self.status_value = {
+            "provider": "lm_studio",
+            "mode": "desktop",
+            "base_url": "http://127.0.0.1:1234",
+            "running": False,
+            "control_available": True,
+            "managed_by_workspace": False,
+            "can_start": True,
+            "can_stop": False,
+            "daemon_running": None,
+            "message": None,
+        }
+
+        class FakeController:
+            def __init__(inner_self, outer):
+                inner_self.outer = outer
+
+            def status(inner_self):
+                inner_self.outer.calls.append("status")
+                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
+
+            def start(inner_self):
+                inner_self.outer.calls.append("start")
+                inner_self.outer.status_value["running"] = True
+                inner_self.outer.status_value["managed_by_workspace"] = True
+                inner_self.outer.status_value["can_start"] = False
+                inner_self.outer.status_value["can_stop"] = True
+                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
+
+            def stop(inner_self):
+                inner_self.outer.calls.append("stop")
+                inner_self.outer.status_value["running"] = False
+                inner_self.outer.status_value["managed_by_workspace"] = False
+                inner_self.outer.status_value["can_start"] = True
+                inner_self.outer.status_value["can_stop"] = False
+                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
+
+        self.controller = FakeController(self)
+        self.patcher = patch.object(workspace_module, "runtime_process_controller", self.controller)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_lifecycle_endpoint_reports_runtime_ownership(self):
+        response = self.client.get("/api/runtime/lifecycle")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["provider"], "lm_studio")
+        self.assertTrue(response.json()["can_start"])
+        self.assertEqual(self.calls, ["status"])
+
+    def test_start_and_stop_endpoints_dispatch_to_runtime_controller(self):
+        started = self.client.post("/api/runtime/start")
+        stopped = self.client.post("/api/runtime/stop")
+
+        self.assertEqual(started.status_code, 200)
+        self.assertTrue(started.json()["managed_by_workspace"])
+        self.assertEqual(stopped.status_code, 200)
+        self.assertFalse(stopped.json()["running"])
+        self.assertEqual(self.calls, ["start", "stop"])
+
+    def test_runtime_control_errors_are_reported_as_conflicts(self):
+        class FailedController:
+            def status(inner_self):
+                raise RuntimeControlError("runtime unavailable")
+            def start(inner_self):
+                raise RuntimeControlError("runtime unavailable")
+            def stop(inner_self):
+                raise RuntimeControlError("runtime unavailable")
+
+        with patch.object(workspace_module, "runtime_process_controller", FailedController()):
+            response = self.client.post("/api/runtime/start")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "runtime unavailable")
 
 
 if __name__ == "__main__":
