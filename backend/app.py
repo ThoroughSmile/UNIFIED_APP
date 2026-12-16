@@ -1429,6 +1429,30 @@ async def stream_chat_events_with_mcp_tools(
         messages.extend(tool_messages)
 
 
+def build_chat_request_body(request: ChatRequest, chat_messages: list[dict]) -> dict[str, Any]:
+    """Translate Workspace generation settings into llama.cpp OpenAI-compatible options."""
+    body: dict[str, Any] = {
+        "model": request.model,
+        "messages": chat_messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "temperature": request.temperature,
+        "top_p": request.top_p,
+        "max_tokens": request.max_output_tokens,
+        "repeat_penalty": request.repeat_penalty,
+    }
+    if request.top_k > 0:
+        body["top_k"] = request.top_k
+    if request.min_p > 0:
+        body["min_p"] = request.min_p
+    if request.thinking_mode == "off":
+        body["reasoning_effort"] = "none"
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    elif request.thinking_mode == "on":
+        body["chat_template_kwargs"] = {"enable_thinking": True}
+    return body
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
@@ -1468,25 +1492,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         tool_calls: list[dict[str, Any]] = []
         error_message = None
         chat_messages = [message.model_dump() for message in request.messages]
-        body = {
-            "model": request.model,
-            "messages": chat_messages,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "temperature": request.temperature,
-            "top_p": request.top_p,
-            "max_tokens": request.max_output_tokens,
-            "repeat_penalty": request.repeat_penalty,
-        }
-        if request.top_k > 0:
-            body["top_k"] = request.top_k
-        if request.min_p > 0:
-            body["min_p"] = request.min_p
-        if request.thinking_mode == "off":
-            body["reasoning_effort"] = "none"
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        elif request.thinking_mode == "on":
-            body["chat_template_kwargs"] = {"enable_thinking": True}
+        body = build_chat_request_body(request, chat_messages)
 
         try:
             async for event in stream_chat_events_with_mcp_tools(
