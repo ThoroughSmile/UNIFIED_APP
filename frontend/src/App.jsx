@@ -264,6 +264,11 @@ export default function App() {
   const [mcpNewArgs, setMcpNewArgs] = useState("");
   const [mcpNewCwd, setMcpNewCwd] = useState("");
   const [mcpNewEnv, setMcpNewEnv] = useState("");
+  const [mcpNewTransport, setMcpNewTransport] = useState("stdio");
+  const [mcpNewUrl, setMcpNewUrl] = useState("");
+  const [mcpNewHeaders, setMcpNewHeaders] = useState("");
+  const [mcpNewPrivateNetwork, setMcpNewPrivateNetwork] = useState(false);
+  const [mcpEdit, setMcpEdit] = useState(null);
   const chatAbortRef = useRef(null);
   const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
@@ -351,46 +356,68 @@ export default function App() {
     }
   }, []);
 
-  async function createMcpServer(event) {
-    event.preventDefault();
-    const name = mcpNewName.trim();
-    const command = mcpNewCommand.trim();
-    if (!name || !command) {
-      setMcpError("Enter a server name and command.");
-      return;
-    }
-
-    const env = {};
-    for (const [index, rawLine] of mcpNewEnv.split(/\r?\n/).entries()) {
+  function parseMcpKeyValueLines(rawText, label) {
+    const values = {};
+    for (const [index, rawLine] of rawText.split(/\r?\n/).entries()) {
       if (!rawLine.trim()) continue;
       const separator = rawLine.indexOf("=");
       if (separator < 1) {
-        setMcpError("Environment line " + (index + 1) + " must use KEY=VALUE format.");
-        return;
+        throw new Error(label + " line " + (index + 1) + " must use KEY=VALUE format.");
       }
       const key = rawLine.slice(0, separator).trim();
       const value = rawLine.slice(separator + 1);
-      if (!key || Object.prototype.hasOwnProperty.call(env, key)) {
-        setMcpError("Environment variable names must be non-empty and unique.");
-        return;
+      if (!key || Object.prototype.hasOwnProperty.call(values, key)) {
+        throw new Error(label + " names must be non-empty and unique.");
       }
-      env[key] = value;
+      values[key] = value;
+    }
+    return values;
+  }
+
+  async function createMcpServer(event) {
+    event.preventDefault();
+    const name = mcpNewName.trim();
+    if (!name) {
+      setMcpError("Enter a server name.");
+      return;
     }
 
-    const args = mcpNewArgs.split(/\r?\n/).filter((value) => value.length > 0);
+    let payload = { name, transport: mcpNewTransport, enabled: true };
+    try {
+      if (mcpNewTransport === "stdio") {
+        const command = mcpNewCommand.trim();
+        if (!command) {
+          setMcpError("Enter a server command or executable path.");
+          return;
+        }
+        payload = {
+          ...payload,
+          command,
+          args: mcpNewArgs.split(/\r?\n/).filter((value) => value.length > 0),
+          cwd: mcpNewCwd.trim(),
+        };
+        const env = parseMcpKeyValueLines(mcpNewEnv, "Environment variable");
+        if (Object.keys(env).length) payload.env = env;
+      } else {
+        const url = mcpNewUrl.trim();
+        if (!url) {
+          setMcpError("Enter the remote MCP endpoint URL.");
+          return;
+        }
+        payload.url = url;
+        payload.allow_private_network = mcpNewPrivateNetwork;
+        const headers = parseMcpKeyValueLines(mcpNewHeaders, "HTTP header");
+        if (Object.keys(headers).length) payload.headers = headers;
+      }
+    } catch (error) {
+      setMcpError(error.message);
+      return;
+    }
+
     setMcpBusy("create");
     setMcpError("");
     setMcpMessage("");
     try {
-      const payload = {
-        name,
-        transport: "stdio",
-        enabled: true,
-        command,
-        args,
-        cwd: mcpNewCwd.trim(),
-      };
-      if (Object.keys(env).length) payload.env = env;
       const result = await apiJson("/api/mcp/servers", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -400,10 +427,93 @@ export default function App() {
       setMcpNewArgs("");
       setMcpNewCwd("");
       setMcpNewEnv("");
+      setMcpNewUrl("");
+      setMcpNewHeaders("");
+      setMcpNewPrivateNetwork(false);
       await refreshMcpData();
       setMcpMessage((result.server?.name || name) + " added. Discover tools to review permissions.");
     } catch (error) {
       setMcpError("Could not add MCP server: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  function beginMcpServerEdit(server) {
+    setMcpEdit({
+      id: server.id,
+      transport: server.transport,
+      name: server.name,
+      command: "",
+      args: "",
+      cwd: "",
+      env: "",
+      url: "",
+      headers: "",
+      allowPrivateNetwork: Boolean(server.allow_private_network),
+      clearArguments: false,
+      clearWorkingDirectory: false,
+      clearCredentials: false,
+    });
+  }
+
+  function updateMcpEdit(field, value) {
+    setMcpEdit((current) => current ? { ...current, [field]: value } : current);
+  }
+
+  async function saveMcpServerEdit(event, server) {
+    event.preventDefault();
+    if (!mcpEdit || mcpEdit.id !== server.id) return;
+    const name = mcpEdit.name.trim();
+    if (!name) {
+      setMcpError("Enter a server name.");
+      return;
+    }
+
+    const payload = { name };
+    try {
+      if (server.transport === "stdio") {
+        if (mcpEdit.command.trim()) payload.command = mcpEdit.command.trim();
+        if (mcpEdit.args.trim()) {
+          payload.args = mcpEdit.args.split(/\r?\n/).filter((value) => value.length > 0);
+        } else if (mcpEdit.clearArguments) {
+          payload.args = [];
+        }
+        if (mcpEdit.cwd.trim()) payload.cwd = mcpEdit.cwd.trim();
+        else if (mcpEdit.clearWorkingDirectory) payload.cwd = "";
+        if (mcpEdit.env.trim() || mcpEdit.clearCredentials) {
+          payload.env = parseMcpKeyValueLines(mcpEdit.env, "Environment variable");
+        }
+      } else {
+        if (mcpEdit.url.trim()) payload.url = mcpEdit.url.trim();
+        payload.allow_private_network = Boolean(mcpEdit.allowPrivateNetwork);
+        if (mcpEdit.headers.trim() || mcpEdit.clearCredentials) {
+          payload.headers = parseMcpKeyValueLines(mcpEdit.headers, "HTTP header");
+        }
+      }
+    } catch (error) {
+      setMcpError(error.message);
+      return;
+    }
+
+    setMcpBusy(server.id + ":edit");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setMcpEdit(null);
+      setMcpTools((current) => {
+        const next = { ...current };
+        delete next[server.id];
+        return next;
+      });
+      await refreshMcpData();
+      setMcpMessage(server.name + " updated. Rediscover tools and reconnect local servers.");
+    } catch (error) {
+      setMcpError("Could not update " + server.name + ": " + error.message);
     } finally {
       setMcpBusy("");
     }
@@ -1558,10 +1668,10 @@ export default function App() {
               </div>
               <div className="notice mcp-trust-note">
                 <strong>Tool access is explicit, but not per-call.</strong>
-                <span>Approving a tool allows a connected model to invoke it automatically. Local MCP processes run with your operating-system permissions and are not sandboxed. Only approve servers and tools you trust.</span>
+                <span>Approving a tool allows the connected model to invoke it automatically after its arguments pass schema checks. Local MCP processes run with your operating-system permissions and are not sandboxed. Remote HTTP calls are request-scoped. Only approve servers and tools you trust.</span>
               </div>
               <details className="mcp-add-server">
-                <summary>Add a local stdio server</summary>
+                <summary>Add an MCP server</summary>
                 <form className="mcp-add-form" onSubmit={createMcpServer}>
                   <div className="mcp-form-grid">
                     <div className="form-field">
@@ -1569,26 +1679,57 @@ export default function App() {
                       <input id="mcp-new-name" value={mcpNewName} onChange={(event) => setMcpNewName(event.target.value)} maxLength={100} required />
                     </div>
                     <div className="form-field">
-                      <label htmlFor="mcp-new-command">Command or executable path</label>
-                      <input id="mcp-new-command" value={mcpNewCommand} onChange={(event) => setMcpNewCommand(event.target.value)} maxLength={500} placeholder="python, node, or full path" required />
+                      <label htmlFor="mcp-new-transport">Transport</label>
+                      <select id="mcp-new-transport" value={mcpNewTransport} onChange={(event) => setMcpNewTransport(event.target.value)}>
+                        <option value="stdio">Local stdio process</option>
+                        <option value="http">Remote Streamable HTTP</option>
+                      </select>
                     </div>
-                    <div className="form-field">
-                      <label htmlFor="mcp-new-args">Arguments <span className="optional">One argument per line</span></label>
-                      <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="--config path.json" />
-                    </div>
-                    <div className="form-field">
-                      <label htmlFor="mcp-new-cwd">Working directory <span className="optional">Optional</span></label>
-                      <input id="mcp-new-cwd" value={mcpNewCwd} onChange={(event) => setMcpNewCwd(event.target.value)} maxLength={1024} />
-                    </div>
-                    <div className="form-field mcp-env-field">
-                      <label htmlFor="mcp-new-env">Environment variables <span className="optional">Optional · KEY=VALUE per line</span></label>
-                      <textarea id="mcp-new-env" value={mcpNewEnv} onChange={(event) => setMcpNewEnv(event.target.value)} rows={4} placeholder="API_TOKEN=your-secret-value" autoComplete="off" />
-                      <small>Values are sent to the backend's operating-system credential store and are not returned in server listings.</small>
-                    </div>
+                    {mcpNewTransport === "stdio" ? (
+                      <>
+                        <div className="form-field">
+                          <label htmlFor="mcp-new-command">Command or executable path</label>
+                          <input id="mcp-new-command" value={mcpNewCommand} onChange={(event) => setMcpNewCommand(event.target.value)} maxLength={500} placeholder="python, node, or full path" required />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="mcp-new-args">Arguments <span className="optional">One argument per line</span></label>
+                          <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="--config path.json" />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="mcp-new-cwd">Working directory <span className="optional">Optional</span></label>
+                          <input id="mcp-new-cwd" value={mcpNewCwd} onChange={(event) => setMcpNewCwd(event.target.value)} maxLength={1024} />
+                        </div>
+                        <div className="form-field mcp-env-field">
+                          <label htmlFor="mcp-new-env">Environment variables <span className="optional">Optional · KEY=VALUE per line</span></label>
+                          <textarea id="mcp-new-env" value={mcpNewEnv} onChange={(event) => setMcpNewEnv(event.target.value)} rows={4} placeholder="API_TOKEN=your-secret-value" autoComplete="off" />
+                          <small>Values are saved in the operating-system credential store, not in the MCP JSON file.</small>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="form-field mcp-env-field">
+                          <label htmlFor="mcp-new-url">MCP endpoint URL</label>
+                          <input id="mcp-new-url" value={mcpNewUrl} onChange={(event) => setMcpNewUrl(event.target.value)} maxLength={2000} placeholder="https://mcp.example.com/mcp" required />
+                        </div>
+                        <div className="form-field mcp-env-field">
+                          <label htmlFor="mcp-new-headers">HTTP headers <span className="optional">Optional · HEADER=VALUE per line</span></label>
+                          <textarea id="mcp-new-headers" value={mcpNewHeaders} onChange={(event) => setMcpNewHeaders(event.target.value)} rows={3} placeholder="Authorization=Bearer your-token" autoComplete="off" />
+                          <small>Header values are stored in the operating-system credential store. Do not put credentials in the URL.</small>
+                        </div>
+                        <label className="mcp-inline-check">
+                          <input type="checkbox" checked={mcpNewPrivateNetwork} onChange={(event) => setMcpNewPrivateNetwork(event.target.checked)} />
+                          Allow a trusted private-network endpoint
+                        </label>
+                      </>
+                    )}
                   </div>
-                  <p className="mcp-limitation">The command and arguments run as your current operating-system user. They are not sandboxed. Arguments are passed separately; they are not interpreted by a shell.</p>
+                  {mcpNewTransport === "stdio" ? (
+                    <p className="mcp-limitation">The command and arguments run as your current operating-system user. They are not sandboxed. Arguments are passed separately; they are not interpreted by a shell.</p>
+                  ) : (
+                    <p className="mcp-limitation">Remote endpoints must use HTTPS, except loopback services. Private-network access is opt-in; link-local and metadata addresses remain blocked.</p>
+                  )}
                   <div className="mcp-server-actions">
-                    <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpNewName.trim() || !mcpNewCommand.trim()}>
+                    <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpNewName.trim() || (mcpNewTransport === "stdio" ? !mcpNewCommand.trim() : !mcpNewUrl.trim())}>
                       {mcpBusy === "create" ? "Saving…" : "Add server"}
                     </button>
                   </div>
@@ -1607,6 +1748,7 @@ export default function App() {
                     const connected = connectionState?.connected === true;
                     const tools = mcpTools[server.id] || [];
                     const busy = mcpBusy.startsWith(server.id + ":");
+                    const editing = mcpEdit?.id === server.id;
                     return (
                       <article className="mcp-server-card" key={server.id}>
                         <div className="mcp-server-heading">
@@ -1650,9 +1792,75 @@ export default function App() {
                           >
                             {server.enabled ? "Disable server" : "Enable server"}
                           </button>
+                          <button
+                            className="button secondary"
+                            type="button"
+                            onClick={() => editing ? setMcpEdit(null) : beginMcpServerEdit(server)}
+                            disabled={Boolean(mcpBusy)}
+                          >
+                            {editing ? "Cancel edit" : "Edit definition"}
+                          </button>
                         </div>
+                        {editing && (
+                          <form className="mcp-edit-form" onSubmit={(event) => saveMcpServerEdit(event, server)}>
+                            <div className="mcp-form-grid">
+                              <div className="form-field">
+                                <label htmlFor={"mcp-edit-name-" + server.id}>Display name</label>
+                                <input id={"mcp-edit-name-" + server.id} value={mcpEdit.name} onChange={(event) => updateMcpEdit("name", event.target.value)} maxLength={100} required />
+                              </div>
+                              {server.transport === "stdio" ? (
+                                <>
+                                  <div className="form-field">
+                                    <label htmlFor={"mcp-edit-command-" + server.id}>New command <span className="optional">Leave blank to keep current</span></label>
+                                    <input id={"mcp-edit-command-" + server.id} value={mcpEdit.command} onChange={(event) => updateMcpEdit("command", event.target.value)} maxLength={500} />
+                                  </div>
+                                  <div className="form-field">
+                                    <label htmlFor={"mcp-edit-args-" + server.id}>Replace arguments <span className="optional">One per line</span></label>
+                                    <textarea id={"mcp-edit-args-" + server.id} value={mcpEdit.args} onChange={(event) => updateMcpEdit("args", event.target.value)} rows={3} />
+                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearArguments} onChange={(event) => updateMcpEdit("clearArguments", event.target.checked)} /> Clear all arguments</label>
+                                  </div>
+                                  <div className="form-field">
+                                    <label htmlFor={"mcp-edit-cwd-" + server.id}>New working directory <span className="optional">Leave blank to keep current</span></label>
+                                    <input id={"mcp-edit-cwd-" + server.id} value={mcpEdit.cwd} onChange={(event) => updateMcpEdit("cwd", event.target.value)} maxLength={1024} />
+                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearWorkingDirectory} onChange={(event) => updateMcpEdit("clearWorkingDirectory", event.target.checked)} /> Clear working directory</label>
+                                  </div>
+                                  <div className="form-field mcp-env-field">
+                                    <label htmlFor={"mcp-edit-env-" + server.id}>Replace environment variables <span className="optional">KEY=VALUE per line</span></label>
+                                    <textarea id={"mcp-edit-env-" + server.id} value={mcpEdit.env} onChange={(event) => updateMcpEdit("env", event.target.value)} rows={3} autoComplete="off" />
+                                    <small>Environment values are never read back into this form. Enter a complete replacement set or leave blank to preserve existing values.</small>
+                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearCredentials} onChange={(event) => updateMcpEdit("clearCredentials", event.target.checked)} /> Clear saved environment variables</label>
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div className="form-field mcp-env-field">
+                                    <label htmlFor={"mcp-edit-url-" + server.id}>New endpoint URL <span className="optional">Leave blank to keep current</span></label>
+                                    <input id={"mcp-edit-url-" + server.id} value={mcpEdit.url} onChange={(event) => updateMcpEdit("url", event.target.value)} maxLength={2000} />
+                                    <small>Current endpoint details are not sent back to the interface. Enter a complete replacement URL only when changing it.</small>
+                                  </div>
+                                  <div className="form-field mcp-env-field">
+                                    <label htmlFor={"mcp-edit-headers-" + server.id}>Replace HTTP headers <span className="optional">HEADER=VALUE per line</span></label>
+                                    <textarea id={"mcp-edit-headers-" + server.id} value={mcpEdit.headers} onChange={(event) => updateMcpEdit("headers", event.target.value)} rows={3} autoComplete="off" />
+                                    <small>Header credentials are not read back. Enter the complete replacement set or leave blank to preserve existing values.</small>
+                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearCredentials} onChange={(event) => updateMcpEdit("clearCredentials", event.target.checked)} /> Clear saved HTTP headers</label>
+                                  </div>
+                                  <label className="mcp-inline-check">
+                                    <input type="checkbox" checked={mcpEdit.allowPrivateNetwork} onChange={(event) => updateMcpEdit("allowPrivateNetwork", event.target.checked)} />
+                                    Allow a trusted private-network endpoint
+                                  </label>
+                                </>
+                              )}
+                            </div>
+                            <div className="mcp-server-actions">
+                              <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpEdit.name.trim()}>
+                                {mcpBusy === server.id + ":edit" ? "Saving…" : "Save changes"}
+                              </button>
+                              <button className="button secondary" type="button" onClick={() => setMcpEdit(null)} disabled={Boolean(mcpBusy)}>Cancel</button>
+                            </div>
+                          </form>
+                        )}
                         {server.transport === "http" && (
-                          <p className="mcp-limitation">HTTP discovery is available. Model-side HTTP tool execution is not implemented yet.</p>
+                          <p className="mcp-limitation">Remote tools are discovered and invoked through request-scoped HTTP calls; no persistent connection is held.</p>
                         )}
                         {connected && (
                           <p className="mcp-connected-note">
@@ -1664,7 +1872,7 @@ export default function App() {
                             <div className="mcp-tools-heading">DISCOVERED TOOLS · {tools.length}</div>
                             {tools.map((tool) => {
                               const approved = (server.allowed_tools || []).includes(tool.name);
-                              const canApprove = server.transport === "stdio" && server.enabled;
+                              const canApprove = server.enabled;
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
@@ -1693,7 +1901,7 @@ export default function App() {
                           </div>
                         )}
                         {server.transport === "stdio" && !tools.length && (
-                          <p className="mcp-limitation">Discover tools to review and approve them. The model can use approved tools only while this server is connected.</p>
+                          <p className="mcp-limitation">Discover tools to review and approve them. Local stdio tools are available while connected; remote HTTP tools are invoked request-by-request.</p>
                         )}
                       </article>
                     );
