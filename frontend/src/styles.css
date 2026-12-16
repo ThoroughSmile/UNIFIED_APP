@@ -300,6 +300,10 @@ textarea { line-height: 1.6; resize: vertical; }
 .mcp-state-pill.disabled { color: #c49a9f; border-color: #63434a; background: #2b2024; }
 .mcp-server-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
 .mcp-server-actions .button { min-width: 94px; }
+.mcp-state-pill.request-scoped { border-color: #4d536e; color: #b6bce4; background: #232638; }
+.mcp-edit-form { margin-top: 12px; border-top: 1px solid #30313b; padding-top: 12px; }
+.mcp-inline-check { display: flex; align-items: center; gap: 7px; color: #aaa9b8; font-size: 10px; line-height: 1.4; cursor: pointer; }
+.mcp-inline-check input { accent-color: #9a8cff; width: 14px; height: 14px; margin: 0; flex: 0 0 auto; }
 .mcp-connected-note, .mcp-limitation { margin: 9px 0 0; color: #89899a; font-size: 10px; line-height: 1.5; }
 .mcp-tools { margin-top: 14px; border-top: 1px solid #30313b; padding-top: 12px; }
 .mcp-tools-heading { margin-bottom: 5px; color: #888798; font-size: 9px; font-weight: 700; letter-spacing: .12em; }
