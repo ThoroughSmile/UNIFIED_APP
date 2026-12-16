@@ -843,10 +843,6 @@ export default function App() {
     setChatDraft("");
   }
 
-  const runtimeManagementAvailable = Boolean(connection.supports_model_management);
-  const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
-  const runCanStart = Boolean(currentModel && currentModel.type === "llm" && isLoaded && !running && testPrompt.trim());
-
   return (
     <div className="workspace-shell">
       <aside className="workspace-sidebar">
