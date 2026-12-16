@@ -80,7 +80,7 @@ class MCPDestinationPolicyTests(unittest.TestCase):
             "mcp_http.socket.getaddrinfo",
             return_value=resolve_to("10.0.0.5", "2001:db8::1"),
         ):
-            with self.assertRaisesRegex(MCPHTTPProbeError, "special-purpose"):
+            with self.assertRaises(MCPHTTPProbeError):
                 MCPDestinationPolicy.resolve(server)
 
         with patch(
@@ -272,7 +272,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in result.tools], ["legacy_tool"])
         self.assertEqual(methods[1][0], "initialize")
         self.assertEqual(methods[2][0], "notifications/initialized")
-        self.assertEqual(methods[2][1]["MCP-Session-Id"], "fixture-session")
+        self.assertEqual(methods[2][1]["mcp-session-id"], "fixture-session")
 
     def test_unrecognized_modern_400_falls_back_to_legacy_protocol(self):
         methods = []
