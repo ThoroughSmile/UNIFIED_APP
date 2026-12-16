@@ -42,7 +42,7 @@ No unrelated features or scope expansion during this milestone.
 
 ## Exact-head verification
 
-CI run [49920351078](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49920351078) is running on the source code head `d6ec66b3d713de486cffea947fad0ee84c538fa1`.
+CI run [49920351078](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49920351078) completed successfully on the source code head `d6ec66b3d713de486cffea947fad0ee84c538fa1`.
 
 The exact-head workflow has now completed successfully. All three jobs passed:
 - Windows backend compile and unit tests.
@@ -51,8 +51,9 @@ The exact-head workflow has now completed successfully. All three jobs passed:
 - Ubuntu backend compile and unit tests.
 - Ubuntu managed-runtime test with the same full lifecycle.
 - Ubuntu frontend production build.
+- Windows Tauri installer build, packaged-backend startup/health/authenticated graceful-shutdown smoke test, installer verification, and artifact upload.
 
-The Windows Tauri installer/packaged-backend job is still running on this exact head. Do not call that workflow fully green until it completes.
+All three jobs in run `49920351078` concluded `success`. The exact-head Windows installer job is complete.
 
 ## Available verified Windows installer
 
