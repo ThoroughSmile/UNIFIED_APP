@@ -1910,12 +1910,8 @@ def call_mcp_tool(
             raise HTTPException(status_code=409, detail="This MCP server is disabled.")
 
         if server.get("transport") == "http":
-            if mcp_discovery_service.config_service is not mcp_config_service:
-                raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
             return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
 
-        if mcp_connection_registry.config_service is not mcp_config_service:
-            raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
         return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
     except HTTPException:
         raise
