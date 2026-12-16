@@ -110,6 +110,34 @@ for raw in sys.stdin:
 """
 
 
+def make_modern_persistent_server_script():
+    return """import json, sys
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'server/discover':
+        result = {
+            'resultType': 'complete',
+            'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {'listChanged': False}},
+        }
+    elif method == 'tools/list':
+        metadata = request.get('params', {}).get('_meta', {})
+        if metadata.get('io.modelcontextprotocol/protocolVersion') != '2026-07-28':
+            raise SystemExit(3)
+        result = {'resultType': 'complete', 'tools': [{'name': 'persistent_tool'}]}
+    elif method == 'ping':
+        metadata = request.get('params', {}).get('_meta', {})
+        if metadata.get('io.modelcontextprotocol/protocolVersion') != '2026-07-28':
+            raise SystemExit(4)
+        result = {'pong': True}
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
+"""
+
+
 class MCPStdioProbeTests(unittest.TestCase):
     def _fixture(self, script):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-stdio-")
@@ -235,6 +263,26 @@ class MCPStdioProbeTests(unittest.TestCase):
         self.assertEqual(result.page_count, 1)
         self.assertEqual([tool["name"] for tool in result.tools], ["modern_read"])
         self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_persistent_connection_sends_requests_with_negotiated_protocol_metadata(self):
+        _, supervisor, probe, server = self._fixture(make_modern_persistent_server_script())
+        connection = probe.open_connection(server["id"])
+
+        self.assertTrue(connection.is_running)
+        self.assertEqual(connection.protocol_era, "modern")
+        self.assertEqual(connection.tools[0]["name"], "persistent_tool")
+        self.assertEqual(connection.request("ping", {"echo": "ok"}), {"pong": True})
+        self.assertIs(supervisor.get(server["id"]), connection.managed)
+
+        with self.assertRaisesRegex(MCPStdioProbeError, "metadata is managed"):
+            connection.request("ping", {"_meta": {"override": True}})
+
+        connection.close()
+        connection.close()
+        self.assertFalse(connection.is_running)
+        self.assertIsNone(supervisor.get(server["id"]))
+        with self.assertRaisesRegex(MCPStdioProbeError, "connection is closed"):
+            connection.request("ping")
 
     def test_repeated_cursor_is_rejected_and_process_is_stopped(self):
         _, supervisor, probe, server = self._fixture(
