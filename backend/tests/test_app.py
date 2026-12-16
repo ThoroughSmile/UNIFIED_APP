@@ -962,6 +962,12 @@ class MCPConnectionApiTests(unittest.TestCase):
             self.disconnected = []
             self.connected = []
             self.cached_discovery = None
+            self.tool_calls = []
+
+        def call_tool(self, server_id, tool_name, arguments):
+            call = {"server_id": server_id, "tool": tool_name, "arguments": arguments}
+            self.tool_calls.append(call)
+            return {"server_id": server_id, "tool": tool_name, "result": {"content": []}}
 
         def connect(self, server_id):
             self.connected.append(server_id)
@@ -1061,6 +1067,43 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertFalse(disconnected.json()["connection"]["connected"])
         self.assertEqual(self.registry.connected, [server["id"]])
         self.assertEqual(self.registry.disconnected, [server["id"]])
+
+    def test_tool_permission_route_persists_approval_and_invalidates_session(self):
+        server = self._create_server()
+        discovery = SimpleNamespace(
+            config_service=self.config_service,
+            test_server=lambda server_id, cached_discovery=None: {
+                "tools": [{"name": "fixture_read"}],
+            },
+        )
+        with patch.object(workspace_module, "mcp_discovery_service", discovery):
+            response = self.client.post(
+                f"/api/mcp/servers/{server['id']}/tools/fixture_read/permission",
+                json={"enabled": True},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["approved"])
+        self.assertEqual(response.json()["server"]["allowed_tools"], ["fixture_read"])
+        self.assertEqual(self.registry.disconnected, [server["id"]])
+        self.assertEqual(
+            self.config_service.repository.load()["servers"][0]["allowed_tools"],
+            ["fixture_read"],
+        )
+
+    def test_tool_call_route_forwards_arguments_to_the_registry(self):
+        server = self._create_server()
+        response = self.client.post(
+            f"/api/mcp/servers/{server['id']}/tools/fixture_read/call",
+            json={"arguments": {"query": "sample"}},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.registry.tool_calls, [{
+            "server_id": server["id"],
+            "tool": "fixture_read",
+            "arguments": {"query": "sample"},
+        }])
 
     def test_server_updates_and_deletes_disconnect_retained_sessions(self):
         server = self._create_server()
