@@ -17,6 +17,10 @@ import httpx
 
 ClientFactory = Callable[..., httpx.AsyncClient]
 
+MAX_OPENAI_TOOL_CALLS = 16
+MAX_OPENAI_TOOL_ARGUMENT_BYTES = 64 * 1024
+MAX_OPENAI_TOOL_TOTAL_ARGUMENT_BYTES = 256 * 1024
+
 
 class RuntimeAdapterError(RuntimeError):
     """Base error raised by a runtime adapter."""
@@ -74,6 +78,7 @@ class RuntimeCapabilities:
     native_integrations: bool = False
     normalizes_reasoning_events: bool = False
     normalizes_tool_events: bool = False
+    chat_tool_calling: bool = False
     chat_options: frozenset[str] = frozenset()
     model_load_options: frozenset[str] = frozenset()
 
@@ -87,6 +92,7 @@ class RuntimeCapabilities:
             "native_integrations": self.native_integrations,
             "normalizes_reasoning_events": self.normalizes_reasoning_events,
             "normalizes_tool_events": self.normalizes_tool_events,
+            "chat_tool_calling": self.chat_tool_calling,
             "chat_options": sorted(self.chat_options),
             "model_load_options": sorted(self.model_load_options),
         }
@@ -546,6 +552,7 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
         model_inventory=True,
         chat_stream=True,
         normalizes_reasoning_events=True,
+        chat_tool_calling=True,
         chat_options=frozenset({
             "temperature",
             "top_p",
@@ -595,6 +602,9 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
             raise RuntimeCapabilityError(
                 "OpenAI-compatible chat does not use LM Studio native response-ID fallback."
             )
+        tool_buffers: dict[int, _OpenAIToolCallBuffer] = {}
+        overflowed: dict[int, str] = {}
+        total_argument_bytes = 0
         async with self._new_client() as client:
             async for frame in self._stream_once(
                 client,
@@ -607,7 +617,137 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
                     return
                 for event in _normalize_openai_frame(frame):
                     yield event
-            yield RuntimeEvent("finished", {})
+                added_argument_bytes = _append_openai_tool_call_deltas(
+                    frame,
+                    tool_buffers,
+                    overflowed,
+                )
+                total_argument_bytes += added_argument_bytes
+                if total_argument_bytes > MAX_OPENAI_TOOL_TOTAL_ARGUMENT_BYTES:
+                    for buffer in tool_buffers.values():
+                        if buffer.arguments and buffer.error is None:
+                            buffer.error = "The streamed tool arguments exceed the 256 KiB per-response limit."
+                    total_argument_bytes = MAX_OPENAI_TOOL_TOTAL_ARGUMENT_BYTES
+        for event in _normalize_openai_tool_call_buffers(tool_buffers, overflowed):
+            yield event
+        yield RuntimeEvent("finished", {"tool_calls_requested": len(tool_buffers) + len(overflowed)})
+
+
+@dataclass
+class _OpenAIToolCallBuffer:
+    call_id: str = ""
+    name: str = ""
+    arguments: str = ""
+    error: str | None = None
+
+
+def _append_openai_tool_call_deltas(
+    frame: dict[str, Any],
+    buffers: dict[int, _OpenAIToolCallBuffer],
+    overflow: dict[int, str],
+) -> int:
+    """Append bounded streamed OpenAI function-call fragments by their index."""
+    choices = frame.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return 0
+    delta = choices[0].get("delta")
+    if not isinstance(delta, dict):
+        return 0
+    raw_calls = delta.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return 0
+
+    added_argument_bytes = 0
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            continue
+        if index >= MAX_OPENAI_TOOL_CALLS:
+            overflow.setdefault(index, str(item.get("id") or f"call_{index}"))
+            continue
+
+        buffer = buffers.setdefault(index, _OpenAIToolCallBuffer())
+        call_type = item.get("type")
+        if call_type is not None and call_type != "function":
+            buffer.error = "Only OpenAI function tool calls are supported."
+        call_id = item.get("id")
+        if isinstance(call_id, str) and call_id:
+            if buffer.call_id and buffer.call_id != call_id:
+                buffer.error = "The provider changed the tool-call ID while streaming."
+            else:
+                buffer.call_id = call_id[:256]
+
+        function = item.get("function")
+        if not isinstance(function, dict):
+            continue
+        name_part = function.get("name")
+        if isinstance(name_part, str):
+            if len(buffer.name) + len(name_part) > 64:
+                buffer.error = "The streamed tool name exceeds the 64-character limit."
+            elif buffer.error is None:
+                buffer.name += name_part
+        elif name_part is not None:
+            buffer.error = "The provider returned a non-string tool name."
+
+        arguments_part = function.get("arguments")
+        if isinstance(arguments_part, str):
+            argument_bytes = len(arguments_part.encode("utf-8"))
+            added_argument_bytes += argument_bytes
+            if (
+                len(buffer.arguments.encode("utf-8")) + argument_bytes > MAX_OPENAI_TOOL_ARGUMENT_BYTES
+            ):
+                buffer.error = "The streamed tool arguments exceed the 64 KiB per-call limit."
+            elif buffer.error is None:
+                buffer.arguments += arguments_part
+        elif arguments_part is not None:
+            buffer.error = "The provider returned non-string streamed tool arguments."
+    return added_argument_bytes
+
+
+def _normalize_openai_tool_call_buffers(
+    buffers: dict[int, _OpenAIToolCallBuffer],
+    overflow: dict[int, str],
+) -> list[RuntimeEvent]:
+    """Parse complete tool calls only after the provider stream has finished."""
+    events: list[RuntimeEvent] = []
+    for index, call_id in sorted(overflow.items()):
+        events.append(RuntimeEvent(
+            "tool_call_rejected",
+            {
+                "id": call_id,
+                "name": "",
+                "reason": f"The provider exceeded the {MAX_OPENAI_TOOL_CALLS}-call per-response limit.",
+            },
+        ))
+    for index, buffer in sorted(buffers.items()):
+        call_id = buffer.call_id or f"call_{index}"
+        reason = buffer.error
+        if not reason and not buffer.name:
+            reason = "The provider returned a tool call without a function name."
+        if not reason and not buffer.arguments:
+            reason = "The provider returned a tool call without arguments."
+        parsed_arguments: Any = None
+        if not reason:
+            try:
+                parsed_arguments = json.loads(buffer.arguments)
+            except (TypeError, ValueError):
+                reason = "The provider returned malformed JSON tool arguments."
+        if not reason and not isinstance(parsed_arguments, dict):
+            reason = "Tool arguments must be a JSON object."
+
+        if reason:
+            events.append(RuntimeEvent(
+                "tool_call_rejected",
+                {"id": call_id, "name": buffer.name, "reason": reason},
+            ))
+        else:
+            events.append(RuntimeEvent(
+                "tool_call_requested",
+                {"id": call_id, "name": buffer.name, "arguments": parsed_arguments},
+            ))
+    return events
 
 
 def is_stale_native_response_error(status_code: int, detail: str) -> bool:
