@@ -461,9 +461,10 @@ async def get_runtime_snapshot() -> dict:
             "min_p",
             "repeat_penalty",
             "max_output_tokens",
+            "thinking_mode",
             "system_prompt",
         }),
-        model_load_options=frozenset({"context_length", "threads"}),
+        model_load_options=frozenset({"context_length", "threads", "reasoning_budget"}),
     )
     if not runtime.get("installed"):
         message = "The AI engine needs setup."
@@ -517,6 +518,13 @@ class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
     messages: list[ChatMessage] = Field(min_length=1)
     conversation_id: str | None = None
+    temperature: float = Field(default=0.7, ge=0, le=2.0)
+    top_p: float = Field(default=0.95, ge=0, le=1.0)
+    top_k: int = Field(default=40, ge=0, le=1000)
+    min_p: float = Field(default=0.05, ge=0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
+    max_output_tokens: int = Field(default=2048, ge=1, le=32768)
+    thinking_mode: Literal["auto", "on", "off"] = "auto"
 
 
 class ConversationCreate(BaseModel):
@@ -561,6 +569,7 @@ class LabRunRequest(BaseModel):
 class ModelLoadRequest(BaseModel):
     model: str = Field(min_length=1)
     context_length: int | None = Field(default=None, ge=256, le=1048576)
+    reasoning_budget: int = Field(default=-1, ge=-1, le=32768)
 
 
 class ModelDownloadRequest(BaseModel):
@@ -715,6 +724,7 @@ async def load_model(request: ModelLoadRequest) -> dict:
             llama_runtime_manager.start_model,
             request.model,
             context_length=request.context_length or 10_240,
+            reasoning_budget=request.reasoning_budget,
         )
     except LlamaRuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1463,7 +1473,20 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "messages": chat_messages,
             "stream": True,
             "stream_options": {"include_usage": True},
+            "temperature": request.temperature,
+            "top_p": request.top_p,
+            "max_tokens": request.max_output_tokens,
+            "repeat_penalty": request.repeat_penalty,
         }
+        if request.top_k > 0:
+            body["top_k"] = request.top_k
+        if request.min_p > 0:
+            body["min_p"] = request.min_p
+        if request.thinking_mode == "off":
+            body["reasoning_effort"] = "none"
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        elif request.thinking_mode == "on":
+            body["chat_template_kwargs"] = {"enable_thinking": True}
 
         try:
             async for event in stream_chat_events_with_mcp_tools(
