@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
@@ -572,6 +573,7 @@ class MCPStdioProbe:
                 page_count=page_count,
                 legacy_initialized=legacy_initialized,
                 next_request_id=next_request_id,
+                probe=self,
             )
         except Exception:
             try:
@@ -651,13 +653,67 @@ class MCPStdioConnection:
     page_count: int
     legacy_initialized: bool
     next_request_id: int
-    connected_at: str = field(
-        default_factory=lambda: __import__("datetime").datetime.now(
-            __import__("datetime").timezone.utc
-        ).isoformat()
-    )
-    request_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    probe: Any = field(repr=False)
+    connected_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    request_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    closed: bool = False
 
     @property
     def is_running(self) -> bool:
-        return self.managed.is_running
+        return not self.closed and self.managed.is_running
+
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Send one bounded JSON-RPC request over this negotiated connection."""
+        if (
+            not isinstance(method, str)
+            or not method
+            or len(method) > 160
+            or method != method.strip()
+            or any(character in method for character in ("\\x00", "\\r", "\\n"))
+        ):
+            raise MCPStdioProbeError("The MCP request method is invalid.")
+        if timeout is not None and (isinstance(timeout, bool) or timeout <= 0):
+            raise MCPStdioProbeError("The MCP request timeout must be positive.")
+        if params is not None and not isinstance(params, dict):
+            raise MCPStdioProbeError("The MCP request parameters must be an object.")
+
+        with self.request_lock:
+            if self.closed:
+                raise MCPStdioProbeError("The MCP connection is closed.")
+            if not self.managed.is_running:
+                raise MCPStdioProbeError("The MCP process is no longer running.")
+            request_id = self.next_request_id
+            self.next_request_id += 1
+            request_params = dict(params or {})
+            if self.protocol_era == "modern":
+                if "_meta" in request_params:
+                    raise MCPStdioProbeError("MCP protocol metadata is managed by Workspace.")
+                request_params["_meta"] = self.probe._request_metadata(self.protocol_version)
+            return self.probe._request(
+                self.managed,
+                self.reader,
+                request_id,
+                method,
+                request_params,
+                time.monotonic() + (timeout or self.probe.request_timeout),
+                timeout=timeout,
+            )
+
+    def close(self) -> None:
+        """Close this connection once, including its child process and reader thread."""
+        with self.request_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.probe._close_managed_connection(
+                self.managed,
+                self.reader,
+                protocol_era=self.protocol_era,
+                legacy_initialized=self.legacy_initialized,
+            )
