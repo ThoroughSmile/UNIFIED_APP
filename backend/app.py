@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import psutil
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -61,6 +62,7 @@ from mcp_orchestration import (
 from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
 
 APP_NAME = "Local AI Workspace API"
+DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
 LMSTUDIO_MCP_CONFIG_PATH = Path(
@@ -698,6 +700,29 @@ class MCPToolCallRequest(BaseModel):
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "application": APP_NAME}
+
+
+@app.post("/api/desktop/shutdown")
+async def desktop_shutdown(
+    request: Request,
+    x_workspace_desktop_token: str | None = Header(default=None),
+) -> dict[str, str]:
+    """Gracefully stop the packaged backend after an authenticated local host request."""
+    expected_token = DESKTOP_SHUTDOWN_TOKEN
+    if not expected_token:
+        raise HTTPException(status_code=404, detail="Desktop shutdown is not enabled.")
+    if (
+        not x_workspace_desktop_token
+        or not x_workspace_desktop_token.isascii()
+        or not hmac.compare_digest(x_workspace_desktop_token, expected_token)
+    ):
+        raise HTTPException(status_code=403, detail="The desktop shutdown token is invalid.")
+
+    server = getattr(request.app.state, "uvicorn_server", None)
+    if server is None:
+        raise HTTPException(status_code=503, detail="The desktop backend host is not available.")
+    server.should_exit = True
+    return {"status": "shutting_down"}
 
 
 @app.get("/api/status")

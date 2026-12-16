@@ -67,6 +67,47 @@ ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 class WorkspaceApiTests(unittest.TestCase):
+    def test_desktop_shutdown_is_disabled_without_a_host_token(self):
+        previous_token = workspace_module.DESKTOP_SHUTDOWN_TOKEN
+        workspace_module.DESKTOP_SHUTDOWN_TOKEN = ""
+        try:
+            response = self.client.post(
+                "/api/desktop/shutdown",
+                headers={"X-Workspace-Desktop-Token": "anything"},
+            )
+            self.assertEqual(response.status_code, 404)
+        finally:
+            workspace_module.DESKTOP_SHUTDOWN_TOKEN = previous_token
+
+    def test_desktop_shutdown_requires_token_and_sets_server_exit(self):
+        previous_token = workspace_module.DESKTOP_SHUTDOWN_TOKEN
+        previous_server = getattr(app.state, "uvicorn_server", None)
+        fake_server = SimpleNamespace(should_exit=False)
+        workspace_module.DESKTOP_SHUTDOWN_TOKEN = "test-desktop-token"
+        app.state.uvicorn_server = fake_server
+        try:
+            rejected = self.client.post(
+                "/api/desktop/shutdown",
+                headers={"X-Workspace-Desktop-Token": "wrong-token"},
+            )
+            self.assertEqual(rejected.status_code, 403)
+            self.assertFalse(fake_server.should_exit)
+
+            accepted = self.client.post(
+                "/api/desktop/shutdown",
+                headers={"X-Workspace-Desktop-Token": "test-desktop-token"},
+            )
+            self.assertEqual(accepted.status_code, 200)
+            self.assertEqual(accepted.json(), {"status": "shutting_down"})
+            self.assertTrue(fake_server.should_exit)
+        finally:
+            workspace_module.DESKTOP_SHUTDOWN_TOKEN = previous_token
+            if previous_server is None:
+                if hasattr(app.state, "uvicorn_server"):
+                    delattr(app.state, "uvicorn_server")
+            else:
+                app.state.uvicorn_server = previous_server
+
     @classmethod
     def setUpClass(cls):
         cls.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
