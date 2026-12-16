@@ -125,7 +125,7 @@ class MCPServerValidatorTests(unittest.TestCase):
             })
 
     def test_rejects_remote_http_credentials(self):
-        with self.assertRaisesRegex(MCPConfigError, "require HTTPS"):
+        with self.assertRaisesRegex(MCPConfigError, "must use HTTPS"):
             MCPServerValidator.normalize({
                 "name": "Remote MCP",
                 "transport": "http",
@@ -140,6 +140,66 @@ class MCPServerValidatorTests(unittest.TestCase):
                 "transport": "http",
                 "url": "http://example.com/mcp?api_key=secret",
             })
+
+    def test_remote_http_is_rejected_even_without_credentials(self):
+        with self.assertRaisesRegex(MCPConfigError, "must use HTTPS"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "http://example.com/mcp",
+            })
+
+    def test_private_network_access_requires_explicit_opt_in_for_ip_literals(self):
+        with self.assertRaisesRegex(MCPConfigError, "Enable private-network access"):
+            MCPServerValidator.normalize({
+                "name": "LAN MCP",
+                "transport": "http",
+                "url": "https://192.168.1.50/mcp",
+            })
+
+        record = MCPServerValidator.normalize({
+            "name": "LAN MCP",
+            "transport": "http",
+            "url": "https://192.168.1.50/mcp",
+            "allow_private_network": True,
+        })
+        self.assertTrue(record["allow_private_network"])
+
+        for address in ("169.254.169.254", "192.0.2.10", "224.0.0.1"):
+            with self.subTest(address=address), self.assertRaises(MCPConfigError):
+                MCPServerValidator.normalize({
+                    "name": "Unsafe MCP",
+                    "transport": "http",
+                    "url": f"https://{address}/mcp",
+                    "allow_private_network": True,
+                })
+
+    def test_allow_private_network_must_be_boolean_and_is_http_only(self):
+        with self.assertRaisesRegex(MCPConfigError, "must be a boolean"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+                "allow_private_network": "true",
+            })
+
+        with self.assertRaisesRegex(MCPConfigError, "only applicable to remote HTTP"):
+            MCPServerValidator.normalize({
+                "name": "Local MCP",
+                "transport": "stdio",
+                "command": "node",
+                "allow_private_network": True,
+            })
+
+    def test_transport_managed_headers_cannot_be_overridden(self):
+        for name in ("Host", "MCP-Protocol-Version", "Mcp-Method", "Origin", "Content-Length"):
+            with self.subTest(name=name), self.assertRaisesRegex(MCPConfigError, "managed by the MCP transport"):
+                MCPServerValidator.normalize({
+                    "name": "Remote MCP",
+                    "transport": "http",
+                    "url": "https://example.com/mcp",
+                    "headers": {name: "attacker-controlled"},
+                })
 
     def test_rejects_invalid_header_names_and_line_breaks(self):
         for headers in (
@@ -501,7 +561,7 @@ class MCPApiRouteTests(unittest.TestCase):
             "headers": {"Authorization": "Bearer secret"},
         })
         self.assertEqual(response.status_code, 400)
-        self.assertIn("require HTTPS", response.json()["detail"])
+        self.assertIn("must use HTTPS", response.json()["detail"])
 
     def test_routes_return_not_found_for_missing_server(self):
         response = self.client.delete("/api/mcp/servers/missing")
