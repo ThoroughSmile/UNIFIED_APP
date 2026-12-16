@@ -9,6 +9,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from mcp_connections import MCPConnectionRegistry
 from mcp_processes import MCPProcessSupervisor
+from mcp_policy import MCPToolPolicyError
 from mcp_services import MCPConfigRepository, MCPConfigService
 from mcp_stdio import (
     MCPStdioProbe,
@@ -48,6 +49,12 @@ for raw in sys.stdin:
         }
     elif method == 'tools/list':
         result = {'tools': [{'name': 'fixture_read', 'description': 'test tool'}]}
+    elif method == 'tools/call':
+        arguments = request.get('params', {}).get('arguments', {})
+        result = {
+            'content': [{'type': 'text', 'text': arguments.get('text', 'fixture result')}],
+            'isError': False,
+        }
     else:
         continue
     print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
@@ -69,12 +76,13 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         )
         self.registry = MCPConnectionRegistry(self.service, self.probe)
 
-    def create_stdio_server(self, name="Persistent fixture"):
+    def create_stdio_server(self, name="Persistent fixture", allowed_tools=None):
         return self.service.create_server({
             "name": name,
             "transport": "stdio",
             "command": sys.executable,
             "args": ["-u", "-c", SERVER_SCRIPT],
+            "allowed_tools": list(allowed_tools or []),
         })
 
     def test_repeated_connect_reuses_process_and_disconnect_is_idempotent(self):
@@ -95,6 +103,38 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertFalse(disconnected.connected)
         self.assertIsNone(self.supervisor.get(server["id"]))
         self.assertFalse(self.registry.disconnect(server["id"]).connected)
+
+    def test_tool_invocation_is_denied_until_explicitly_approved(self):
+        server = self.create_stdio_server()
+        self.registry.connect(server["id"])
+
+        with self.assertRaisesRegex(MCPToolPolicyError, "not been explicitly approved"):
+            self.registry.call_tool(server["id"], "fixture_read", {"text": "denied"})
+
+    def test_approved_tool_invocation_returns_bounded_result(self):
+        server = self.create_stdio_server(allowed_tools=["fixture_read"])
+        self.registry.connect(server["id"])
+
+        result = self.registry.call_tool(
+            server["id"],
+            "fixture_read",
+            {"text": "approved result"},
+        )
+
+        self.assertEqual(result["server_id"], server["id"])
+        self.assertEqual(result["tool"], "fixture_read")
+        self.assertEqual(
+            result["result"]["content"][0]["text"],
+            "approved result",
+        )
+
+    def test_tool_invocation_rejects_oversized_arguments(self):
+        server = self.create_stdio_server(allowed_tools=["fixture_read"])
+        self.registry.connect(server["id"])
+
+        from mcp_connections import MCPConnectionRegistryError
+        with self.assertRaisesRegex(MCPConnectionRegistryError, "256 KiB"):
+            self.registry.call_tool(server["id"], "fixture_read", {"text": "x" * (256 * 1024)})
 
     def test_status_stops_session_when_server_is_disabled(self):
         server = self.create_stdio_server()
