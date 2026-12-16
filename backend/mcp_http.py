@@ -747,6 +747,10 @@ class MCPHTTPProbe:
                 raise MCPHTTPProbeError(f"The remote MCP returned HTTP {response.status_code}.")
 
             result = self._parse_jsonrpc_response(response, request_id)
+            if result.get("resultType") != "complete":
+                raise MCPHTTPProbeError(
+                    "The modern MCP tools/list response was not a complete result."
+                )
             page, next_cursor = self._check_page(result)
             tools.extend(page)
             if len(tools) > MAX_DISCOVERED_TOOLS:
