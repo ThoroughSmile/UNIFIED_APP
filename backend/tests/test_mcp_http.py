@@ -453,6 +453,49 @@ class MCPHTTPProbeTests(unittest.TestCase):
 
         self.assertEqual(invoked, [])
 
+    def test_cancellation_during_remote_discovery_prevents_tool_dispatch(self):
+        cancel_event = threading.Event()
+        invoked = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/list":
+                cancel_event.set()
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{
+                            "name": "lookup",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string"}},
+                            },
+                        }],
+                    },
+                })
+            if payload.get("method") == "tools/call":
+                invoked.append(payload)
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"resultType": "complete", "content": []},
+            })
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["lookup"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            with self.assertRaisesRegex(MCPHTTPProbeError, "cancelled"):
+                probe.call_tool(
+                    server["id"],
+                    "lookup",
+                    {"query": "sample"},
+                    cancel_event=cancel_event,
+                )
+
+        self.assertEqual(invoked, [])
+
     def test_modern_tool_call_base64_encodes_non_ascii_parameter_header_values(self):
         observed = []
         def handler(request):

@@ -236,6 +236,7 @@ class MCPToolOrchestrator:
                     target.server_id,
                     target.tool_name,
                     arguments,
+                    cancel_event=cancel_event,
                 )
             return self.connection_registry.call_tool(
                 target.server_id,

@@ -401,6 +401,14 @@ class MCPHTTPProbe:
         self.total_timeout = total_timeout
         self.transport_factory = transport_factory
 
+    @staticmethod
+    def _check_cancelled(cancel_event: Any | None) -> None:
+        """Prevent additional remote requests after the requesting chat is cancelled."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise MCPHTTPProbeError(
+                "The remote MCP tool call was cancelled; no further requests will be sent."
+            )
+
     def _load_server(self, server_id: str) -> dict[str, Any]:
         try:
             config = self.config_service.repository.load()
@@ -1178,6 +1186,7 @@ class MCPHTTPProbe:
         arguments: dict[str, Any],
         tools: list[dict[str, Any]],
         page_count: int,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         current_server, tool = self._authorize_tool_call(
             server_id, started_server, credentials, tool_name, tools
@@ -1186,6 +1195,7 @@ class MCPHTTPProbe:
             validate_tool_arguments(tool.get("inputSchema"), arguments)
         except MCPToolSchemaError as error:
             raise MCPHTTPProbeError(str(error)) from error
+        self._check_cancelled(cancel_event)
         request_id = page_count + 1
         metadata = {
             "io.modelcontextprotocol/protocolVersion": LATEST_PROTOCOL_VERSION,
@@ -1219,6 +1229,7 @@ class MCPHTTPProbe:
             deadline=deadline,
             extra_headers=extra_headers,
         )
+        self._check_cancelled(cancel_event)
         if response.status_code == 400:
             modern_error = self._modern_error(response.body, request_id)
             if modern_error is not None:
@@ -1255,10 +1266,12 @@ class MCPHTTPProbe:
         tool_name: str,
         arguments: dict[str, Any],
         requested_version: str,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         session_id: str | None = None
         negotiated = requested_version
         try:
+            self._check_cancelled(cancel_event)
             initialized = self._legacy_post(
                 connection,
                 credential_headers,
@@ -1280,6 +1293,7 @@ class MCPHTTPProbe:
                 raise MCPHTTPProbeError(
                     f"The remote MCP initialize request failed (HTTP {initialized.status_code})."
                 )
+            self._check_cancelled(cancel_event)
             initialized_result = self._parse_jsonrpc_response(initialized, 1)
             negotiated_value = initialized_result.get("protocolVersion")
             if negotiated_value not in LEGACY_PROTOCOL_VERSIONS:
@@ -1287,6 +1301,7 @@ class MCPHTTPProbe:
             negotiated = negotiated_value
             session_id = initialized.headers.get("mcp-session-id")
 
+            self._check_cancelled(cancel_event)
             self._legacy_post(
                 connection,
                 credential_headers,
@@ -1302,6 +1317,7 @@ class MCPHTTPProbe:
             cursor: str | None = None
             page_count = 0
             for request_id in range(2, MAX_TOOL_PAGES + 2):
+                self._check_cancelled(cancel_event)
                 if time.monotonic() >= deadline:
                     raise MCPHTTPProbeError("Remote MCP tool invocation exceeded its total time limit.")
                 page_count += 1
@@ -1320,6 +1336,7 @@ class MCPHTTPProbe:
                 )
                 if response.status_code < 200 or response.status_code >= 300:
                     raise MCPHTTPProbeError(f"The remote MCP tools/list request failed (HTTP {response.status_code}).")
+                self._check_cancelled(cancel_event)
                 page, next_cursor = self._check_page(self._parse_jsonrpc_response(response, request_id))
                 tools.extend(page)
                 if len(tools) > MAX_DISCOVERED_TOOLS:
@@ -1344,6 +1361,7 @@ class MCPHTTPProbe:
                 validate_tool_arguments(tool.get("inputSchema"), arguments)
             except MCPToolSchemaError as error:
                 raise MCPHTTPProbeError(str(error)) from error
+            self._check_cancelled(cancel_event)
             request_id = page_count + 2
             response = self._legacy_post(
                 connection,
@@ -1358,6 +1376,7 @@ class MCPHTTPProbe:
                 session_id=session_id,
                 deadline=deadline,
             )
+            self._check_cancelled(cancel_event)
             if response.status_code < 200 or response.status_code >= 300:
                 raise MCPHTTPProbeError(f"The remote MCP tools/call request failed (HTTP {response.status_code}).")
             result = self._parse_jsonrpc_response(response, request_id)
@@ -1381,8 +1400,11 @@ class MCPHTTPProbe:
         server_id: str,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
+        *,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
-        """Invoke a fresh, explicitly approved tool over one request-scoped HTTP session."""
+        """Invoke an approved remote tool with cooperative chat-cancellation checks."""
+        self._check_cancelled(cancel_event)
         if not isinstance(arguments, dict):
             raise MCPHTTPProbeError("Remote MCP tool arguments must be a JSON object.")
         try:
@@ -1434,7 +1456,9 @@ class MCPHTTPProbe:
                     tool_name,
                     arguments,
                     fallback.protocol_version or LEGACY_PROTOCOL_VERSIONS[0],
+                    cancel_event=cancel_event,
                 )
+            self._check_cancelled(cancel_event)
             filtered_tools = self._filter_http_tools(started_server, tools)
             return self._call_modern_tool(
                 connection,
@@ -1447,6 +1471,7 @@ class MCPHTTPProbe:
                 arguments,
                 filtered_tools,
                 page_count,
+                cancel_event=cancel_event,
             )
         finally:
             connection.close()

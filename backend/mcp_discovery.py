@@ -237,9 +237,18 @@ class MCPDiscoveryService:
         server_id: str,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
+        *,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
-        """Invoke an explicitly approved tool on a request-scoped remote HTTP server."""
+        """Invoke an approved remote HTTP tool with cooperative cancellation checks."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise MCPDiscoveryError("The remote MCP tool call was cancelled before dispatch.")
         server = self._load_server(server_id)
         if server.get("transport") != "http":
             raise MCPDiscoveryError("This invocation path supports remote HTTP MCP servers only.")
-        return self.http_probe.call_tool(server_id, tool_name, arguments)
+        return self.http_probe.call_tool(
+            server_id,
+            tool_name,
+            arguments,
+            cancel_event=cancel_event,
+        )

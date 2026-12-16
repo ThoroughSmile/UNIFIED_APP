@@ -43,7 +43,7 @@ class FakeDiscovery:
             "tools": list(self.tools_by_server.get(server_id, [])),
         }
 
-    def call_tool(self, server_id, tool_name, arguments):
+    def call_tool(self, server_id, tool_name, arguments, *, cancel_event=None):
         self.calls.append((server_id, tool_name, arguments))
         return {"server_id": server_id, "tool": tool_name, "result": {"remote": True}}
 
