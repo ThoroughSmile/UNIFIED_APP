@@ -15,6 +15,7 @@ class MCPToolPolicyTests(unittest.TestCase):
             "id": "local",
             "enabled": True,
             "disabled_tools": ["delete_file"],
+            "allowed_tools": ["read_file", "search_files"],
         }
         self.tools = [
             {"name": "read_file", "description": "Read a file"},
@@ -42,6 +43,15 @@ class MCPToolPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(MCPToolPolicyError, "not in the current MCP inventory"):
             MCPToolPolicy.authorize_tool_call(self.server, "unknown_tool", self.tools)
 
+    def test_unapproved_tool_is_denied_by_default(self):
+        unapproved_server = {
+            "id": "fresh",
+            "enabled": True,
+            "disabled_tools": [],
+        }
+        with self.assertRaisesRegex(MCPToolPolicyError, "not been explicitly approved"):
+            MCPToolPolicy.authorize_tool_call(unapproved_server, "read_file", self.tools)
+
     def test_disabled_tool_is_denied_even_if_caller_has_stale_inventory(self):
         with self.assertRaisesRegex(MCPToolPolicyError, "disabled by MCP policy"):
             MCPToolPolicy.authorize_tool_call(self.server, "delete_file", self.tools)
@@ -58,8 +68,10 @@ class MCPToolPolicyTests(unittest.TestCase):
 
     def test_invalid_or_unavailable_policy_fails_closed(self):
         for invalid in (
-            {"enabled": "true", "disabled_tools": []},
-            {"enabled": True, "disabled_tools": None},
+            {"enabled": "true", "disabled_tools": [], "allowed_tools": ["read_file"]},
+            {"enabled": True, "disabled_tools": None, "allowed_tools": ["read_file"]},
+            {"enabled": True, "disabled_tools": [], "allowed_tools": None},
+            {"enabled": True, "disabled_tools": [], "allowed_tools": ["read_file", "read_file"]},
             {"enabled": True, "disabled_tools": ["read_file", "read_file"]},
             {"enabled": True, "disabled_tools": [" read_file"]},
             {"enabled": True, "disabled_tools": [42]},
