@@ -479,7 +479,7 @@ class MCPHTTPProbe:
             return payload
         return None
 
-    def _read_response(self, response: httpx.Response) -> bytes:
+    def _read_response(self, response: httpx.Response, deadline: float | None = None) -> bytes:
         content_length = response.headers.get("Content-Length")
         if content_length:
             try:
@@ -491,6 +491,8 @@ class MCPHTTPProbe:
         body = bytearray()
         try:
             for chunk in response.iter_bytes():
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
                 body.extend(chunk)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise MCPHTTPProbeError("The remote MCP response exceeded the 2 MiB safety limit.")
@@ -509,6 +511,7 @@ class MCPHTTPProbe:
         protocol_version: str | None,
         modern: bool,
         expect_response: bool = True,
+        deadline: float | None = None,
     ) -> HTTPResult:
         try:
             encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -525,7 +528,7 @@ class MCPHTTPProbe:
                 "User-Agent": f"{CLIENT_NAME}/{CLIENT_VERSION}",
             }
         )
-        if protocol_version:
+        if protocol_version and (modern or protocol_version != "2025-03-26"):
             headers["MCP-Protocol-Version"] = protocol_version
         if modern:
             headers["Mcp-Method"] = str(message.get("method", ""))
@@ -536,7 +539,7 @@ class MCPHTTPProbe:
             response_headers = dict(response.headers)
             if status in {301, 302, 303, 307, 308}:
                 raise MCPHTTPProbeError("Remote MCP redirects are disabled for security.")
-            body = self._read_response(response)
+            body = self._read_response(response, deadline)
 
             if expect_response:
                 if status < 200 or status >= 300:
@@ -688,6 +691,7 @@ class MCPHTTPProbe:
                 message,
                 protocol_version=LATEST_PROTOCOL_VERSION,
                 modern=True,
+                deadline=deadline,
             )
             if response.status_code == 400:
                 modern_error = self._modern_error(response.body, request_id)
@@ -737,6 +741,7 @@ class MCPHTTPProbe:
         protocol_version: str | None,
         session_id: str | None,
         expect_response: bool = True,
+        deadline: float | None = None,
     ) -> HTTPResult:
         headers = dict(credential_headers)
         if session_id:
@@ -748,6 +753,7 @@ class MCPHTTPProbe:
             protocol_version=protocol_version,
             modern=False,
             expect_response=expect_response,
+            deadline=deadline,
         )
         return response
 
@@ -758,49 +764,61 @@ class MCPHTTPProbe:
         deadline: float,
         requested_version: str,
     ) -> tuple[list[dict[str, Any]], str, int]:
-        initialized = self._legacy_post(
-            connection,
-            credential_headers,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": requested_version,
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": CLIENT_NAME,
-                        "version": CLIENT_VERSION,
+        session_id: str | None = None
+        negotiated = requested_version
+        try:
+            initialized = self._legacy_post(
+                connection,
+                credential_headers,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": requested_version,
+                        "capabilities": {},
+                        "clientInfo": {
+                            "name": CLIENT_NAME,
+                            "version": CLIENT_VERSION,
+                        },
                     },
                 },
-            },
-            protocol_version=None,
-            session_id=None,
-        )
-        if initialized.status_code < 200 or initialized.status_code >= 300:
-            raise MCPHTTPProbeError(f"The remote MCP initialize request failed (HTTP {initialized.status_code}).")
-        result = self._parse_jsonrpc_response(initialized, 1)
-        negotiated = result.get("protocolVersion")
-        if negotiated not in LEGACY_PROTOCOL_VERSIONS:
-            raise MCPHTTPProbeError("The remote MCP negotiated an unsupported legacy protocol version.")
-        session_id = initialized.headers.get("mcp-session-id")
-        self._legacy_post(
-            connection,
-            credential_headers,
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            protocol_version=negotiated,
-            session_id=session_id,
-            expect_response=False,
-        )
+                protocol_version=None,
+                session_id=None,
+                deadline=deadline,
+            )
+            if initialized.status_code < 200 or initialized.status_code >= 300:
+                raise MCPHTTPProbeError(
+                    f"The remote MCP initialize request failed (HTTP {initialized.status_code})."
+                )
+            result = self._parse_jsonrpc_response(initialized, 1)
+            negotiated_value = result.get("protocolVersion")
+            if negotiated_value not in LEGACY_PROTOCOL_VERSIONS:
+                raise MCPHTTPProbeError(
+                    "The remote MCP negotiated an unsupported legacy protocol version."
+                )
+            negotiated = negotiated_value
+            session_id = initialized.headers.get("mcp-session-id")
 
-        tools: list[dict[str, Any]] = []
-        seen_cursors: set[str] = set()
-        cursor: str | None = None
-        page_count = 0
-        try:
+            self._legacy_post(
+                connection,
+                credential_headers,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                protocol_version=negotiated,
+                session_id=session_id,
+                expect_response=False,
+                deadline=deadline,
+            )
+
+            tools: list[dict[str, Any]] = []
+            seen_cursors: set[str] = set()
+            cursor: str | None = None
+            page_count = 0
             for request_id in range(2, MAX_TOOL_PAGES + 2):
                 if time.monotonic() >= deadline:
-                    raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
+                    raise MCPHTTPProbeError(
+                        "Remote MCP discovery exceeded its total time limit."
+                    )
                 page_count += 1
                 params = {"cursor": cursor} if cursor else {}
                 response = self._legacy_post(
@@ -814,11 +832,14 @@ class MCPHTTPProbe:
                     },
                     protocol_version=negotiated,
                     session_id=session_id,
+                    deadline=deadline,
                 )
                 if response.status_code < 200 or response.status_code >= 300:
-                    raise MCPHTTPProbeError(f"The remote MCP tools/list request failed (HTTP {response.status_code}).")
-                result = self._parse_jsonrpc_response(response, request_id)
-                page, next_cursor = self._check_page(result)
+                    raise MCPHTTPProbeError(
+                        f"The remote MCP tools/list request failed (HTTP {response.status_code})."
+                    )
+                page_result = self._parse_jsonrpc_response(response, request_id)
+                page, next_cursor = self._check_page(page_result)
                 tools.extend(page)
                 if len(tools) > MAX_DISCOVERED_TOOLS:
                     raise MCPHTTPProbeError(
@@ -832,6 +853,7 @@ class MCPHTTPProbe:
                     )
                 seen_cursors.add(next_cursor)
                 cursor = next_cursor
+
             raise MCPHTTPProbeError(
                 f"The remote MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
             )
@@ -854,11 +876,12 @@ class MCPHTTPProbe:
         headers = dict(credential_headers)
         headers.update(
             {
-                "MCP-Protocol-Version": protocol_version,
                 "Mcp-Session-Id": session_id,
                 "User-Agent": f"{CLIENT_NAME}/{CLIENT_VERSION}",
             }
         )
+        if protocol_version != "2025-03-26":
+            headers["MCP-Protocol-Version"] = protocol_version
         try:
             response = connection.send("DELETE", headers=headers)
             response.close()
