@@ -693,8 +693,9 @@ class LlamaCppRuntimeManager:
         context_length: int,
         threads: int,
         gpu_layers: int = 0,
+        reasoning_budget: int = -1,
     ) -> list[str]:
-        return [
+        arguments = [
             str(binary),
             "--model", str(model_path),
             "--host", "127.0.0.1",
@@ -705,6 +706,9 @@ class LlamaCppRuntimeManager:
             "--alias", Path(model_path).name,
             "--jinja",
         ]
+        if reasoning_budget >= 0:
+            arguments.extend(["--reasoning-budget", str(reasoning_budget)])
+        return arguments
 
     def start_model(
         self,
@@ -713,6 +717,7 @@ class LlamaCppRuntimeManager:
         context_length: int = 10_240,
         threads: int | None = None,
         gpu_layers: int = 0,
+        reasoning_budget: int = -1,
     ) -> dict[str, Any]:
         with self._lock:
             if context_length < 256 or context_length > 1_048_576:
@@ -721,6 +726,8 @@ class LlamaCppRuntimeManager:
             selected_threads = max(1, min(256, int(threads if threads is not None else max(1, cpu_count - 1))))
             if gpu_layers < 0 or gpu_layers > 512:
                 raise LlamaRuntimeError("GPU layer count must be between 0 and 512.")
+            if reasoning_budget < -1 or reasoning_budget > 32768:
+                raise LlamaRuntimeError("Reasoning token budget must be -1 or between 0 and 32,768.")
             if self.binary_path is None:
                 raise LlamaRuntimeError("The llama.cpp runtime is not installed. Set it up before loading a model.")
             model_path = self.resolve_model(model_id)
@@ -742,6 +749,7 @@ class LlamaCppRuntimeManager:
                 context_length=context_length,
                 threads=selected_threads,
                 gpu_layers=gpu_layers,
+                reasoning_budget=reasoning_budget,
             )
             safe_log_name = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:16]
             log_path = self.logs_directory / f"llama-server-{safe_log_name}.log"
@@ -771,6 +779,7 @@ class LlamaCppRuntimeManager:
                     "context_length": context_length,
                     "threads": selected_threads,
                     "gpu_layers": gpu_layers,
+                    "reasoning_budget": reasoning_budget,
                     "backend": "cpu",
                 }
                 self._load_started_at = time.monotonic()
