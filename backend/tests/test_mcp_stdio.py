@@ -26,8 +26,12 @@ class MemoryCredentialStore:
 
 def make_server_script(*, repeat_cursor=False, malformed_json=False):
     if malformed_json:
-        return """import sys
-print('this is not JSON-RPC', flush=True)
+        return """import json, sys
+for raw in sys.stdin:
+    request = json.loads(raw)
+    if request.get('method') == 'initialize':
+        print('this is not JSON-RPC', flush=True)
+        break
 """
     cursor_result = (
         '{"tools":[{"name":"second_tool","description":"second"}],"nextCursor":"next"}'
