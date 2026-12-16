@@ -51,6 +51,7 @@ from mcp_stdio import (
     MCPStdioTransportError,
 )
 from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
+from mcp_policy import MCPToolPolicyError
 
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
@@ -646,6 +647,14 @@ def unsupported_lab_settings(
 class LabFeedbackRequest(BaseModel):
     rating: int | None = Field(default=None, ge=1, le=5)
     notes: str = Field(default="", max_length=4000)
+
+
+class MCPToolPermissionRequest(BaseModel):
+    enabled: bool
+
+
+class MCPToolCallRequest(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 @app.get("/api/health")
@@ -1523,6 +1532,87 @@ def test_mcp_server(server_id: str) -> dict:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/tools/{tool_name}/permission")
+def set_mcp_tool_permission(
+    server_id: str,
+    tool_name: str,
+    payload: MCPToolPermissionRequest,
+) -> dict:
+    """Persist or revoke explicit user approval for one currently discovered tool."""
+    try:
+        cached_discovery = None
+        if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
+            cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        discovery = mcp_discovery_service.test_server(
+            server_id,
+            cached_discovery=cached_discovery,
+        )
+        if not any(item.get("name") == tool_name for item in discovery.get("tools", [])):
+            raise HTTPException(status_code=404, detail="The requested tool is not in the current MCP inventory.")
+
+        config = mcp_config_service.repository.load()
+        servers = config.get("servers") if isinstance(config, dict) else None
+        current = next(
+            (item for item in servers or [] if isinstance(item, dict) and item.get("id") == server_id),
+            None,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        allowed = list(current.get("allowed_tools", []))
+        if payload.enabled and tool_name not in allowed:
+            allowed.append(tool_name)
+        elif not payload.enabled:
+            allowed = [name for name in allowed if name != tool_name]
+
+        updated = mcp_config_service.update_server(server_id, {"allowed_tools": allowed})
+        connection = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {
+            "server": updated,
+            "tool": tool_name,
+            "approved": payload.enabled,
+            "connection": connection,
+        }
+    except HTTPException:
+        raise
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError, KeyError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPDiscoveryDisabledError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (MCPConfigConflictError, MCPConfigError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/tools/{tool_name}/call")
+def call_mcp_tool(
+    server_id: str,
+    tool_name: str,
+    payload: MCPToolCallRequest,
+) -> dict:
+    """Invoke one approved tool on an already connected local stdio MCP server."""
+    try:
+        if mcp_connection_registry.config_service is not mcp_config_service:
+            raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
+        return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
+    except HTTPException:
+        raise
+    except MCPToolPolicyError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPStdioServerNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPStdioProbeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.delete("/api/mcp/servers/{server_id}")
