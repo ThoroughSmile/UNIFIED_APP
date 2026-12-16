@@ -139,7 +139,8 @@ class MCPToolOrchestrator:
                     dict(raw_schema) if isinstance(raw_schema, Mapping)
                     else {"type": "object", "properties": {}}
                 )
-                if schema.get("type", "object") != "object":
+                schema.setdefault("type", "object")
+                if schema.get("type") != "object":
                     continue
                 try:
                     schema_bytes = json.dumps(
