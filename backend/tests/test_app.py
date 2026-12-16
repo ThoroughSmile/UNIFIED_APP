@@ -496,7 +496,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 return False
 
             async def aiter_lines(self):
-                event = {"type": "message.delta", "content": "partial answer before stop"}
+                event = {"choices": [{"index": 0, "delta": {"content": "partial answer before stop"}}]}
                 yield "data: " + json.dumps(event)
 
         class FakeAsyncClient:
@@ -1243,7 +1243,8 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         adapter = FakeAdapter()
         snapshot = {
             "connected": True,
-            "api_mode": "lm_studio_native",
+            "api_mode": "openai_compatible",
+            "base_url": "http://127.0.0.1:9931",
         }
 
         async def fake_snapshot():
