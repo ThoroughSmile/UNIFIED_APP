@@ -1060,6 +1060,419 @@ export default function App() {
             </section>
           </div>
         ) : tab === "chat" ? (
+          <div className="conversation-history">
+            <input
+              className="conversation-search"
+              type="search"
+              value={conversationSearch}
+              onChange={(event) => setConversationSearch(event.target.value)}
+              placeholder="Search conversations…"
+              aria-label="Search conversations by title or message"
+              disabled={chatSending}
+            />
+            {conversations.map((item) => (
+              <div className="conversation-row" key={item.id}>
+                <button
+                  type="button"
+                  className={"conversation-item" + (activeConversationId === item.id ? " active" : "")}
+                  onClick={() => openConversation(item.id)}
+                  disabled={chatSending}
+                  title={item.title}
+                >{item.title}</button>
+                <div className="conversation-actions">
+                  <button className="conversation-action" type="button" onClick={() => renameConversation(item)} disabled={chatSending} title="Rename conversation" aria-label={"Rename " + item.title}>✎</button>
+                  <button className="conversation-action" type="button" onClick={() => exportConversation(item)} title="Export conversation as JSON" aria-label={"Export " + item.title}>↓</button>
+                  <button className="conversation-action danger" type="button" onClick={() => deleteConversation(item)} disabled={chatSending} title="Delete conversation" aria-label={"Delete " + item.title}>×</button>
+                </div>
+              </div>
+            ))}
+            {!conversations.length && (
+              <p className="sidebar-empty">{conversationSearch.trim() ? "No matching conversations." : "No saved conversations yet."}</p>
+            )}
+          </div>
+        ) : (
+          <div className="sidebar-model-list">
+            {mcpServers.map((server) => (
+              <button className="sidebar-model" key={server.id} type="button" onClick={() => setTab("mcp")} title={server.name}>
+                <span className="model-dot" />
+                <span className="sidebar-model-text">
+                  <strong>{server.name}</strong>
+                  <small>{server.transport.toUpperCase()} · {server.enabled ? "Enabled" : "Disabled"}</small>
+                </span>
+              </button>
+            ))}
+            {!mcpServers.length && <p className="sidebar-empty">No MCP servers configured.</p>}
+          </div>
+        )}
+
+        <div className="sidebar-runtime">
+          <div className={"runtime-dot" + (connection.connected ? " online" : "")} />
+          <div><strong>{connection.runtime?.ready ? "llama.cpp running" : connection.runtime?.installed ? "llama.cpp ready to load" : "Runtime not installed"}</strong><small>{connection.runtime?.runtime_version ? "Managed by Workspace · " + connection.runtime.runtime_version : "Managed by Workspace"}</small></div>
+        </div>
+      </aside>
+
+      <main className="workspace-main">
+        <header className="workspace-topbar">
+          <div>
+            <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
+            <h1>{tab === "lab" ? "Model Lab" : tab === "chat" ? "Chat" : "MCP Servers"}</h1>
+          </div>
+          <div className="topbar-right">
+            <span className={"connection-pill" + (connection.connected ? " online" : "")}>
+              <i />{connection.connected ? "Connected" : "Disconnected"}
+            </span>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh workspace">↻</button>
+          </div>
+        </header>
+
+        {tab === "lab" ? (
+          <div className="lab-page">
+            {!connection.runtime?.installed && (
+              <section className="panel runtime-setup-panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">LOCAL INFERENCE ENGINE</div>
+                    <h2>Set up llama.cpp</h2>
+                    <p>Workspace downloads, verifies, installs, starts, and manages its own llama.cpp runtime. No separate model server is required.</p>
+                  </div>
+                  <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
+                    {runtimeBusy ? "Installing…" : "Install runtime"}
+                  </button>
+                </div>
+                {runtimeBusy && <p className="inline-hint">The verified runtime package is being downloaded. Keep Workspace open.</p>}
+              </section>
+            )}
+
+            {connection.runtime?.installed && (
+              <section className="panel model-import-panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">WORKSPACE MODEL STORAGE</div>
+                    <h2>Import a GGUF model</h2>
+                    <p>Choose a local GGUF file. Workspace copies it into its managed model library.</p>
+                  </div>
+                  <label className="button secondary" htmlFor="workspace-model-file">
+                    {modelImportBusy ? "Importing…" : "Choose GGUF file"}
+                  </label>
+                  <input
+                    id="workspace-model-file"
+                    type="file"
+                    accept=".gguf,application/octet-stream"
+                    onChange={importModelFile}
+                    disabled={modelImportBusy}
+                    hidden
+                  />
+                </div>
+                {modelImportBusy && <p className="inline-hint">Importing the selected model into Workspace storage.</p>}
+              </section>
+            )}
+
+            {!connection.connected && connection.runtime?.installed && connection.models.length > 0 && (
+              <div className="notice">
+                <strong>llama.cpp is not running.</strong>
+                <span>Select a model below and choose Load model. Workspace will start its managed inference process.</span>
+                {connection.message && <small>{connection.message}</small>}
+              </div>
+            )}
+
+            {!connection.runtime?.installed && connection.message && (
+              <div className="notice">
+                <strong>Runtime setup required.</strong>
+                <span>{connection.message}</span>
+              </div>
+            )}
+
+            <section className="model-manager panel">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">MODEL MANAGEMENT</div>
+                  <h2>Local models</h2>
+                  <p>Choose a model stored in Workspace and load it for testing.</p>
+                </div>
+                <div className="model-count">{connection.models.length} found</div>
+              </div>
+              <div className="model-manager-body">
+                <div className="model-picker-wrap">
+                  <label htmlFor="model-picker">Selected model</label>
+                  <select id="model-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
+                    <option value="">Choose a model…</option>
+                    {connection.models.map((item) => (
+                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
+                    ))}
+                  </select>
+                  {currentModel && (
+                    <div className="selected-model-details">
+                      <ModelMeta model={currentModel} />
+                      <div className="model-detail-line">
+                        <span>{currentModel.publisher || "Local model"}</span>
+                        <span>Max context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
+                        <ModelStatus loaded={isLoaded} />
+                      </div>
+                      {connection.system_memory && (
+                        <div className="system-memory-summary">
+                          Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
+                          <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
+                        </div>
+                      )}
+                      {currentModel.size_bytes && (
+                        <p className="model-memory-note">
+                          Model files: {formatBytes(currentModel.size_bytes)}. Actual loading memory can be higher because of runtime overhead and context cache.
+                        </p>
+                      )}
+                      {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
+                      {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
+                      {currentModel.reasoning?.allowed_options?.length > 0 && (
+                        <span className="capability-tag">Reasoning controls available</span>
+                      )}
+                      {currentModel.type !== "llm" && (
+                        <span className="capability-tag">Not a text-generation model</span>
+                      )}
+                      {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
+                        <p className="load-result-note">
+                          Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
+                          {lastLoadInfo.resource_metrics?.system_ram_increase_gb != null
+                            ? " · RAM change: " + (lastLoadInfo.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + lastLoadInfo.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"
+                            : ""}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="model-actions">
+                  {runtimeManagementAvailable && (
+                    <div className="load-context">
+                      <label htmlFor="load-context">Context length when loading</label>
+                      <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
+                      {isLoaded && <small>Unload the model before changing its context length.</small>}
+                    </div>
+                  )}
+                  {isLoaded ? (
+                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !runtimeManagementAvailable}>
+                      {modelBusy ? "Working…" : "Unload model"}
+                    </button>
+                  ) : (
+                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !runtimeManagementAvailable}>
+                      {modelBusy ? "Loading…" : "Load model"}
+                    </button>
+                  )}
+                  <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={!currentModel || isLoaded || modelBusy}>
+                    Remove model
+                  </button>
+                </div>
+              </div>
+              {currentModel?.loaded_instances?.length > 0 && (
+                <div className="loaded-config">
+                  {currentModel.loaded_instances.map((instance) => (
+                    <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <div className="lab-grid">
+              <section className="test-setup panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">REPEATABLE TESTS</div>
+                    <h2>Test setup</h2>
+                    <p>Use the same prompt and settings across models for a fair comparison.</p>
+                  </div>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-picker">Prompt library</label>
+                  <div className="test-picker-row">
+                    <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
+                      {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
+                    </select>
+                    <button className="button secondary" type="button" onClick={deleteSelectedTest} disabled={!selectedTestId || tests.find((test) => test.id === selectedTestId)?.is_builtin}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-name">Test name</label>
+                  <input id="test-name" value={testName} onChange={(event) => setTestName(event.target.value)} maxLength={80} />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="test-prompt">User prompt</label>
+                  <textarea id="test-prompt" value={testPrompt} onChange={(event) => setTestPrompt(event.target.value)} rows={6} />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="system-prompt">System prompt <span className="optional">Optional</span></label>
+                  <textarea id="system-prompt" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} placeholder="No system prompt" />
+                </div>
+
+                <div className="settings-heading">GENERATION SETTINGS</div>
+                <div className="settings-grid">
+                  <div className="form-field">
+                    <label htmlFor="temperature">Temperature</label>
+                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} required />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="top-p">Top-p</label>
+                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} required />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
+                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="min-p">Min-p <span className="optional">Optional</span></label>
+                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="repeat-penalty">Repeat penalty</label>
+                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!runtimeManagementAvailable} required />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="max-output">Maximum output tokens</label>
+                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} required />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="reasoning-mode">Reasoning mode</label>
+                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!runtimeManagementAvailable}>
+                      <option value="auto">Automatic</option>
+                      {supportedReasoning.map((option) => (
+                        <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
+                      ))}
+                    </select>
+                    <small>Explicit reasoning controls are not exposed by the current llama.cpp profile.</small>
+                  </div>
+                </div>
+
+
+                <div className="test-actions">
+                  <div className="save-test-controls">
+                    <input value={testCategory} onChange={(event) => setTestCategory(event.target.value)} maxLength={40} aria-label="Test category" placeholder="Category" />
+                    <button className="button secondary" type="button" onClick={saveCustomTest} disabled={!testName.trim() || !testPrompt.trim() || testSaving}>
+                      {testSaving ? "Saving…" : tests.some((test) => test.id === selectedTestId && !test.is_builtin) ? "Save changes" : "Save as test"}
+                    </button>
+                  </div>
+                  <button className="button primary run-button" type="button" onClick={runTest} disabled={!runCanStart}>
+                    {running ? "Running test…" : "Run test"}
+                  </button>
+                </div>
+                {!currentModel && <p className="inline-hint">Select a local model to begin.</p>}
+                {currentModel && currentModel.type !== "llm" && <p className="inline-hint">This model type cannot be tested with text prompts. Choose an LLM instead.</p>}
+                {currentModel && currentModel.type === "llm" && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
+                {statusMessage && <p className="status-message">{statusMessage}</p>}
+              </section>
+
+              <section className="test-result panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">LIVE OUTPUT</div>
+                    <h2>Test result</h2>
+                    <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
+                  </div>
+                  {(liveResponse || activeRun?.response_text) && (
+                    <div className="result-actions">
+                      <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
+                      {activeRun && <button className="button secondary" type="button" onClick={() => restoreRunSetup(activeRun)}>Restore setup</button>}
+                    </div>
+                  )}
+                  {running && <span className="running-indicator"><i /> Running</span>}
+                </div>
+                {runProgress && (
+                  <div className="progress-block">
+                    <div className="progress-label"><span>{runProgress.label}</span>{runProgress.progress != null ? <span>{Math.round(runProgress.progress * 100)}%</span> : null}</div>
+                    {runProgress.progress != null && <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, runProgress.progress * 100)) + "%" }} /></div>}
+                  </div>
+                )}
+                {runError && <div className="notice error">{runError}</div>}
+                <div className="result-text">
+                  {liveResponse || (running && !liveReasoning ? "Waiting for the model…" : "") || (activeRun?.response_text || "")}
+                  {!liveResponse && !running && !activeRun && !runError && <span className="placeholder-text">Run a test to see the model's answer here.</span>}
+                </div>
+                {(liveReasoning || activeRun?.reasoning_text) && (
+                  <ReasoningPanel text={liveReasoning || activeRun?.reasoning_text} />
+                )}
+                {liveMetrics && <ResponseMetrics metrics={liveMetrics} />}
+                {activeRun && !liveMetrics && <ResponseMetrics metrics={activeRun.metrics} />}
+                {running && (
+                  <button className="button stop-button" type="button" onClick={() => runAbortRef.current?.abort()}>
+                    Stop test
+                  </button>
+                )}
+                {activeRun && (
+                  <div className="evaluation-box">
+                    <div className="settings-heading">YOUR QUALITY EVALUATION</div>
+                    <div className="rating-row">
+                      <span>Quality</span>
+                      {[1, 2, 3, 4, 5].map((value) => (
+                        <button key={value} type="button" className={feedbackRating === value ? "rating active" : "rating"} onClick={() => setFeedbackRating(value)}>{value}</button>
+                      ))}
+                      <span className="rating-caption">1 = poor · 5 = excellent</span>
+                    </div>
+                    <textarea value={feedbackNotes} onChange={(event) => setFeedbackNotes(event.target.value)} rows={2} placeholder="Notes: accuracy, instruction following, style, mistakes…" />
+                    <button className="button secondary" type="button" onClick={saveFeedback} disabled={feedbackSaving}>
+                      {feedbackSaving ? "Saving…" : "Save evaluation"}
+                    </button>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <section className="run-history panel">
+              <div className="section-heading">
+                <div>
+                  <div className="eyebrow">SAVED RESULTS</div>
+                  <h2>Test history</h2>
+                  <p>Each run preserves its prompt, model, settings, reasoning, response, and metrics.</p>
+                </div>
+                <div className="history-actions">
+                  <span>{runs.length} runs saved</span>
+                  {compareIds.length > 0 && <button className="button secondary" type="button" onClick={() => setCompareIds([])}>Clear comparison</button>}
+                </div>
+              </div>
+              {compareIds.length > 1 && (
+                <div className="comparison-section">
+                  <div className="comparison-title">Side-by-side comparison ({compareIds.length})</div>
+                  <div className="comparison-grid">
+                    {selectedComparisons.map((run) => (
+                      <article className="comparison-card" key={run.id}>
+                        <strong>{run.model_name}</strong>
+                        <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
+                        <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
+                        <div className="comparison-settings">
+                          {run.settings?.model_parameters || "—"} · {formatQuantization(run.settings?.model_quantization)} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
+                          Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}<br />
+                          Model load: {run.settings?.model_load_metrics?.load_time_seconds == null
+                            ? "Not measured in workspace"
+                            : run.settings.model_load_metrics.load_time_seconds.toFixed(2) + " s"} · RAM change: {run.settings?.model_load_metrics?.resource_metrics?.system_ram_increase_gb == null
+                            ? "—"
+                            : (run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"}
+                        </div>
+                        <p>{run.response_text || "(No response text)"}</p>
+                        <ReasoningPanel text={run.reasoning_text} />
+                        <ResponseMetrics metrics={run.metrics} compact />
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="run-list">
+                {runs.map((run) => (
+                  <RunCard
+                    key={run.id}
+                    run={run}
+                    active={run.id === activeRunId}
+                    comparing={compareIds.includes(run.id)}
+                    onOpen={() => {
+                      setActiveRunId(run.id);
+                      setLiveResponse("");
+                      setLiveReasoning("");
+                      setLiveMetrics(null);
+                    }}
+                    onCompare={() => toggleCompare(run.id)}
+                  />
+                ))}
+                {!runs.length && <div className="empty-state">No test runs saved yet. Run your first prompt above.</div>}
+              </div>
+              <p className="comparison-hint">Select Compare on two or more runs to compare their answers and measurements. Runs are performed one at a time to avoid competing for your system memory.</p>
+            </section>
+          </div>
+        ) : tab === "chat" ? (
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
@@ -1085,6 +1498,55 @@ export default function App() {
                   <p>Your conversations stay on this computer.</p>
                 </div>
               ) : (
+                <div className="chat-message-list">
+                  {messages.map((item) => (
+                    <article className={"message " + item.role} key={item.id}>
+                      <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
+                      <div className="message-body">
+                        <div className="message-heading">
+                          <div className="message-author">{item.role === "user" ? "You" : "Assistant"}</div>
+                          <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
+                        </div>
+                        <div className="message-content">{item.content}</div>
+                        <ReasoningPanel text={item.reasoning} />
+                        <ToolCallsPanel toolCalls={item.tool_calls || item.metrics?.tool_calls} />
+                        {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
+                      </div>
+                    </article>
+                  ))}
+                  <div ref={chatBottomRef} />
+                </div>
+              )}
+            </section>
+            {chatError && <div className="chat-error">{chatError}</div>}
+            <form className="chat-composer" onSubmit={sendChatMessage}>
+              <textarea
+                ref={chatInputRef}
+                value={chatDraft}
+                onChange={(event) => setChatDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendChatMessage();
+                  }
+                }}
+                rows={3}
+                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Settings first…"}
+                disabled={chatSending || !loadedModels.length}
+              />
+              <div className="composer-bottom">
+                <span>Enter to send · Shift + Enter for a new line</span>
+                <div className="composer-actions">
+                  <button className="button secondary" type="button" onClick={pasteChatText} disabled={chatSending || !loadedModels.length}>Paste</button>
+                  <button className="button secondary" type="button" onClick={() => copyText(chatDraft)} disabled={!chatDraft}>Copy draft</button>
+                  {chatSending
+                    ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
+                    : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
+                </div>
+              </div>
+            </form>
+          </div>
+        ) : (
           <div className="mcp-page">
             <section className="panel mcp-overview">
               <div className="section-heading">
