@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 
@@ -211,7 +212,7 @@ function RunCard({ run, active, comparing, onOpen, onCompare }) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("lab");
+  const [tab, setTab] = useState("chat");
   const [connection, setConnection] = useState({
     connected: false, api_mode: "unavailable", models: [], message: "Checking Workspace runtime…",
   });
@@ -219,6 +220,8 @@ export default function App() {
   const [modelBusy, setModelBusy] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [modelImportBusy, setModelImportBusy] = useState(false);
+  const [modelDownloadUrl, setModelDownloadUrl] = useState("");
+  const [modelDownloadBusy, setModelDownloadBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
   const [lastLoadInfo, setLastLoadInfo] = useState(null);
   const [tests, setTests] = useState([]);
@@ -537,6 +540,40 @@ export default function App() {
     }
   }
 
+  async function addMcpServerFolder() {
+    let selectedPath;
+    try {
+      selectedPath = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose an MCP server folder",
+      });
+    } catch (error) {
+      setMcpError("Could not open the folder picker: " + error.message);
+      return;
+    }
+    if (!selectedPath) return;
+
+    setMcpBusy("add");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const result = await apiJson("/api/mcp/servers/import-directory", {
+        method: "POST",
+        body: JSON.stringify({ path: selectedPath }),
+      });
+      await refreshMcpData();
+      setMcpBusy("");
+      if (result.server) {
+        await connectMcpServer(result.server);
+      }
+      setMcpMessage((result.server?.name || "Server") + " added.");
+    } catch (error) {
+      setMcpError("Could not add this folder: " + error.message);
+      setMcpBusy("");
+    }
+  }
+
   async function connectMcpServer(server) {
     if (server.transport !== "stdio" || !server.enabled) return;
     setMcpBusy(server.id + ":connect");
@@ -640,7 +677,6 @@ export default function App() {
 
   useEffect(() => {
     refreshConnection();
-    refreshLabData();
     refreshConversations();
     refreshMcpData();
   }, [refreshConnection, refreshLabData, refreshConversations, refreshMcpData]);
@@ -746,6 +782,27 @@ export default function App() {
     } finally {
       event.target.value = "";
       setModelImportBusy(false);
+    }
+  }
+
+  async function downloadModelFromLink() {
+    const url = modelDownloadUrl.trim();
+    if (!url || modelDownloadBusy) return;
+    setModelDownloadBusy(true);
+    setStatusMessage("Downloading model…");
+    try {
+      const result = await apiJson("/api/models/download", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+      await refreshConnection();
+      if (result.model?.id) setSelectedModel(result.model.id);
+      setModelDownloadUrl("");
+      setStatusMessage("Model added.");
+    } catch (error) {
+      setStatusMessage("Could not download model: " + error.message);
+    } finally {
+      setModelDownloadBusy(false);
     }
   }
 
@@ -1256,46 +1313,24 @@ export default function App() {
           <div><strong>LOCAL AI</strong><span>WORKSPACE</span></div>
         </div>
         <div className="primary-nav">
-          <button className={tab === "lab" ? "active" : ""} type="button" onClick={() => setTab("lab")}>
-            <span>◫</span> Model Lab
-          </button>
           <button className={tab === "chat" ? "active" : ""} type="button" onClick={() => setTab("chat")}>
             <span>▤</span> Chat
           </button>
           <button className={tab === "mcp" ? "active" : ""} type="button" onClick={() => { setTab("mcp"); refreshMcpData(); }}>
             <span>⌘</span> MCP
           </button>
+          <button className={tab === "settings" ? "active" : ""} type="button" onClick={() => { setTab("settings"); refreshConnection(); }}>
+            <span>⚙</span> Settings
+          </button>
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : tab === "chat" ? "CONVERSATIONS" : "MCP SERVERS"}</span>
-          {tab === "lab" && <button type="button" onClick={refreshConnection} title="Refresh models">↻</button>}
+          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : "SETTINGS"}</span>
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
-          {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh MCP servers">↻</button>}
+          {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh servers">↻</button>}
         </div>
 
-        {tab === "lab" ? (
-          <div className="sidebar-model-list">
-            {connection.models.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={"sidebar-model" + (selectedModel === item.id ? " active" : "")}
-                onClick={() => setSelectedModel(item.id)}
-              >
-                <span className="model-dot" />
-                <span className="sidebar-model-text">
-                  <strong>{item.name}</strong>
-                  <small>{item.parameters || item.quantization || item.type}</small>
-                </span>
-                <span className={"mini-state" + (item.is_loaded ? " loaded" : "")} />
-              </button>
-            ))}
-            {!connection.models.length && (
-              <p className="sidebar-empty">{connection.connected ? "No models found." : "Model server unavailable."}</p>
-            )}
-          </div>
-        ) : tab === "chat" ? (
+        {tab === "chat" ? (
           <div className="conversation-history">
             <input
               className="conversation-search"
@@ -1326,389 +1361,167 @@ export default function App() {
               <p className="sidebar-empty">{conversationSearch.trim() ? "No matching conversations." : "No saved conversations yet."}</p>
             )}
           </div>
-        ) : (
+        ) : tab === "mcp" ? (
           <div className="sidebar-model-list">
             {mcpServers.map((server) => (
               <button className="sidebar-model" key={server.id} type="button" onClick={() => setTab("mcp")} title={server.name}>
                 <span className="model-dot" />
-                <span className="sidebar-model-text">
-                  <strong>{server.name}</strong>
-                  <small>{server.transport.toUpperCase()} · {server.enabled ? "Enabled" : "Disabled"}</small>
-                </span>
+                <span className="sidebar-model-text"><strong>{server.name}</strong></span>
               </button>
             ))}
-            {!mcpServers.length && <p className="sidebar-empty">No MCP servers configured.</p>}
+            {!mcpServers.length && <p className="sidebar-empty">No servers added.</p>}
           </div>
-        )}
+        ) : null}
 
-        <div className="sidebar-runtime">
-          <div className={"runtime-dot" + (connection.connected ? " online" : "")} />
-          <div><strong>{connection.runtime?.ready ? "llama.cpp running" : connection.runtime?.installed ? "llama.cpp ready to load" : "Runtime not installed"}</strong><small>{connection.runtime?.runtime_version ? "Managed by Workspace · " + connection.runtime.runtime_version : "Managed by Workspace"}</small></div>
-        </div>
       </aside>
 
       <main className="workspace-main">
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "lab" ? "Model Lab" : tab === "chat" ? "Chat" : "MCP Servers"}</h1>
+            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : "MCP"}</h1>
           </div>
           <div className="topbar-right">
-            <span className={"connection-pill" + (connection.connected ? " online" : "")}>
-              <i />{connection.connected ? "Connected" : "Disconnected"}
-            </span>
-            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh workspace">↻</button>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
           </div>
         </header>
 
-        {tab === "lab" ? (
-          <div className="lab-page">
-            {!connection.runtime?.installed && (
-              <section className="panel runtime-setup-panel">
-                <div className="section-heading">
-                  <div>
-                    <div className="eyebrow">LOCAL INFERENCE ENGINE</div>
-                    <h2>Set up llama.cpp</h2>
-                    <p>Workspace downloads, verifies, installs, starts, and manages its own llama.cpp runtime. No separate model server is required.</p>
-                  </div>
-                  <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
-                    {runtimeBusy ? "Installing…" : "Install runtime"}
-                  </button>
-                </div>
-                {runtimeBusy && <p className="inline-hint">The verified runtime package is being downloaded. Keep Workspace open.</p>}
-              </section>
-            )}
-
-            {connection.runtime?.installed && (
-              <section className="panel model-import-panel">
-                <div className="section-heading">
-                  <div>
-                    <div className="eyebrow">WORKSPACE MODEL STORAGE</div>
-                    <h2>Import a GGUF model</h2>
-                    <p>Choose a local GGUF file. Workspace copies it into its managed model library.</p>
-                  </div>
-                  <label className="button secondary" htmlFor="workspace-model-file">
-                    {modelImportBusy ? "Importing…" : "Choose GGUF file"}
-                  </label>
-                  <input
-                    id="workspace-model-file"
-                    type="file"
-                    accept=".gguf,application/octet-stream"
-                    onChange={importModelFile}
-                    disabled={modelImportBusy}
-                    hidden
-                  />
-                </div>
-                {modelImportBusy && <p className="inline-hint">Importing the selected model into Workspace storage.</p>}
-              </section>
-            )}
-
-            {!connection.connected && connection.runtime?.installed && connection.models.length > 0 && (
-              <div className="notice">
-                <strong>llama.cpp is not running.</strong>
-                <span>Select a model below and choose Load model. Workspace will start its managed inference process.</span>
-                {connection.message && <small>{connection.message}</small>}
-              </div>
-            )}
-
-            {!connection.runtime?.installed && connection.message && (
-              <div className="notice">
-                <strong>Runtime setup required.</strong>
-                <span>{connection.message}</span>
-              </div>
-            )}
-
-            <section className="model-manager panel">
+        {tab === "settings" ? (
+          <div className="settings-page">
+            <section className="panel settings-section">
               <div className="section-heading">
                 <div>
-                  <div className="eyebrow">MODEL MANAGEMENT</div>
-                  <h2>Local models</h2>
-                  <p>Choose a model stored in Workspace and load it for testing.</p>
+                  <h2>AI engine</h2>
+                  <p>{connection.runtime?.installed
+                    ? (connection.runtime?.runtime_source === "existing"
+                      ? "An existing installation was found and can be used."
+                      : "The engine is ready.")
+                    : "No compatible installation was found. Workspace can set one up for you."}</p>
                 </div>
-                <div className="model-count">{connection.models.length} found</div>
+                <span className={"engine-state" + (connection.runtime?.installed ? " ready" : "")}>
+                  {connection.runtime?.installed ? "Ready" : "Not set up"}
+                </span>
               </div>
-              <div className="model-manager-body">
-                <div className="model-picker-wrap">
-                  <label htmlFor="model-picker">Selected model</label>
-                  <select id="model-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
-                    <option value="">Choose a model…</option>
-                    {connection.models.map((item) => (
-                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
-                    ))}
-                  </select>
-                  {currentModel && (
-                    <div className="selected-model-details">
-                      <ModelMeta model={currentModel} />
-                      <div className="model-detail-line">
-                        <span>{currentModel.publisher || "Local model"}</span>
-                        <span>Max context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
-                        <ModelStatus loaded={isLoaded} />
-                      </div>
-                      {connection.system_memory && (
-                        <div className="system-memory-summary">
-                          Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
-                          <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
-                        </div>
-                      )}
-                      {currentModel.size_bytes && (
-                        <p className="model-memory-note">
-                          Model files: {formatBytes(currentModel.size_bytes)}. Actual loading memory can be higher because of runtime overhead and context cache.
-                        </p>
-                      )}
-                      {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
-                      {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
-                      {currentModel.reasoning?.allowed_options?.length > 0 && (
-                        <span className="capability-tag">Reasoning controls available</span>
-                      )}
-                      {currentModel.type !== "llm" && (
-                        <span className="capability-tag">Not a text-generation model</span>
-                      )}
-                      {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
-                        <p className="load-result-note">
-                          Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
-                          {lastLoadInfo.resource_metrics?.system_ram_increase_gb != null
-                            ? " · RAM change: " + (lastLoadInfo.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + lastLoadInfo.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"
-                            : ""}
-                        </p>
-                      )}
-                    </div>
-                  )}
+              <div className="settings-actions">
+                {!connection.runtime?.installed && (
+                  <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
+                    {runtimeBusy ? "Setting up…" : "Set up engine"}
+                  </button>
+                )}
+                <button className="button secondary" type="button" onClick={refreshConnection} disabled={runtimeBusy || modelBusy}>
+                  Check again
+                </button>
+              </div>
+              {runtimeBusy && <p className="inline-hint">Setting up the engine. Keep Workspace open.</p>}
+            </section>
+
+            <section className="panel settings-section">
+              <div className="section-heading">
+                <div>
+                  <h2>Models</h2>
+                  <p>Add a model to Workspace. You can load it after it has been added.</p>
                 </div>
-                <div className="model-actions">
-                  {runtimeManagementAvailable && (
-                    <div className="load-context">
-                      <label htmlFor="load-context">Context length when loading</label>
-                      <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
-                      {isLoaded && <small>Unload the model before changing its context length.</small>}
-                    </div>
-                  )}
-                  {isLoaded ? (
-                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !runtimeManagementAvailable}>
-                      {modelBusy ? "Working…" : "Unload model"}
-                    </button>
-                  ) : (
-                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !runtimeManagementAvailable}>
-                      {modelBusy ? "Loading…" : "Load model"}
-                    </button>
-                  )}
-                  <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={!currentModel || isLoaded || modelBusy}>
-                    Remove model
+                <span className="model-count">{connection.models.length} saved</span>
+              </div>
+
+              <div className="model-add-actions">
+                <label className="button secondary" htmlFor="workspace-model-file">
+                  {modelImportBusy ? "Adding…" : "Import from computer"}
+                </label>
+                <input
+                  id="workspace-model-file"
+                  type="file"
+                  accept=".gguf,application/octet-stream"
+                  onChange={importModelFile}
+                  disabled={modelImportBusy}
+                  hidden
+                />
+              </div>
+
+              <form className="model-download-form" onSubmit={(event) => { event.preventDefault(); downloadModelFromLink(); }}>
+                <label htmlFor="model-download-url">Or paste a Hugging Face model link</label>
+                <div className="model-download-row">
+                  <input
+                    id="model-download-url"
+                    type="url"
+                    value={modelDownloadUrl}
+                    onChange={(event) => setModelDownloadUrl(event.target.value)}
+                    placeholder="https://huggingface.co/…/model.gguf"
+                    maxLength={4096}
+                    disabled={modelDownloadBusy}
+                  />
+                  <button className="button primary" type="submit" disabled={!modelDownloadUrl.trim() || modelDownloadBusy}>
+                    {modelDownloadBusy ? "Downloading…" : "Download"}
                   </button>
                 </div>
-              </div>
-              {currentModel?.loaded_instances?.length > 0 && (
-                <div className="loaded-config">
-                  {currentModel.loaded_instances.map((instance) => (
-                    <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
+              </form>
+
+              {connection.models.length ? (
+                <div className="settings-model-list">
+                  {connection.models.map((model) => (
+                    <button
+                      type="button"
+                      key={model.id}
+                      className={"settings-model-item" + (selectedModel === model.id ? " selected" : "")}
+                      onClick={() => setSelectedModel(model.id)}
+                    >
+                      <span className="settings-model-name">{model.name}</span>
+                      <span className="settings-model-size">{formatBytes(model.size_bytes)}</span>
+                      <span className={"model-state" + (model.is_loaded ? " loaded" : "")}>
+                        {model.is_loaded ? "Loaded" : "Not loaded"}
+                      </span>
+                    </button>
                   ))}
                 </div>
+              ) : (
+                <div className="empty-state settings-empty">No models added yet.</div>
               )}
-            </section>
 
-            <div className="lab-grid">
-              <section className="test-setup panel">
-                <div className="section-heading">
+              {currentModel && (
+                <div className="settings-selected-model">
                   <div>
-                    <div className="eyebrow">REPEATABLE TESTS</div>
-                    <h2>Test setup</h2>
-                    <p>Use the same prompt and settings across models for a fair comparison.</p>
+                    <strong>{currentModel.name}</strong>
+                    <ModelMeta model={currentModel} />
                   </div>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-picker">Prompt library</label>
-                  <div className="test-picker-row">
-                    <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
-                      {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
-                    </select>
-                    <button className="button secondary" type="button" onClick={deleteSelectedTest} disabled={!selectedTestId || tests.find((test) => test.id === selectedTestId)?.is_builtin}>
-                      Delete
+                  <div className="settings-model-controls">
+                    <label className="load-context">
+                      Context length
+                      <input
+                        type="number"
+                        min="256"
+                        max={currentModel.max_context_length || 1048576}
+                        value={loadContext}
+                        onChange={(event) => setLoadContext(event.target.value)}
+                        disabled={isLoaded || modelBusy}
+                      />
+                    </label>
+                    {isLoaded ? (
+                      <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
+                        {modelBusy ? "Working…" : "Unload"}
+                      </button>
+                    ) : (
+                      <button
+                        className="button primary"
+                        type="button"
+                        onClick={loadSelectedModel}
+                        disabled={!connection.runtime?.installed || modelBusy}
+                      >
+                        {modelBusy ? "Loading…" : "Load"}
+                      </button>
+                    )}
+                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy}>
+                      Remove
                     </button>
-                  </div>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-name">Test name</label>
-                  <input id="test-name" value={testName} onChange={(event) => setTestName(event.target.value)} maxLength={80} />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-prompt">User prompt</label>
-                  <textarea id="test-prompt" value={testPrompt} onChange={(event) => setTestPrompt(event.target.value)} rows={6} />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="system-prompt">System prompt <span className="optional">Optional</span></label>
-                  <textarea id="system-prompt" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} placeholder="No system prompt" />
-                </div>
-
-                <div className="settings-heading">GENERATION SETTINGS</div>
-                <div className="settings-grid">
-                  <div className="form-field">
-                    <label htmlFor="temperature">Temperature</label>
-                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="top-p">Top-p</label>
-                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
-                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="min-p">Min-p <span className="optional">Optional</span></label>
-                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="repeat-penalty">Repeat penalty</label>
-                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!runtimeManagementAvailable} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="max-output">Maximum output tokens</label>
-                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="reasoning-mode">Reasoning mode</label>
-                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!runtimeManagementAvailable}>
-                      <option value="auto">Automatic</option>
-                      {supportedReasoning.map((option) => (
-                        <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
-                      ))}
-                    </select>
-                    <small>Explicit reasoning controls are not exposed by the current llama.cpp profile.</small>
-                  </div>
-                </div>
-
-
-                <div className="test-actions">
-                  <div className="save-test-controls">
-                    <input value={testCategory} onChange={(event) => setTestCategory(event.target.value)} maxLength={40} aria-label="Test category" placeholder="Category" />
-                    <button className="button secondary" type="button" onClick={saveCustomTest} disabled={!testName.trim() || !testPrompt.trim() || testSaving}>
-                      {testSaving ? "Saving…" : tests.some((test) => test.id === selectedTestId && !test.is_builtin) ? "Save changes" : "Save as test"}
-                    </button>
-                  </div>
-                  <button className="button primary run-button" type="button" onClick={runTest} disabled={!runCanStart}>
-                    {running ? "Running test…" : "Run test"}
-                  </button>
-                </div>
-                {!currentModel && <p className="inline-hint">Select a local model to begin.</p>}
-                {currentModel && currentModel.type !== "llm" && <p className="inline-hint">This model type cannot be tested with text prompts. Choose an LLM instead.</p>}
-                {currentModel && currentModel.type === "llm" && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
-                {statusMessage && <p className="status-message">{statusMessage}</p>}
-              </section>
-
-              <section className="test-result panel">
-                <div className="section-heading">
-                  <div>
-                    <div className="eyebrow">LIVE OUTPUT</div>
-                    <h2>Test result</h2>
-                    <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
-                  </div>
-                  {(liveResponse || activeRun?.response_text) && (
-                    <div className="result-actions">
-                      <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
-                      {activeRun && <button className="button secondary" type="button" onClick={() => restoreRunSetup(activeRun)}>Restore setup</button>}
-                    </div>
-                  )}
-                  {running && <span className="running-indicator"><i /> Running</span>}
-                </div>
-                {runProgress && (
-                  <div className="progress-block">
-                    <div className="progress-label"><span>{runProgress.label}</span>{runProgress.progress != null ? <span>{Math.round(runProgress.progress * 100)}%</span> : null}</div>
-                    {runProgress.progress != null && <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, runProgress.progress * 100)) + "%" }} /></div>}
-                  </div>
-                )}
-                {runError && <div className="notice error">{runError}</div>}
-                <div className="result-text">
-                  {liveResponse || (running && !liveReasoning ? "Waiting for the model…" : "") || (activeRun?.response_text || "")}
-                  {!liveResponse && !running && !activeRun && !runError && <span className="placeholder-text">Run a test to see the model's answer here.</span>}
-                </div>
-                {(liveReasoning || activeRun?.reasoning_text) && (
-                  <ReasoningPanel text={liveReasoning || activeRun?.reasoning_text} />
-                )}
-                {liveMetrics && <ResponseMetrics metrics={liveMetrics} />}
-                {activeRun && !liveMetrics && <ResponseMetrics metrics={activeRun.metrics} />}
-                {running && (
-                  <button className="button stop-button" type="button" onClick={() => runAbortRef.current?.abort()}>
-                    Stop test
-                  </button>
-                )}
-                {activeRun && (
-                  <div className="evaluation-box">
-                    <div className="settings-heading">YOUR QUALITY EVALUATION</div>
-                    <div className="rating-row">
-                      <span>Quality</span>
-                      {[1, 2, 3, 4, 5].map((value) => (
-                        <button key={value} type="button" className={feedbackRating === value ? "rating active" : "rating"} onClick={() => setFeedbackRating(value)}>{value}</button>
-                      ))}
-                      <span className="rating-caption">1 = poor · 5 = excellent</span>
-                    </div>
-                    <textarea value={feedbackNotes} onChange={(event) => setFeedbackNotes(event.target.value)} rows={2} placeholder="Notes: accuracy, instruction following, style, mistakes…" />
-                    <button className="button secondary" type="button" onClick={saveFeedback} disabled={feedbackSaving}>
-                      {feedbackSaving ? "Saving…" : "Save evaluation"}
-                    </button>
-                  </div>
-                )}
-              </section>
-            </div>
-
-            <section className="run-history panel">
-              <div className="section-heading">
-                <div>
-                  <div className="eyebrow">SAVED RESULTS</div>
-                  <h2>Test history</h2>
-                  <p>Each run preserves its prompt, model, settings, reasoning, response, and metrics.</p>
-                </div>
-                <div className="history-actions">
-                  <span>{runs.length} runs saved</span>
-                  {compareIds.length > 0 && <button className="button secondary" type="button" onClick={() => setCompareIds([])}>Clear comparison</button>}
-                </div>
-              </div>
-              {compareIds.length > 1 && (
-                <div className="comparison-section">
-                  <div className="comparison-title">Side-by-side comparison ({compareIds.length})</div>
-                  <div className="comparison-grid">
-                    {selectedComparisons.map((run) => (
-                      <article className="comparison-card" key={run.id}>
-                        <strong>{run.model_name}</strong>
-                        <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
-                        <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
-                        <div className="comparison-settings">
-                          {run.settings?.model_parameters || "—"} · {formatQuantization(run.settings?.model_quantization)} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
-                          Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}<br />
-                          Model load: {run.settings?.model_load_metrics?.load_time_seconds == null
-                            ? "Not measured in workspace"
-                            : run.settings.model_load_metrics.load_time_seconds.toFixed(2) + " s"} · RAM change: {run.settings?.model_load_metrics?.resource_metrics?.system_ram_increase_gb == null
-                            ? "—"
-                            : (run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"}
-                        </div>
-                        <p>{run.response_text || "(No response text)"}</p>
-                        <ReasoningPanel text={run.reasoning_text} />
-                        <ResponseMetrics metrics={run.metrics} compact />
-                      </article>
-                    ))}
                   </div>
                 </div>
               )}
-              <div className="run-list">
-                {runs.map((run) => (
-                  <RunCard
-                    key={run.id}
-                    run={run}
-                    active={run.id === activeRunId}
-                    comparing={compareIds.includes(run.id)}
-                    onOpen={() => {
-                      setActiveRunId(run.id);
-                      setLiveResponse("");
-                      setLiveReasoning("");
-                      setLiveMetrics(null);
-                    }}
-                    onCompare={() => toggleCompare(run.id)}
-                  />
-                ))}
-                {!runs.length && <div className="empty-state">No test runs saved yet. Run your first prompt above.</div>}
-              </div>
-              <p className="comparison-hint">Select Compare on two or more runs to compare their answers and measurements. Runs are performed one at a time to avoid competing for your system memory.</p>
+              {statusMessage && <p className="status-message">{statusMessage}</p>}
+              {!connection.runtime?.installed && connection.models.length > 0 && (
+                <p className="inline-hint">Set up the engine above to load a model.</p>
+              )}
             </section>
           </div>
-        ) : tab === "chat" ? (
+        ) : tab === "chat" ? (        ) : tab === "chat" ? (
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
@@ -1731,143 +1544,24 @@ export default function App() {
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
                   <h2>Chat with your model</h2>
-                  <p>Use the Model Lab for repeatable tests and saved comparisons.</p>
+                  <p>Your conversations stay on this computer.</p>
                 </div>
               ) : (
-                <div className="chat-message-list">
-                  {messages.map((item) => (
-                    <article className={"message " + item.role} key={item.id}>
-                      <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
-                      <div className="message-body">
-                        <div className="message-heading">
-                          <div className="message-author">{item.role === "user" ? "You" : "Assistant"}</div>
-                          <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
-                        </div>
-                        <div className="message-content">{item.content}</div>
-                        <ReasoningPanel text={item.reasoning} />
-                        <ToolCallsPanel toolCalls={item.tool_calls || item.metrics?.tool_calls} />
-                        {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
-                      </div>
-                    </article>
-                  ))}
-                  <div ref={chatBottomRef} />
-                </div>
-              )}
-            </section>
-            {chatError && <div className="chat-error">{chatError}</div>}
-            <form className="chat-composer" onSubmit={sendChatMessage}>
-              <textarea
-                ref={chatInputRef}
-                value={chatDraft}
-                onChange={(event) => setChatDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    sendChatMessage();
-                  }
-                }}
-                rows={3}
-                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Model Lab first…"}
-                disabled={chatSending || !loadedModels.length}
-              />
-              <div className="composer-bottom">
-                <span>Enter to send · Shift + Enter for a new line</span>
-                <div className="composer-actions">
-                  <button className="button secondary" type="button" onClick={pasteChatText} disabled={chatSending || !loadedModels.length}>Paste</button>
-                  <button className="button secondary" type="button" onClick={() => copyText(chatDraft)} disabled={!chatDraft}>Copy draft</button>
-                  {chatSending
-                    ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
-                    : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
-                </div>
-              </div>
-            </form>
-          </div>
-        ) : (
           <div className="mcp-page">
             <section className="panel mcp-overview">
               <div className="section-heading">
                 <div>
-                  <div className="eyebrow">MODEL CONTEXT PROTOCOL</div>
                   <h2>MCP servers</h2>
-                  <p>Connect local servers and choose which tools the model is allowed to use in chat.</p>
+                  <p>Select the folder that contains a local server.</p>
                 </div>
-                <button className="button secondary" type="button" onClick={refreshMcpData} disabled={Boolean(mcpBusy)}>Refresh</button>
+                <button className="button primary" type="button" onClick={addMcpServerFolder} disabled={Boolean(mcpBusy)}>
+                  {mcpBusy === "add" ? "Adding…" : "Add server"}
+                </button>
               </div>
-              <div className="notice mcp-trust-note">
-                <strong>Tool access is explicit, but not per-call.</strong>
-                <span>Approving a tool allows the connected model to invoke it automatically after its arguments pass schema checks. Local MCP processes run with your operating-system permissions and are not sandboxed. Remote HTTP calls are request-scoped. Only approve servers and tools you trust.</span>
-              </div>
-              <details className="mcp-add-server">
-                <summary>Add an MCP server</summary>
-                <form className="mcp-add-form" onSubmit={createMcpServer}>
-                  <div className="mcp-form-grid">
-                    <div className="form-field">
-                      <label htmlFor="mcp-new-name">Display name</label>
-                      <input id="mcp-new-name" value={mcpNewName} onChange={(event) => setMcpNewName(event.target.value)} maxLength={100} required />
-                    </div>
-                    <div className="form-field">
-                      <label htmlFor="mcp-new-transport">Transport</label>
-                      <select id="mcp-new-transport" value={mcpNewTransport} onChange={(event) => setMcpNewTransport(event.target.value)}>
-                        <option value="stdio">Local stdio process</option>
-                        <option value="http">Remote Streamable HTTP</option>
-                      </select>
-                    </div>
-                    {mcpNewTransport === "stdio" ? (
-                      <>
-                        <div className="form-field">
-                          <label htmlFor="mcp-new-command">Command or executable path</label>
-                          <input id="mcp-new-command" value={mcpNewCommand} onChange={(event) => setMcpNewCommand(event.target.value)} maxLength={500} placeholder="python, node, or full path" required />
-                        </div>
-                        <div className="form-field">
-                          <label htmlFor="mcp-new-args">Arguments <span className="optional">One argument per line</span></label>
-                          <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="--config path.json" />
-                        </div>
-                        <div className="form-field">
-                          <label htmlFor="mcp-new-cwd">Working directory <span className="optional">Optional</span></label>
-                          <input id="mcp-new-cwd" value={mcpNewCwd} onChange={(event) => setMcpNewCwd(event.target.value)} maxLength={1024} />
-                        </div>
-                        <div className="form-field mcp-env-field">
-                          <label htmlFor="mcp-new-env">Environment variables <span className="optional">Optional · KEY=VALUE per line</span></label>
-                          <textarea id="mcp-new-env" value={mcpNewEnv} onChange={(event) => setMcpNewEnv(event.target.value)} rows={4} placeholder="API_TOKEN=your-secret-value" autoComplete="off" />
-                          <small>Values are saved in the operating-system credential store, not in the MCP JSON file.</small>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="form-field mcp-env-field">
-                          <label htmlFor="mcp-new-url">MCP endpoint URL</label>
-                          <input id="mcp-new-url" value={mcpNewUrl} onChange={(event) => setMcpNewUrl(event.target.value)} maxLength={2000} placeholder="https://mcp.example.com/mcp" required />
-                        </div>
-                        <div className="form-field mcp-env-field">
-                          <label htmlFor="mcp-new-headers">HTTP headers <span className="optional">Optional · HEADER=VALUE per line</span></label>
-                          <textarea id="mcp-new-headers" value={mcpNewHeaders} onChange={(event) => setMcpNewHeaders(event.target.value)} rows={3} placeholder="Authorization=Bearer your-token" autoComplete="off" />
-                          <small>Header values are stored in the operating-system credential store. Do not put credentials in the URL.</small>
-                        </div>
-                        <label className="mcp-inline-check">
-                          <input type="checkbox" checked={mcpNewPrivateNetwork} onChange={(event) => setMcpNewPrivateNetwork(event.target.checked)} />
-                          Allow a trusted private-network endpoint
-                        </label>
-                      </>
-                    )}
-                  </div>
-                  {mcpNewTransport === "stdio" ? (
-                    <p className="mcp-limitation">The command and arguments run as your current operating-system user. They are not sandboxed. Arguments are passed separately; they are not interpreted by a shell.</p>
-                  ) : (
-                    <p className="mcp-limitation">Remote endpoints must use HTTPS, except loopback services. Private-network access is opt-in; link-local and metadata addresses remain blocked.</p>
-                  )}
-                  <div className="mcp-server-actions">
-                    <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpNewName.trim() || (mcpNewTransport === "stdio" ? !mcpNewCommand.trim() : !mcpNewUrl.trim())}>
-                      {mcpBusy === "create" ? "Saving…" : "Add server"}
-                    </button>
-                  </div>
-                </form>
-              </details>
-              {mcpError && <div className="notice error"><strong>MCP error</strong><span>{mcpError}</span></div>}
+              {mcpError && <p className="status-message error">{mcpError}</p>}
               {mcpMessage && <p className="mcp-status-message">{mcpMessage}</p>}
               {!mcpServers.length ? (
-                <div className="empty-state mcp-empty">
-                  No MCP servers are configured yet. Use “Add a local stdio server” above to create one.
-                </div>
+                <div className="empty-state mcp-empty">No servers added yet.</div>
               ) : (
                 <div className="mcp-server-list">
                   {mcpServers.map((server) => {
@@ -1875,173 +1569,59 @@ export default function App() {
                     const connected = connectionState?.connected === true;
                     const tools = mcpTools[server.id] || [];
                     const busy = mcpBusy.startsWith(server.id + ":");
-                    const editing = mcpEdit?.id === server.id;
                     return (
                       <article className="mcp-server-card" key={server.id}>
                         <div className="mcp-server-heading">
                           <div>
                             <h3>{server.name}</h3>
                             <div className="mcp-server-meta">
-                              <span>{server.transport.toUpperCase()}</span>
-                              <span>{server.transport === "stdio" ? (connected ? "Connected" : "Disconnected") : "HTTP · request-scoped"}</span>
-                              <span>{server.enabled ? "Enabled" : "Disabled"}</span>
+                              {connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
                             </div>
                           </div>
-                          <span className={"mcp-state-pill" + (server.transport === "http" && server.enabled ? " request-scoped" : connected ? " connected" : server.enabled ? "" : " disabled")}>
-                            {server.transport === "http" ? (server.enabled ? "Request-scoped" : "Disabled") : connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
+                          <span className={"mcp-state-pill" + (connected ? " connected" : "")}>
+                            {connected ? "Ready" : server.enabled ? "Stopped" : "Disabled"}
                           </span>
                         </div>
                         <div className="mcp-server-actions">
-                          <button
-                            className="button secondary"
-                            type="button"
-                            onClick={() => inspectMcpServer(server.id)}
-                            disabled={!server.enabled || busy || Boolean(mcpBusy)}
-                          >
-                            {mcpBusy === server.id + ":inspect" ? "Discovering…" : tools.length ? "Refresh tools" : "Discover tools"}
-                          </button>
-                          {server.transport === "stdio" && (
-                            connected ? (
-                              <button className="button secondary" type="button" onClick={() => disconnectMcpServer(server)} disabled={busy || Boolean(mcpBusy)}>
-                                {mcpBusy === server.id + ":disconnect" ? "Disconnecting…" : "Disconnect"}
-                              </button>
-                            ) : (
-                              <button className="button primary" type="button" onClick={() => connectMcpServer(server)} disabled={!server.enabled || busy || Boolean(mcpBusy)}>
-                                {mcpBusy === server.id + ":connect" ? "Connecting…" : "Connect"}
-                              </button>
-                            )
+                          {connected ? (
+                            <button className="button secondary" type="button" onClick={() => disconnectMcpServer(server)} disabled={busy || Boolean(mcpBusy)}>
+                              {mcpBusy === server.id + ":disconnect" ? "Stopping…" : "Stop"}
+                            </button>
+                          ) : (
+                            <button className="button primary" type="button" onClick={() => connectMcpServer(server)} disabled={!server.enabled || busy || Boolean(mcpBusy)}>
+                              {mcpBusy === server.id + ":connect" ? "Starting…" : "Start"}
+                            </button>
                           )}
-                          <button
-                            className="button secondary"
-                            type="button"
-                            onClick={() => setMcpServerEnabled(server, !server.enabled)}
-                            disabled={busy || Boolean(mcpBusy)}
-                          >
-                            {server.enabled ? "Disable server" : "Enable server"}
+                          <button className="button secondary" type="button" onClick={() => {
+                            if (window.confirm("Remove " + server.name + "?")) deleteMcpServer(server);
+                          }} disabled={Boolean(mcpBusy)}>
+                            Remove
                           </button>
-                          <button
-                            className="button secondary"
-                            type="button"
-                            onClick={() => editing ? setMcpEdit(null) : beginMcpServerEdit(server)}
-                            disabled={Boolean(mcpBusy)}
-                          >
-                            {editing ? "Cancel edit" : "Edit definition"}
-                          </button>
-                          <button
-                            className="button secondary"
-                            type="button"
-                            onClick={() => mcpDeleteConfirmId === server.id ? deleteMcpServer(server) : setMcpDeleteConfirmId(server.id)}
-                            disabled={Boolean(mcpBusy)}
-                          >
-                            {mcpBusy === server.id + ":delete" ? "Removing…" : mcpDeleteConfirmId === server.id ? "Confirm remove" : "Remove server"}
-                          </button>
-                          {mcpDeleteConfirmId === server.id && (
-                            <button className="button secondary" type="button" onClick={() => setMcpDeleteConfirmId(null)} disabled={Boolean(mcpBusy)}>Cancel removal</button>
-                          )}
                         </div>
-                        {editing && (
-                          <form className="mcp-edit-form" onSubmit={(event) => saveMcpServerEdit(event, server)}>
-                            <div className="mcp-form-grid">
-                              <div className="form-field">
-                                <label htmlFor={"mcp-edit-name-" + server.id}>Display name</label>
-                                <input id={"mcp-edit-name-" + server.id} value={mcpEdit.name} onChange={(event) => updateMcpEdit("name", event.target.value)} maxLength={100} required />
-                              </div>
-                              {server.transport === "stdio" ? (
-                                <>
-                                  <div className="form-field">
-                                    <label htmlFor={"mcp-edit-command-" + server.id}>New command <span className="optional">Leave blank to keep current</span></label>
-                                    <input id={"mcp-edit-command-" + server.id} value={mcpEdit.command} onChange={(event) => updateMcpEdit("command", event.target.value)} maxLength={500} />
-                                  </div>
-                                  <div className="form-field">
-                                    <label htmlFor={"mcp-edit-args-" + server.id}>Replace arguments <span className="optional">One per line</span></label>
-                                    <textarea id={"mcp-edit-args-" + server.id} value={mcpEdit.args} onChange={(event) => updateMcpEdit("args", event.target.value)} rows={3} />
-                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearArguments} onChange={(event) => updateMcpEdit("clearArguments", event.target.checked)} /> Clear all arguments</label>
-                                  </div>
-                                  <div className="form-field">
-                                    <label htmlFor={"mcp-edit-cwd-" + server.id}>New working directory <span className="optional">Leave blank to keep current</span></label>
-                                    <input id={"mcp-edit-cwd-" + server.id} value={mcpEdit.cwd} onChange={(event) => updateMcpEdit("cwd", event.target.value)} maxLength={1024} />
-                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearWorkingDirectory} onChange={(event) => updateMcpEdit("clearWorkingDirectory", event.target.checked)} /> Clear working directory</label>
-                                  </div>
-                                  <div className="form-field mcp-env-field">
-                                    <label htmlFor={"mcp-edit-env-" + server.id}>Replace environment variables <span className="optional">KEY=VALUE per line</span></label>
-                                    <textarea id={"mcp-edit-env-" + server.id} value={mcpEdit.env} onChange={(event) => updateMcpEdit("env", event.target.value)} rows={3} autoComplete="off" />
-                                    <small>Environment values are never read back into this form. Enter a complete replacement set or leave blank to preserve existing values.</small>
-                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearCredentials} onChange={(event) => updateMcpEdit("clearCredentials", event.target.checked)} /> Clear saved environment variables</label>
-                                  </div>
-                                </>
-                              ) : (
-                                <>
-                                  <div className="form-field mcp-env-field">
-                                    <label htmlFor={"mcp-edit-url-" + server.id}>New endpoint URL <span className="optional">Leave blank to keep current</span></label>
-                                    <input id={"mcp-edit-url-" + server.id} value={mcpEdit.url} onChange={(event) => updateMcpEdit("url", event.target.value)} maxLength={2000} />
-                                    <small>Current endpoint details are not sent back to the interface. Enter a complete replacement URL only when changing it.</small>
-                                  </div>
-                                  <div className="form-field mcp-env-field">
-                                    <label htmlFor={"mcp-edit-headers-" + server.id}>Replace HTTP headers <span className="optional">HEADER=VALUE per line</span></label>
-                                    <textarea id={"mcp-edit-headers-" + server.id} value={mcpEdit.headers} onChange={(event) => updateMcpEdit("headers", event.target.value)} rows={3} autoComplete="off" />
-                                    <small>Header credentials are not read back. Enter the complete replacement set or leave blank to preserve existing values.</small>
-                                    <label className="mcp-inline-check"><input type="checkbox" checked={mcpEdit.clearCredentials} onChange={(event) => updateMcpEdit("clearCredentials", event.target.checked)} /> Clear saved HTTP headers</label>
-                                  </div>
-                                  <label className="mcp-inline-check">
-                                    <input type="checkbox" checked={mcpEdit.allowPrivateNetwork} onChange={(event) => updateMcpEdit("allowPrivateNetwork", event.target.checked)} />
-                                    Allow a trusted private-network endpoint
-                                  </label>
-                                </>
-                              )}
-                            </div>
-                            <div className="mcp-server-actions">
-                              <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpEdit.name.trim()}>
-                                {mcpBusy === server.id + ":edit" ? "Saving…" : "Save changes"}
-                              </button>
-                              <button className="button secondary" type="button" onClick={() => setMcpEdit(null)} disabled={Boolean(mcpBusy)}>Cancel</button>
-                            </div>
-                          </form>
-                        )}
-                        {server.transport === "http" && (
-                          <p className="mcp-limitation">Remote tools are discovered and invoked through request-scoped HTTP calls; no persistent connection is held.</p>
-                        )}
-                        {connected && (
-                          <p className="mcp-connected-note">
-                            {connectionState.tool_count} tool(s) discovered · protocol {connectionState.protocol_version || "negotiated"}
-                          </p>
-                        )}
                         {tools.length > 0 && (
                           <div className="mcp-tools">
-                            <div className="mcp-tools-heading">DISCOVERED TOOLS · {tools.length}</div>
+                            <div className="mcp-tools-heading">Available tools</div>
                             {tools.map((tool) => {
                               const approved = (server.allowed_tools || []).includes(tool.name);
-                              const canApprove = server.enabled;
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
                                     {tool.description && <p>{tool.description}</p>}
-                                    {tool.inputSchema && (
-                                      <details className="mcp-tool-schema">
-                                        <summary>Input schema</summary>
-                                        <pre>{JSON.stringify(tool.inputSchema, null, 2)}</pre>
-                                      </details>
-                                    )}
                                   </div>
                                   <label className="mcp-approval">
                                     <input
                                       type="checkbox"
                                       checked={approved}
-                                      disabled={!canApprove || Boolean(mcpBusy)}
+                                      disabled={!server.enabled || Boolean(mcpBusy)}
                                       onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                      aria-label={(approved ? "Revoke approval for " : "Approve ") + tool.name}
                                     />
-                                    <span>{approved ? "Approved" : "Not approved"}</span>
+                                    <span>{approved ? "Allow" : "Off"}</span>
                                   </label>
                                 </div>
                               );
                             })}
                           </div>
-                        )}
-                        {!tools.length && (
-                          <p className="mcp-limitation">{server.transport === "stdio"
-                            ? "Discover tools to review and approve them. Local stdio tools are available while connected."
-                            : "Discover remote tools, then explicitly approve each tool before it can be invoked during chat."}</p>
                         )}
                       </article>
                     );
@@ -2051,6 +1631,7 @@ export default function App() {
             </section>
           </div>
         )}
+
       </main>
     </div>
   );
