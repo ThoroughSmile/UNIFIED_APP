@@ -174,7 +174,7 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         candidate = root / "llama-server"
         candidate.write_bytes(b"#!/b" + bytes(32))
         from llama_runtime import _find_server_binary
-        with self.assertRaisesRegex(LlamaRuntimeError, "header=232f62"):
+        with self.assertRaisesRegex(LlamaRuntimeError, "header=23212f62"):
             _find_server_binary(root, "llama-server", system="Linux")
 
     def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):
