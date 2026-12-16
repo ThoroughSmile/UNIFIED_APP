@@ -47,7 +47,7 @@ fn request_backend_shutdown(token: &str) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
     let request = format!(
-        "POST /api/desktop/shutdown HTTP/1.1\\r\\nHost: 127.0.0.1:8000\\r\\nX-Workspace-Desktop-Token: {token}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+        "POST /api/desktop/shutdown HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nX-Workspace-Desktop-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes())?;
     stream.flush()?;
