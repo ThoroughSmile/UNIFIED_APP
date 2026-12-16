@@ -206,6 +206,31 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "--jinja",
         ])
 
+    def test_reasoning_budget_is_passed_to_llama_server_when_configured(self):
+        args = self.manager.build_launch_arguments(
+            "C:/Workspace/llama-server.exe",
+            "C:/Workspace/models/test.gguf",
+            23456,
+            context_length=8192,
+            threads=4,
+            gpu_layers=0,
+            reasoning_budget=768,
+        )
+        self.assertEqual(args[-2:], ["--reasoning-budget", "768"])
+        self.assertLess(args.index("--reasoning-budget"), len(args))
+
+    def test_reasoning_budget_accepts_unlimited_and_rejects_out_of_range_values(self):
+        args = self.manager.build_launch_arguments(
+            "llama-server", "model.gguf", 12345,
+            context_length=4096, threads=4, reasoning_budget=-1,
+        )
+        self.assertNotIn("--reasoning-budget", args)
+        for budget in (-2, 32769):
+            with self.subTest(budget=budget), self.assertRaisesRegex(
+                LlamaRuntimeError, "Reasoning token budget"
+            ):
+                self.manager.start_model("model.gguf", reasoning_budget=budget)
+
     def test_windows_pe_and_linux_elf_binary_signatures_are_recognized(self):
         with tempfile.TemporaryDirectory(prefix="workspace-runtime-signature-") as folder:
             root = Path(folder)
