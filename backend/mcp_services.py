@@ -5,6 +5,7 @@ supervision and tool-call permission enforcement are separate trust boundaries.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -29,7 +30,17 @@ MAX_HEADER_VALUE_LENGTH = 8_192
 MAX_DISABLED_TOOLS = 256
 MAX_TOOL_NAME_LENGTH = 160
 
-_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_LOOPBACK_HOSTS = {"localhost"}
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(value)
+    for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+_RESERVED_HTTP_HEADERS = {
+    "host", "content-length", "transfer-encoding", "connection",
+    "proxy-authorization", "proxy-connection", "accept", "content-type",
+    "mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id",
+    "last-event-id", "origin",
+}
 _ID_PATTERN = re.compile(r"[^a-zA-Z0-9_-]+")
 _ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HEADER_KEY_PATTERN = re.compile(r"^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$")
@@ -276,6 +287,8 @@ class MCPServerValidator:
         }
 
         if transport == "stdio":
+            if "allow_private_network" in merged:
+                raise MCPConfigError("Private-network access is only applicable to remote HTTP MCP servers.")
             command = cls._string(merged.get("command", ""), "Command", 500, required=True)
             raw_args = merged.get("args", [])
             if not isinstance(raw_args, list):
@@ -329,7 +342,30 @@ class MCPServerValidator:
             _SENSITIVE_QUERY_PATTERN.search(key)
             for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
         )
-        is_loopback = hostname.casefold() in _LOOPBACK_HOSTS
+        allow_private_network = merged.get("allow_private_network", False)
+        if not isinstance(allow_private_network, bool):
+            raise MCPConfigError("Allow private network must be a boolean.")
+
+        try:
+            literal_address = ipaddress.ip_address(hostname.split("%", 1)[0])
+        except ValueError:
+            literal_address = None
+        is_loopback = hostname.casefold() in _LOOPBACK_HOSTS or (
+            literal_address is not None and literal_address.is_loopback
+        )
+
+        if parsed.scheme == "http" and not is_loopback:
+            raise MCPConfigError(
+                "Remote MCP endpoints must use HTTPS. Plain HTTP is allowed only for loopback endpoints."
+            )
+        if literal_address is not None and not is_loopback and not literal_address.is_global:
+            if not allow_private_network or not any(
+                literal_address.version == network.version and literal_address in network
+                for network in _PRIVATE_NETWORKS
+            ):
+                raise MCPConfigError(
+                    "This IP address is not globally routable. Enable private-network access only for a trusted LAN MCP server."
+                )
         if sensitive_query:
             raise MCPConfigError(
                 "Token-like query parameters cannot be stored in MCP endpoint URLs. "
@@ -345,12 +381,17 @@ class MCPServerValidator:
                 max_entries=MAX_HEADERS,
                 max_value_length=MAX_HEADER_VALUE_LENGTH,
             )
-            if parsed.scheme == "http" and not is_loopback and headers:
+            reserved = sorted(
+                key for key in headers
+                if key.casefold() in _RESERVED_HTTP_HEADERS
+            )
+            if reserved:
                 raise MCPConfigError(
-                    "Credentials require HTTPS for remote MCP endpoints. "
-                    "Plain HTTP is allowed only for loopback endpoints."
+                    "These HTTP headers are managed by the MCP transport and cannot be overridden: "
+                    + ", ".join(reserved)
                 )
             record["_secret_headers"] = headers
+        record["allow_private_network"] = allow_private_network
         return record
 
 
@@ -367,6 +408,7 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
         "name": str(server.get("name", "")),
         "transport": transport,
         "enabled": bool(server.get("enabled", True)),
+        "allow_private_network": bool(server.get("allow_private_network", False)),
         "disabled_tools": [
             name for name in server.get("disabled_tools", [])
             if isinstance(name, str) and name and len(name) <= MAX_TOOL_NAME_LENGTH
