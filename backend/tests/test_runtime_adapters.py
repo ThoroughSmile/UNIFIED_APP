@@ -381,15 +381,15 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                     "index": 0,
                     "id": "call-123",
                     "type": "function",
-                    "function": {"name": "mcp_ab", "arguments": "{\\"query\\""},
+                    "function": {"name": "mcp_ab", "arguments": '{"query"'},
                 }]}}]},
                 {"choices": [{"delta": {"tool_calls": [{
                     "index": 0,
-                    "function": {"name": "cd", "arguments": ":\\"sample\\"}"},
+                    "function": {"name": "cd", "arguments": ':"sample"}'},
                 }]}, "finish_reason": "tool_calls"}]},
             ]
-            body = "".join("data: " + json.dumps(frame) + "\\n\\n" for frame in frames)
-            return httpx.Response(200, content=body + "data: [DONE]\\n\\n", headers={"content-type": "text/event-stream"})
+            body = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+            return httpx.Response(200, content=body + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
 
         adapter = OpenAICompatibleAdapter(
             "http://runtime.test",
