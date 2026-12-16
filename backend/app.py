@@ -652,8 +652,8 @@ async def install_runtime() -> dict:
 async def start_runtime() -> dict:
     status = llama_runtime_manager.status()
     if not status.get("installed"):
-        raise HTTPException(status_code=409, detail="Install the llama.cpp runtime before loading a model.")
-    raise HTTPException(status_code=409, detail="Select a Workspace model and use Load model to start inference.")
+        raise HTTPException(status_code=409, detail="Set up the AI engine in Settings before loading a model.")
+    raise HTTPException(status_code=409, detail="Choose a model in Settings and select Load to start chatting.")
 
 
 @app.post("/api/runtime/stop")
@@ -1423,7 +1423,7 @@ async def stream_chat_events_with_mcp_tools(
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
+        raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
 
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
     if (
