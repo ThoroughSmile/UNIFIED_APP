@@ -327,7 +327,13 @@ class MCPServerValidator:
             parsed_port = parsed.port
         except ValueError as exc:
             raise MCPConfigError("The MCP endpoint URL contains an invalid host or port.") from exc
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname:
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or not hostname
+            or parsed.fragment
+            or "%" in hostname
+        ):
             raise MCPConfigError("Enter a valid http:// or https:// MCP endpoint URL.")
         if parsed.username is not None or parsed.password is not None:
             raise MCPConfigError("Do not put credentials in the MCP URL. Store them in HTTP headers instead.")
@@ -390,6 +396,17 @@ class MCPServerValidator:
                     "These HTTP headers are managed by the MCP transport and cannot be overridden: "
                     + ", ".join(reserved)
                 )
+            seen_header_names: set[str] = set()
+            for header_name, header_value in headers.items():
+                folded_name = header_name.casefold()
+                if folded_name in seen_header_names:
+                    raise MCPConfigError("HTTP header names must be unique regardless of capitalization.")
+                if (
+                    not header_value.isascii()
+                    or any(ord(character) < 0x20 or ord(character) == 0x7F for character in header_value)
+                ):
+                    raise MCPConfigError("HTTP header values must contain safe ASCII characters only.")
+                seen_header_names.add(folded_name)
             record["_secret_headers"] = headers
         record["allow_private_network"] = allow_private_network
         return record
