@@ -2,6 +2,8 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -123,6 +125,58 @@ class LMStudioRuntimeControllerTests(unittest.TestCase):
         self.assertFalse(stopped.running)
         self.assertFalse(stopped.managed_by_workspace)
         self.assertEqual(self.commands[-1][0], [str(self.cli.resolve()), "server", "stop"])
+
+    def test_concurrent_start_requests_launch_only_one_server(self):
+        start_entered = threading.Event()
+        release_start = threading.Event()
+        second_attempting = threading.Event()
+        errors = []
+        results = []
+
+        def delayed_runner(args, **kwargs):
+            if args[1:3] == ["server", "start"]:
+                start_entered.set()
+                if not release_start.wait(timeout=3):
+                    raise RuntimeError("Timed out waiting to release the test start command.")
+            return self.runner(args, **kwargs)
+
+        controller = LMStudioRuntimeController(
+            "http://127.0.0.1:1234",
+            cli_path=self.cli,
+            runner=delayed_runner,
+            port_probe=lambda _host, _port, _timeout: self.running,
+            sleep=lambda _seconds: None,
+            monotonic=lambda: 0.0,
+        )
+
+        def invoke_start(*, second=False):
+            try:
+                if second:
+                    second_attempting.set()
+                results.append(controller.start())
+            except Exception as error:
+                errors.append(error)
+
+        first = threading.Thread(target=invoke_start)
+        second = threading.Thread(target=lambda: invoke_start(second=True))
+        first.start()
+        self.assertTrue(start_entered.wait(timeout=2))
+        second.start()
+        self.assertTrue(second_attempting.wait(timeout=2))
+        time.sleep(0.05)
+        release_start.set()
+        first.join(timeout=3)
+        second.join(timeout=3)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        server_starts = [
+            command for command, _kwargs in self.commands
+            if command[1:3] == ["server", "start"]
+        ]
+        self.assertEqual(len(server_starts), 1)
 
     def test_start_does_not_take_ownership_of_an_existing_server(self):
         self.running = True

@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -98,6 +99,7 @@ class LMStudioRuntimeController:
         self.sleep = sleep
         self.monotonic = monotonic
         self.startup_timeout = startup_timeout
+        self._lock = threading.RLock()
         self.cli_path = Path(cli_path).expanduser().resolve() if cli_path else _resolve_lms_cli(environ=self.environ)
         self._server_started_by_workspace = False
         self._daemon_started_by_workspace = False
@@ -175,6 +177,10 @@ class LMStudioRuntimeController:
         return payload.get("status") == "running" or payload.get("isDaemon") is True
 
     def status(self) -> RuntimeLifecycleStatus:
+        with self._lock:
+            return self._status()
+
+    def _status(self) -> RuntimeLifecycleStatus:
         if self._target_error:
             return RuntimeLifecycleStatus(
                 provider="lm_studio",
@@ -209,6 +215,10 @@ class LMStudioRuntimeController:
         )
 
     def start(self) -> RuntimeLifecycleStatus:
+        with self._lock:
+            return self._start()
+
+    def _start(self) -> RuntimeLifecycleStatus:
         if self._target_error:
             raise RuntimeControlError(self._target_error)
 
@@ -252,6 +262,10 @@ class LMStudioRuntimeController:
             raise
 
     def stop(self) -> RuntimeLifecycleStatus:
+        with self._lock:
+            return self._stop()
+
+    def _stop(self) -> RuntimeLifecycleStatus:
         if self._target_error:
             raise RuntimeControlError(self._target_error)
         current = self.status()
