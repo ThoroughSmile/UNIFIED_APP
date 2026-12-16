@@ -636,6 +636,54 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertTrue(response.json()["installed"])
         install.assert_called_once_with()
 
+    def test_model_download_endpoint_adds_a_huggingface_model(self):
+        model = {
+            "id": "qwen-test.gguf",
+            "key": "qwen-test.gguf",
+            "name": "qwen-test",
+            "type": "llm",
+            "size_bytes": 128,
+            "is_loaded": False,
+            "loaded_instances": [],
+        }
+        url = "https://huggingface.co/example/model/resolve/main/qwen-test.gguf"
+        with patch.object(
+            workspace_module.llama_runtime_manager,
+            "download_model",
+            return_value=model,
+        ) as downloader:
+            response = self.client.post("/api/models/download", json={"url": url})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["model"]["id"], "qwen-test.gguf")
+        downloader.assert_called_once_with(url)
+
+    def test_mcp_directory_import_builds_a_server_from_selected_folder(self):
+        definition = {
+            "id": "local-server",
+            "name": "Sample MCP",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "python",
+            "args": ["server.py"],
+            "cwd": self.temp_dir.name,
+        }
+        with (
+            patch("app.discover_mcp_server_directory", return_value=definition) as discover,
+            patch.object(
+                workspace_module.mcp_config_service,
+                "create_server",
+                return_value=definition,
+            ) as create,
+        ):
+            response = self.client.post(
+                "/api/mcp/servers/import-directory",
+                json={"path": self.temp_dir.name},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["server"]["name"], "Sample MCP")
+        discover.assert_called_once_with(self.temp_dir.name)
+        create.assert_called_once_with(definition)
+
     def test_model_import_endpoint_adds_gguf_to_workspace_library(self):
         model = {
             "id": "qwen-test.gguf",
