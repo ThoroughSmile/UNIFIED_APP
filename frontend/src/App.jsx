@@ -1393,7 +1393,7 @@ export default function App() {
               <p className="comparison-hint">Select Compare on two or more runs to compare their answers and measurements. Runs are performed one at a time to avoid competing for your system memory.</p>
             </section>
           </div>
-        ) : (
+        ) : tab === "chat" ? (
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
