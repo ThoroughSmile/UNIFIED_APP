@@ -19,7 +19,7 @@ use tauri_plugin_shell::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn backend_address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8000))

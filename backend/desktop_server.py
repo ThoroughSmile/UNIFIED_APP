@@ -14,6 +14,7 @@ if __name__ == "__main__":
         log_config=None,
         log_level=None,
         access_log=False,
+        timeout_graceful_shutdown=10,
     )
     server = uvicorn.Server(config)
     app.state.uvicorn_server = server
