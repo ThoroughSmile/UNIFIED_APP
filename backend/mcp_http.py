@@ -433,18 +433,21 @@ class MCPHTTPProbe:
             raise MCPHTTPProbeError("The saved remote MCP headers are invalid.")
 
         headers: dict[str, str] = {}
+        seen_names: set[str] = set()
         for raw_name, raw_value in raw_headers.items():
+            folded_name = raw_name.casefold() if isinstance(raw_name, str) else ""
             if (
                 not isinstance(raw_name, str)
                 or not _HEADER_NAME.fullmatch(raw_name)
-                or raw_name.casefold() in RESERVED_REQUEST_HEADERS
+                or folded_name in RESERVED_REQUEST_HEADERS
+                or folded_name in seen_names
                 or not isinstance(raw_value, str)
-                or "\x00" in raw_value
-                or "\r" in raw_value
-                or "\n" in raw_value
+                or not raw_value.isascii()
+                or any(ord(character) < 0x20 or ord(character) == 0x7F for character in raw_value)
                 or len(raw_value) > MAX_HTTP_HEADER_VALUE
             ):
                 raise MCPHTTPProbeError("A saved remote MCP header is invalid.")
+            seen_names.add(folded_name)
             headers[raw_name] = raw_value
         return headers
 
@@ -500,6 +503,8 @@ class MCPHTTPProbe:
             raise MCPHTTPProbeError(
                 f"The remote MCP response stream failed ({type(error).__name__})."
             ) from error
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
         return bytes(body)
 
     def _post(
