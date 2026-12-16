@@ -43,6 +43,14 @@ When the native API is unavailable, the app falls back to the OpenAI-compatible 
 
 The runtime connection is separated from the workspace so another inference engine can be added later without rebuilding the product around LM Studio.
 
+Workspace now exposes local runtime lifecycle endpoints:
+- GET /api/runtime/lifecycle reports whether the configured LM Studio server is running and whether this Workspace backend started it.
+- POST /api/runtime/start starts the server through the installed official lms CLI, binding only to 127.0.0.1.
+- POST /api/runtime/stop stops only a server started by this Workspace backend instance; a server started elsewhere is left untouched.
+- Set WORKSPACE_LMSTUDIO_MODE=llmster to manage the official headless daemon instead of the desktop app. The CLI/daemon must already be installed; Workspace does not download or install model runtimes.
+
+The first implementation controls the LM Studio server lifecycle. Automatic startup preferences, UI controls, and process managers for other inference engines remain later integration work.
+
 ## Run it on Windows
 
 Requirements:
