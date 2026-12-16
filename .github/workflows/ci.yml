@@ -72,7 +72,12 @@ jobs:
           fi
 
           PYTHONPATH=backend python backend/smoke_test_llama_cpp.py
-        if: runner.os == 'Linux'
+      - name: Show llama.cpp logs after a failed live test
+        if: failure() && runner.os == 'Linux'
+        run: docker logs workspace-llama-cpp || true
+      - name: Remove llama.cpp test container
+        if: always() && runner.os == 'Linux'
+        run: docker rm --force workspace-llama-cpp || true
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --no-audit --no-fund
