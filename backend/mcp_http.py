@@ -21,6 +21,7 @@ import httpx
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
 from mcp_services import (
+    CredentialStoreError,
     MCPConfigError,
     MCPServerValidator,
 )
@@ -926,6 +927,8 @@ class MCPHTTPProbe:
         started_server = self._load_server(server_id)
         try:
             credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
         except Exception as error:
             raise MCPHTTPProbeError(
                 "Saved remote MCP credentials could not be resolved from the operating-system credential store."
