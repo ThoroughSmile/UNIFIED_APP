@@ -71,6 +71,17 @@ class MCPConnectionRegistry:
         self.stdio_probe = stdio_probe
         self._connections: dict[str, _ConnectionEntry] = {}
         self._lock = threading.RLock()
+        self._server_locks: dict[str, Any] = {}
+
+    def _server_operation_lock(self, server_id: str) -> Any:
+        """Return a stable lock for one server without serializing other servers."""
+        with self._lock:
+            lock = self._server_locks.get(server_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._server_locks[server_id] = lock
+            return lock
+
 
     def _load_server(self, server_id: str) -> dict[str, Any]:
         try:
@@ -123,7 +134,7 @@ class MCPConnectionRegistry:
         """Connect once; repeated connect requests reuse a healthy current session."""
         if not isinstance(server_id, str) or not server_id.strip():
             raise MCPConnectionRegistryError("The MCP server ID is invalid.")
-        with self._lock:
+        with self._server_operation_lock(server_id):
             current = self._load_server(server_id)
             transport = current.get("transport")
             if current.get("enabled") is not True:
@@ -133,11 +144,12 @@ class MCPConnectionRegistry:
                     "Persistent connections are currently supported for local stdio servers only."
                 )
 
-            existing = self._connections.get(server_id)
+            with self._lock:
+                existing = self._connections.get(server_id)
             if existing:
                 if existing.connection.is_running and existing.connection.server_definition == current:
                     return self._status(server_id, existing.connection)
-                self._disconnect_locked(server_id, reason="stale_connection")
+                self._close_entry(server_id, existing, reason="stale_connection")
 
             connection = self.stdio_probe.open_connection(server_id)
             try:
@@ -153,33 +165,59 @@ class MCPConnectionRegistry:
             except Exception:
                 connection.close()
                 raise
-            self._connections[server_id] = _ConnectionEntry(connection=connection)
+            entry = _ConnectionEntry(connection=connection)
+            with self._lock:
+                self._connections[server_id] = entry
             return self._status(server_id, connection)
 
-    def _disconnect_locked(self, server_id: str, *, reason: str | None = None) -> MCPConnectionStatus:
-        entry = self._connections.get(server_id)
-        if entry is None:
-            return self._status(server_id, None, reason=reason)
+    def _close_entry(
+        self,
+        server_id: str,
+        entry: _ConnectionEntry,
+        *,
+        reason: str | None = None,
+    ) -> MCPConnectionStatus:
+        """Close one entry without holding the registry-wide lock.
+
+        Callers serialize this operation with the server-specific lifecycle
+        lock. A slow request on this server may delay its close, but cannot
+        block lifecycle operations for unrelated servers.
+        """
         try:
             entry.connection.close()
         except Exception as error:
             raise MCPConnectionRegistryError(
                 "The MCP process could not be cleanly stopped; inspect the local process state."
             ) from error
-        self._connections.pop(server_id, None)
+        with self._lock:
+            if self._connections.get(server_id) is entry:
+                self._connections.pop(server_id, None)
         return self._status(server_id, None, reason=reason)
+
+    def _disconnect_with_reason(
+        self,
+        server_id: str,
+        *,
+        reason: str | None = None,
+    ) -> MCPConnectionStatus:
+        with self._server_operation_lock(server_id):
+            with self._lock:
+                entry = self._connections.get(server_id)
+            if entry is None:
+                return self._status(server_id, None, reason=reason)
+            return self._close_entry(server_id, entry, reason=reason)
 
     def disconnect(self, server_id: str) -> MCPConnectionStatus:
         """Stop a retained session. Safe to repeat."""
         if not isinstance(server_id, str) or not server_id.strip():
             raise MCPConnectionRegistryError("The MCP server ID is invalid.")
-        with self._lock:
-            return self._disconnect_locked(server_id)
+        return self._disconnect_with_reason(server_id)
 
     def status(self, server_id: str) -> MCPConnectionStatus:
         """Report health and invalidate entries whose process or definition is stale."""
-        with self._lock:
-            entry = self._connections.get(server_id)
+        with self._server_operation_lock(server_id):
+            with self._lock:
+                entry = self._connections.get(server_id)
             if entry is None:
                 current = self._load_server(server_id)
                 if current.get("enabled") is not True:
@@ -197,17 +235,17 @@ class MCPConnectionRegistry:
             try:
                 current = self._load_server(server_id)
             except MCPStdioServerNotFoundError:
-                self._disconnect_locked(server_id, reason="server_removed")
+                self._close_entry(server_id, entry, reason="server_removed")
                 raise
             except MCPConnectionRegistryError:
-                self._disconnect_locked(server_id, reason="configuration_unavailable")
+                self._close_entry(server_id, entry, reason="configuration_unavailable")
                 raise
             if current.get("enabled") is not True:
-                return self._disconnect_locked(server_id, reason="server_disabled")
+                return self._close_entry(server_id, entry, reason="server_disabled")
             if not entry.connection.is_running:
-                return self._disconnect_locked(server_id, reason="process_exited")
+                return self._close_entry(server_id, entry, reason="process_exited")
             if current != entry.connection.server_definition:
-                return self._disconnect_locked(server_id, reason="configuration_changed")
+                return self._close_entry(server_id, entry, reason="configuration_changed")
             return self._status(server_id, entry.connection)
 
     def list_status(self) -> list[dict[str, Any]]:
@@ -216,11 +254,19 @@ class MCPConnectionRegistry:
             config = self.config_service.repository.load()
         except Exception as error:
             with self._lock:
-                for server_id in list(self._connections):
-                    self._disconnect_locked(server_id, reason="configuration_unavailable")
+                active_ids = list(self._connections)
+            first_cleanup_error: Exception | None = None
+            for server_id in active_ids:
+                try:
+                    self._disconnect_with_reason(
+                        server_id,
+                        reason="configuration_unavailable",
+                    )
+                except Exception as cleanup_error:
+                    first_cleanup_error = first_cleanup_error or cleanup_error
             raise MCPConnectionRegistryError(
-                "The MCP configuration could not be read; active sessions were stopped."
-            ) from error
+                "The MCP configuration could not be read; active-session cleanup was attempted."
+            ) from (first_cleanup_error or error)
         servers = config.get("servers") if isinstance(config, dict) else None
         if not isinstance(servers, list):
             raise MCPConnectionRegistryError("The MCP configuration has an invalid server list.")
@@ -239,35 +285,36 @@ class MCPConnectionRegistry:
                 continue
         with self._lock:
             stale_ids = set(self._connections) - set(server_ids)
-            for server_id in stale_ids:
-                self._disconnect_locked(server_id, reason="server_removed")
+        for server_id in stale_ids:
+            self._disconnect_with_reason(server_id, reason="server_removed")
         return results
 
     def discovery_result(self, server_id: str) -> MCPDiscoveryResult | None:
         """Return a validated cached inventory without starting a second child."""
-        current_server = self._load_server(server_id)
-        if current_server.get("transport") != "stdio":
-            raise MCPStdioTransportError(
-                "Tool invocation currently supports connected local stdio MCP servers only."
-            )
-        if current_server.get("enabled") is not True:
-            raise MCPStdioServerDisabledError("The MCP server is disabled.")
-        with self._lock:
+        with self._server_operation_lock(server_id):
+            current_server = self._load_server(server_id)
+            if current_server.get("transport") != "stdio":
+                raise MCPStdioTransportError(
+                    "Tool invocation currently supports connected local stdio MCP servers only."
+                )
+            if current_server.get("enabled") is not True:
+                raise MCPStdioServerDisabledError("The MCP server is disabled.")
             status = self.status(server_id)
             if not status.connected:
                 return None
-            entry = self._connections.get(server_id)
-            if entry is None:
-                return None
-            connection = entry.connection
-            return MCPDiscoveryResult(
-                server_id=connection.server_id,
-                protocol_version=connection.protocol_version,
-                tools=[dict(tool) for tool in connection.tools],
-                total_tools=connection.total_tools,
-                page_count=connection.page_count,
-                protocol_era=connection.protocol_era,
-            )
+            with self._lock:
+                entry = self._connections.get(server_id)
+                if entry is None or not entry.connection.is_running:
+                    return None
+                connection = entry.connection
+                return MCPDiscoveryResult(
+                    server_id=connection.server_id,
+                    protocol_version=connection.protocol_version,
+                    tools=[dict(tool) for tool in connection.tools],
+                    total_tools=connection.total_tools,
+                    page_count=connection.page_count,
+                    protocol_era=connection.protocol_era,
+                )
 
     def call_tool(
         self,
@@ -292,95 +339,97 @@ class MCPConnectionRegistry:
         if len(encoded_arguments) > MAX_TOOL_ARGUMENT_BYTES:
             raise MCPConnectionRegistryError("MCP tool arguments exceed the 256 KiB safety limit.")
 
-        with self._lock:
-            transport_server = self._load_server(server_id)
-            if transport_server.get("transport") != "stdio":
-                raise MCPStdioTransportError(
-                    "Tool invocation currently supports connected local stdio MCP servers only."
-                )
-            if transport_server.get("enabled") is not True:
-                raise MCPStdioServerDisabledError("The MCP server is disabled.")
-
+        # Serialize lifecycle changes and calls for this server only. The
+        # registry-wide lock is used only for short map/config access and is
+        # never held while waiting for a child request or process shutdown.
+        with self._server_operation_lock(server_id):
             status = self.status(server_id)
             if not status.connected:
                 raise MCPConnectionRegistryError(
                     "Connect this local stdio MCP server before invoking its tools."
                 )
-            entry = self._connections.get(server_id)
-            if entry is None:
-                raise MCPConnectionRegistryError("The MCP connection is no longer available.")
-            current_server = self._load_server(server_id)
-            MCPToolPolicy.authorize_tool_call(
-                current_server,
-                tool_name,
-                entry.connection.tools,
-            )
-            tool_definition = next(
-                (
-                    item for item in entry.connection.tools
-                    if isinstance(item, dict) and item.get("name") == tool_name
-                ),
-                None,
-            )
-            try:
-                validate_tool_arguments(
-                    tool_definition.get("inputSchema") if tool_definition else None,
-                    arguments,
+            with self._lock:
+                entry = self._connections.get(server_id)
+                if entry is None:
+                    raise MCPConnectionRegistryError("The MCP connection is no longer available.")
+                transport_server = self._load_server(server_id)
+                if transport_server.get("transport") != "stdio":
+                    raise MCPStdioTransportError(
+                        "Tool invocation currently supports connected local stdio MCP servers only."
+                    )
+                if transport_server.get("enabled") is not True:
+                    raise MCPStdioServerDisabledError("The MCP server is disabled.")
+                current_server = self._load_server(server_id)
+                MCPToolPolicy.authorize_tool_call(
+                    current_server,
+                    tool_name,
+                    entry.connection.tools,
                 )
-            except MCPToolSchemaError as error:
-                raise MCPConnectionRegistryError(str(error)) from error
+                tool_definition = next(
+                    (
+                        item for item in entry.connection.tools
+                        if isinstance(item, dict) and item.get("name") == tool_name
+                    ),
+                    None,
+                )
+                try:
+                    validate_tool_arguments(
+                        tool_definition.get("inputSchema") if tool_definition else None,
+                        arguments,
+                    )
+                except MCPToolSchemaError as error:
+                    raise MCPConnectionRegistryError(str(error)) from error
+                if cancel_event is not None and cancel_event.is_set():
+                    raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
+                credentials = self.config_service.get_credentials(server_id)
+                connection = entry.connection
+
             if cancel_event is not None and cancel_event.is_set():
                 raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
-            credentials = self.config_service.get_credentials(server_id)
-            connection = entry.connection
-
-        # Do not hold the registry-wide lock while waiting on a child process.
-        # Each connection serializes its own JSON-RPC requests, and disconnect()
-        # waits on that connection lock before closing it. Other MCP servers can
-        # therefore continue independently while this tool is running.
-        if cancel_event is not None and cancel_event.is_set():
-            raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
-        result = connection.request(
-            "tools/call",
-            {"name": tool_name, "arguments": arguments},
-            cancel_event=cancel_event,
-        )
-        latest_server = self._load_server(server_id)
-        if latest_server != current_server or not connection.is_running:
-            raise MCPConnectionRegistryError(
-                "The MCP server or its permissions changed during tool execution; discard the result."
+            result = connection.request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments},
+                cancel_event=cancel_event,
             )
-        if not isinstance(result, dict):
-            raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
-        safe_result = _redact_value(result, _secret_values(credentials))
-        try:
-            encoded_result = json.dumps(
-                safe_result,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        except (TypeError, ValueError) as error:
-            raise MCPConnectionRegistryError("The MCP tool returned a non-JSON result.") from error
-        if len(encoded_result) > MAX_TOOL_RESULT_BYTES:
-            raise MCPConnectionRegistryError("MCP tool results exceed the 512 KiB safety limit.")
-        return {"server_id": server_id, "tool": tool_name, "result": safe_result}
+            latest_server = self._load_server(server_id)
+            if latest_server != current_server or not connection.is_running:
+                raise MCPConnectionRegistryError(
+                    "The MCP server or its permissions changed during tool execution; discard the result."
+                )
+            if not isinstance(result, dict):
+                raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
+            safe_result = _redact_value(result, _secret_values(credentials))
+            try:
+                encoded_result = json.dumps(
+                    safe_result,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            except (TypeError, ValueError) as error:
+                raise MCPConnectionRegistryError("MCP tool returned a non-JSON result.") from error
+            if len(encoded_result) > MAX_TOOL_RESULT_BYTES:
+                raise MCPConnectionRegistryError("MCP tool results exceed the 512 KiB safety limit.")
+            return {"server_id": server_id, "tool": tool_name, "result": safe_result}
 
     def disconnect_all(self) -> dict[str, bool]:
         """Release every retained process during application shutdown."""
         with self._lock:
             server_ids = list(self._connections)
-            results: dict[str, bool] = {}
-            first_error: Exception | None = None
-            for server_id in server_ids:
-                try:
-                    self._disconnect_locked(server_id, reason="application_shutdown")
-                    results[server_id] = True
-                except Exception as error:
-                    results[server_id] = False
-                    first_error = first_error or error
-            if first_error is not None:
-                raise MCPConnectionRegistryError(
-                    "One or more MCP processes could not be stopped during shutdown."
-                ) from first_error
-            return results
+        results: dict[str, bool] = {}
+        first_error: Exception | None = None
+        for server_id in server_ids:
+            try:
+                self._disconnect_with_reason(
+                    server_id,
+                    reason="application_shutdown",
+                )
+                results[server_id] = True
+            except Exception as error:
+                results[server_id] = False
+                first_error = first_error or error
+        if first_error is not None:
+            raise MCPConnectionRegistryError(
+                "One or more MCP processes could not be stopped during shutdown."
+            ) from first_error
+        return results
