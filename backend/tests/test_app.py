@@ -569,6 +569,7 @@ class WorkspaceApiTests(unittest.TestCase):
             self.assertEqual(metrics["input_tokens"], 28)
             self.assertEqual(metrics["tokens_per_second"], 9.0)
             self.assertEqual(metrics["integrations_available"], 1)
+            self.assertEqual(len(metrics["tool_calls"]), 1)
             self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
             self.assertEqual(metrics["tool_calls"][0]["output"], "README.md found")
 
