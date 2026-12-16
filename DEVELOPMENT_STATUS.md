@@ -4,7 +4,8 @@
 **Repository:** `ThoroughSmile/UNIFIED_APP`  
 **Branch:** `architecture/normalized-runtime-events`  
 **PR:** [#8 — Complete shared runtime, MCP and Windows desktop foundation](https://github.com/ThoroughSmile/UNIFIED_APP/pull/8)  
-**Application source under verification:** `48b7a97e1d1861bcedf1c1bf6fc29cb872332177`  
+**Application source built and tested:** `48b7a97e1d1861bcedf1c1bf6fc29cb872332177`  
+**Current PR head:** `10f6a73af7e2ec45e2610db94f8d8fa971021df9` (checkpoint documentation update after the tested source)  
 **PR state:** Open and unmerged. Do not merge without explicit user instruction.
 
 ## Current status
@@ -105,7 +106,22 @@ At the time of this checkpoint:
 - Packaged-backend startup/health/shutdown test: **not yet run**.
 - Installer artifact verification/upload: **not yet run**.
 
-### Previous failure and correction
+### Current Windows installer
+
+Built by successful workflow [49929344386](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49929344386) from application source commit `48b7a97e1d1861bcedf1c1bf6fc29cb872332177`.
+
+- Workflow run: `49929344386`
+- Artifact ID: `17059734811`
+- Artifact name: `local-ai-workspace-windows-installer`
+- Artifact ZIP size: `20,356,234` bytes
+- Artifact ZIP SHA-256: `e6bef22b021eb5ce588480c5549ad18ef6d36628bac1fdb7d0fbdafa08b6d0e2`
+- Installer filename: `Local AI Workspace_0.1.0_x64-setup.exe`
+- Installer size: `20,369,154` bytes
+- Installer SHA-256: `4a54b4e89c98499a63a8a3651a48b438d034b4787ae832f186aceee4b90d4978`
+
+The downloaded ZIP digest was checked against the GitHub artifact digest. The executable was extracted and its exact size and SHA-256 were verified. The artifact contains one Windows x64 setup executable.
+
+## Previous failure and correction
 
 The prior CI run [49928876063](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49928876063) exposed Windows path-canonicalization test failures and a Tauri dialog dependency conflict. The path assertions were corrected to compare resolved paths. The dialog plugin was updated from 2.8.0 to 2.9.0 because 2.9.0 updates `rfd` to the GTK binding compatible with Tauri 2.13. The desktop build's Rust toolchain was correspondingly pinned to 1.94.0. The current CI run is verifying those corrections.
 
@@ -123,7 +139,7 @@ CI does not replace hands-on validation on the user's Windows machine. It cannot
 
 ## First Windows acceptance sequence
 
-Only use the installer produced by a successful current-head workflow.
+Use the verified installer produced by run `49929344386`. The source commit tested by that workflow is the PR's application source; the later PR head only adds checkpoint documentation.
 
 1. Install and launch Workspace. Confirm the desktop window and bundled backend start.
 2. Open Settings. Confirm it reports an existing engine installation when one is detected; otherwise use **Set up engine**.
@@ -135,6 +151,8 @@ Only use the installer produced by a successful current-head workflow.
 8. In MCP, select a trusted local server project folder. Confirm Workspace adds it and discovers tools. Allow one harmless tool and test it from Chat.
 
 **Failure isolation:** Stop at the first failed step. Record the step number and exact visible message. Do not continue to later steps until the first failure is understood.
+
+The workflow proves the installer and backend sidecar package correctly, but it does not validate the frontend GUI on the user's desktop, locate a llama.cpp installation in an arbitrary custom folder, or test the user's own GGUF files. Those are the purpose of the first live test.
 
 ## Working boundaries
 
