@@ -81,6 +81,21 @@ The backend defaults to http://127.0.0.1:1234. Optional environment variables:
 - WORKSPACE_MCP_CONFIG_PATH — optional alternate location for Workspace's MCP server configuration.
 - LMSTUDIO_MCP_CONFIG_PATH — optional alternate path to LM Studio's `.lmstudio/mcp.json` file. By default, Workspace reads the standard file in the current user's home folder and enables the MCP integrations listed there.
 
+## Desktop package prototype
+
+The desktop host uses Tauri 2. It embeds the existing React/Vite build and launches the FastAPI backend as a bundled PyInstaller sidecar. The desktop installer includes the Python runtime and backend dependencies, so end users do not need to install Python or Node.js. The model server (LM Studio is the initial supported runtime) remains a separate requirement.
+
+For desktop development, install the normal project requirements plus the backend packaging dependency:
+
+    python -m pip install -r backend/requirements-build.txt
+
+A Rust toolchain (1.92 or newer) and the platform's Tauri build prerequisites are also required. Then, from `frontend/`:
+
+    npm run desktop:dev
+    npm run desktop:build
+
+The current package target is a Windows NSIS installer. The Windows CI job builds and uploads this installer as a test artifact. macOS and Linux package builds, code signing, and release/update distribution are not yet complete. The ordinary `start.bat` flow remains available for web development.
+
 ## Development and verification
 
 - backend/ — FastAPI service, runtime adapter, SQLite storage, and backend tests.

@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+
+function apiUrl(path) {
+  if (!API_BASE_URL || /^https?:\/\//i.test(path)) return path;
+  return API_BASE_URL + (path.startsWith("/") ? path : "/" + path);
+}
+
 async function apiJson(url, options = {}) {
-  const response = await fetch(url, {
+  const response = await fetch(apiUrl(url), {
     ...options,
     headers: {
       ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -669,7 +676,7 @@ export default function App() {
     runAbortRef.current = controller;
 
     try {
-      const response = await fetch("/api/lab/run", {
+      const response = await fetch(apiUrl("/api/lab/run"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -952,7 +959,7 @@ export default function App() {
         body: JSON.stringify({ role: "user", content }),
       });
 
-      const response = await fetch("/api/chat/stream", {
+      const response = await fetch(apiUrl("/api/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

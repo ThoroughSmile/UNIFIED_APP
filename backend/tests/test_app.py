@@ -114,11 +114,46 @@ class WorkspaceApiTests(unittest.TestCase):
         )
         self.assertEqual(frontend_origin.status_code, 200)
 
+        tauri_windows_origin = self.client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://tauri.localhost",
+            },
+        )
+        self.assertEqual(tauri_windows_origin.status_code, 200)
+
+        tauri_unix_origin = self.client.get(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "tauri://localhost",
+            },
+        )
+        self.assertEqual(tauri_unix_origin.status_code, 200)
+
+        tauri_preflight = self.client.options(
+            "/api/health",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://tauri.localhost",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        self.assertEqual(tauri_preflight.status_code, 200)
+        self.assertEqual(
+            tauri_preflight.headers.get("access-control-allow-origin"),
+            "http://tauri.localhost",
+        )
+
     def test_local_workspace_request_validator_rejects_bad_hosts_and_origins(self):
         validate = workspace_module.is_allowed_local_request
         self.assertTrue(validate("127.0.0.1:8000"))
         self.assertTrue(validate("localhost:8000", "http://127.0.0.1:5173"))
         self.assertTrue(validate("[::1]:8000", "http://localhost:8000"))
+        self.assertTrue(validate("127.0.0.1:8000", "http://tauri.localhost"))
+        self.assertTrue(validate("127.0.0.1:8000", "tauri://localhost"))
+        self.assertFalse(validate("127.0.0.1:8000", "http://tauri.localhost:8000"))
         self.assertFalse(validate("attacker.example:8000"))
         self.assertFalse(validate("127.0.0.1:9999"))
         self.assertFalse(validate("127.0.0.1:8000", "https://localhost:5173"))

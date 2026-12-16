@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -95,6 +96,14 @@ app = FastAPI(title=APP_NAME, version="0.3.0")
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
 LOCAL_API_PORT = 8000
 LOCAL_FRONTEND_PORT = 5173
+TAURI_APP_ORIGINS = {"tauri://localhost", "http://tauri.localhost"}
+WORKSPACE_CORS_ORIGINS = sorted(
+    TAURI_APP_ORIGINS
+    | {
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    }
+)
 
 
 def is_allowed_local_request(host_header: str | None, origin: str | None = None) -> bool:
@@ -113,6 +122,8 @@ def is_allowed_local_request(host_header: str | None, origin: str | None = None)
             return False
         if not origin:
             return True
+        if origin in TAURI_APP_ORIGINS:
+            return True
         parsed_origin = urlsplit(origin)
         return (
             parsed_origin.scheme == "http"
@@ -127,6 +138,13 @@ def is_allowed_local_request(host_header: str | None, origin: str | None = None)
     except ValueError:
         return False
 
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=WORKSPACE_CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.middleware("http")
 async def enforce_loopback_request_origin(request, call_next):
