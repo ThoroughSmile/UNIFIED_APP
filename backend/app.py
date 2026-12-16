@@ -387,72 +387,6 @@ def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def list_lmstudio_integrations() -> list[str]:
-    """Return configured LM Studio MCP plugin IDs, without exposing credentials."""
-    try:
-        config = json.loads(LMSTUDIO_MCP_CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    servers = config.get("mcpServers", {}) if isinstance(config, dict) else {}
-    if not isinstance(servers, dict):
-        return []
-    integrations = []
-    for label, definition in servers.items():
-        if not isinstance(definition, dict) or definition.get("enabled") is False:
-            continue
-        key = str(label).strip()
-        if key:
-            integrations.append(key if key.startswith("mcp/") else f"mcp/{key}")
-    return integrations
-
-
-def get_native_chat_state(conversation_id: str | None) -> dict:
-    if not conversation_id:
-        return {"response_id": None, "model_id": None, "message_count": 0}
-    with db_connection() as connection:
-        row = connection.execute(
-            "SELECT native_response_id, native_model_id, native_message_count FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    return {
-        "response_id": row["native_response_id"],
-        "model_id": row["native_model_id"],
-        "message_count": int(row["native_message_count"] or 0),
-    }
-
-
-def save_native_chat_state(
-    conversation_id: str | None, response_id: str, model_id: str, message_count: int
-) -> None:
-    if not conversation_id or not response_id:
-        return
-    with db_connection() as connection:
-        result = connection.execute(
-            """
-            UPDATE conversations
-            SET native_response_id = ?, native_model_id = ?, native_message_count = ?
-            WHERE id = ?
-            """,
-            (response_id, model_id, message_count, conversation_id),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-
-
-def format_native_chat_input(messages: list, start_index: int = 0) -> str:
-    """Convert role-tagged history into native API text when a thread must be rebuilt."""
-    pending = messages[max(0, start_index):]
-    if not pending:
-        pending = messages[-1:]
-    if len(pending) == 1 and pending[0].role == "user":
-        return pending[0].content
-    return "\n\n".join(
-        f"{message.role.capitalize()}:\n{message.content}" for message in pending
-    )
-
-
 def start_resource_tracking() -> dict:
     # Prime psutil's non-blocking CPU sampler; the first reading is not meaningful.
     psutil.cpu_percent(interval=None)
@@ -1109,40 +1043,23 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
 
         cancelled = False
         try:
-            if snapshot["api_mode"] == "lm_studio_native":
-                body = {
-                    "model": request.model,
-                    "input": request.prompt,
-                    "stream": True,
-                    "store": False,
-                    "temperature": request.temperature,
-                    "top_p": request.top_p,
-                    "repeat_penalty": request.repeat_penalty,
-                    "max_output_tokens": request.max_output_tokens,
-                }
-                if request.top_k is not None:
-                    body["top_k"] = request.top_k
-                if request.min_p is not None:
-                    body["min_p"] = request.min_p
-                if request.system_prompt.strip():
-                    body["system_prompt"] = request.system_prompt
-                if request.reasoning != "auto":
-                    body["reasoning"] = request.reasoning
-                if request.context_length is not None:
-                    body["context_length"] = request.context_length
-            else:
-                body = {
-                    "model": request.model,
-                    "messages": (
-                        ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
-                        + [{"role": "user", "content": request.prompt}]
-                    ),
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                    "temperature": request.temperature,
-                    "top_p": request.top_p,
-                    "max_tokens": request.max_output_tokens,
-                }
+            body = {
+                "model": request.model,
+                "messages": (
+                    ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
+                    + [{"role": "user", "content": request.prompt}]
+                ),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": request.temperature,
+                "top_p": request.top_p,
+                "max_tokens": request.max_output_tokens,
+                "repeat_penalty": request.repeat_penalty,
+            }
+            if request.top_k is not None:
+                body["top_k"] = request.top_k
+            if request.min_p is not None:
+                body["min_p"] = request.min_p
 
             try:
                 async for event in runtime_adapter.stream_chat(body):
@@ -1191,23 +1108,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                     elif event.kind == "error":
                         error_message = data.get("message") or "The model reported an error."
                         yield make_event({"type": "error", "message": error_message})
-                    elif event.kind == "finished" and snapshot["api_mode"] == "lm_studio_native":
-                        stats_value = data.get("usage")
-                        stats = stats_value if isinstance(stats_value, dict) else {}
-                        aggregate_message = data.get("message") if isinstance(data.get("message"), str) else ""
-                        aggregate_reasoning = data.get("reasoning") if isinstance(data.get("reasoning"), str) else ""
-                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                        if missing_message:
-                            yield make_event({"type": "delta", "content": missing_message})
-                        if missing_reasoning:
-                            yield make_event({"type": "reasoning", "content": missing_reasoning})
             except httpx.HTTPError as error:
-                error_message = (
-                    "LM Studio request failed: " + str(error)
-                    if snapshot["api_mode"] == "lm_studio_native"
-                    else "Runtime request failed: " + str(error)
-                )
+                error_message = "Runtime request failed: " + str(error)
                 yield make_event({"type": "error", "message": error_message})
         except asyncio.CancelledError:
             cancelled = True
@@ -1519,12 +1421,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             # in that case no MCP functions are sent to the model.
             mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
 
-    effective_api_mode = snapshot["api_mode"]
-    if mcp_tool_catalog.definitions and effective_api_mode == "lm_studio_native":
-        # The native Responses-style endpoint cannot accept Workspace-owned
-        # function schemas. Use the same runtime's OpenAI-compatible chat route
-        # for this turn only, leaving ordinary native chats unchanged.
-        effective_api_mode = "openai_compatible"
+    effective_api_mode = "openai_compatible"
 
     runtime_adapter = create_runtime_adapter(
         "openai_compatible",
@@ -1542,42 +1439,19 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         reasoning_text = ""
         tool_calls: list[dict[str, Any]] = []
         error_message = None
-        native_response_id = None
-        integration_ids = snapshot.get("integrations") or []
-
-        fallback_payload = None
         chat_messages = [message.model_dump() for message in request.messages]
-        if effective_api_mode == "lm_studio_native":
-            state = get_native_chat_state(request.conversation_id)
-            continuing = bool(state["response_id"] and state["model_id"] == request.model)
-            start_index = state["message_count"] if continuing else 0
-            native_input = format_native_chat_input(request.messages, start_index)
-            body = {
-                "model": request.model,
-                "input": native_input,
-                "stream": True,
-                "store": True,
-            }
-            if continuing:
-                body["previous_response_id"] = state["response_id"]
-                fallback_payload = dict(body)
-                fallback_payload.pop("previous_response_id", None)
-                fallback_payload["input"] = format_native_chat_input(request.messages, 0)
-            if integration_ids:
-                body["integrations"] = integration_ids
-        else:
-            body = {
-                "model": request.model,
-                "messages": chat_messages,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
+        body = {
+            "model": request.model,
+            "messages": chat_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
 
         try:
             async for event in stream_chat_events_with_mcp_tools(
                 runtime_adapter,
                 body,
-                fallback_payload,
+                None,
                 mcp_tool_catalog,
                 mcp_tool_orchestrator,
             ):
@@ -1648,8 +1522,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             None,
                         )
                     else:
-                        # Native LM Studio integrations identify calls by tool
-                        # name and may omit call IDs on argument/result events.
+                        # Match a call without an explicit ID by its active tool name.
                         call = next(
                             (
                                 item for item in reversed(tool_calls)
@@ -1683,100 +1556,26 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 elif event.kind == "error":
                     error_message = data.get("message") or "The model reported an error."
                     yield make_event({"type": "error", "message": error_message})
-                elif event.kind == "finished":
-                    if effective_api_mode == "lm_studio_native":
-                        usage_value = data.get("usage")
-                        usage = usage_value if isinstance(usage_value, dict) else {}
-                        aggregate_message = data.get("message") if isinstance(data.get("message"), str) else ""
-                        aggregate_reasoning = data.get("reasoning") if isinstance(data.get("reasoning"), str) else ""
-                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                        if missing_message:
-                            yield make_event({"type": "delta", "content": missing_message})
-                        if missing_reasoning:
-                            yield make_event({"type": "reasoning", "content": missing_reasoning})
-
-                        aggregate_tools = data.get("tool_calls")
-                        if not isinstance(aggregate_tools, list):
-                            aggregate_tools = []
-                        normalized_tools = [
-                            {
-                                "call_id": str(index),
-                                "tool": item.get("tool") or "Unknown tool",
-                                "arguments": item.get("arguments"),
-                                "output": str(item.get("output", ""))[:12_000],
-                                "provider_info": item.get("provider_info") if isinstance(item.get("provider_info"), dict) else {},
-                                "status": "complete",
-                            }
-                            for index, item in enumerate(aggregate_tools)
-                            if isinstance(item, dict)
-                        ]
-                        if normalized_tools:
-                            for index, aggregate_call in enumerate(normalized_tools):
-                                if index < len(tool_calls):
-                                    streamed_call = tool_calls[index]
-                                    call_id = streamed_call.get("call_id", str(index))
-                                    status = streamed_call.get("status")
-                                    merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
-                                    if status == "failed":
-                                        merged_call["status"] = "failed"
-                                        if streamed_call.get("reason"):
-                                            merged_call["reason"] = streamed_call["reason"]
-                                    else:
-                                        merged_call["status"] = "complete"
-                                    tool_calls[index] = merged_call
-                                else:
-                                    tool_calls.append(aggregate_call)
-                            for call in tool_calls:
-                                if call.get("status") == "running":
-                                    call["status"] = "interrupted"
-                                    call.setdefault("reason", "The chat ended before this tool call returned a result.")
-                                yield make_event({"type": "tool_call", "call": call})
-
-                        native_response_id = data.get("response_id")
-                        if isinstance(native_response_id, str) and native_response_id:
-                            save_native_chat_state(
-                                request.conversation_id,
-                                native_response_id,
-                                request.model,
-                                len(request.messages) + 1,
-                            )
         except httpx.HTTPError as error:
-            error_message = (
-                "LM Studio request failed: " + str(error)
-                if effective_api_mode == "lm_studio_native"
-                else "Runtime request failed: " + str(error)
-            )
+            error_message = "Runtime request failed: " + str(error)
             yield make_event({"type": "error", "message": error_message})
 
         finished = perf_counter()
         elapsed = finished - request_started
-        if effective_api_mode == "lm_studio_native":
-            prompt_tokens = usage.get("input_tokens")
-            completion_tokens = usage.get("total_output_tokens")
-            tokens_per_second = usage.get("tokens_per_second")
-            prompt_ms = (prompt_ended_at - prompt_started_at) * 1000 if prompt_started_at and prompt_ended_at else None
-            time_to_first_ms = (
-                round(float(usage["time_to_first_token_seconds"]) * 1000, 1)
-                if isinstance(usage.get("time_to_first_token_seconds"), (int, float))
-                else (round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None)
-            )
-            generation_ms = (
-                round((completion_tokens / tokens_per_second) * 1000, 1)
-                if isinstance(completion_tokens, (int, float)) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
-                else (round((finished - first_generated_at) * 1000, 1) if first_generated_at else None)
-            )
-        else:
-            completion_tokens = usage.get("completion_tokens") if usage else None
-            prompt_tokens = usage.get("prompt_tokens") if usage else None
-            tokens_per_second = (
-                round(completion_tokens / (finished - first_generated_at), 2)
-                if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
-                else None
-            )
-            prompt_ms = None
-            time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
-            generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
+        completion_tokens = usage.get("completion_tokens") if usage else None
+        prompt_tokens = usage.get("prompt_tokens") if usage else None
+        tokens_per_second = (
+            round(completion_tokens / (finished - first_generated_at), 2)
+            if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
+            else None
+        )
+        prompt_ms = (
+            (prompt_ended_at - prompt_started_at) * 1000
+            if prompt_ended_at is not None and prompt_started_at is not None
+            else None
+        )
+        time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
+        generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
 
         metrics = {
             "input_tokens": prompt_tokens,
@@ -1790,7 +1589,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
-            "integrations_available": len(integration_ids) if effective_api_mode == "lm_studio_native" else 0,
+            "integrations_available": len(mcp_tool_catalog.definitions),
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
         }
