@@ -15,21 +15,19 @@ from urllib.parse import urlsplit
 
 import httpx
 import psutil
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from runtime_processes import LMStudioRuntimeController, RuntimeControlError
 from runtime_adapters import (
-    LMStudioNativeAdapter,
-    RuntimeAdapterHTTPError,
+    RuntimeCapabilities,
     RuntimeEvent,
     RuntimeStreamError,
     UNAVAILABLE_RUNTIME_CAPABILITIES,
     create_runtime_adapter,
-    discover_runtime,
 )
+from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 
 from mcp_services import (
     CredentialStoreError,
@@ -65,17 +63,8 @@ from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_dat
 
 APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
-MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
-MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
-LMSTUDIO_RUNTIME_MODE = os.getenv("WORKSPACE_LMSTUDIO_MODE", "desktop").strip().lower()
-runtime_process_controller = LMStudioRuntimeController(
-    MODEL_SERVER_URL,
-    mode=LMSTUDIO_RUNTIME_MODE,
-)
-LMSTUDIO_MCP_CONFIG_PATH = Path(
-    os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
-).expanduser()
 DEFAULT_DATA_DIR = resolve_workspace_data_directory()
+llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
 LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MCP_CONFIG_PATH = Path(
     os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
@@ -385,17 +374,13 @@ def on_startup() -> None:
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     try:
-        mcp_connection_registry.disconnect_all()
+        llama_runtime_manager.shutdown()
     finally:
-        # Also reap any child not retained by the connection registry after an error.
-        mcp_process_supervisor.stop_all()
-
-
-def model_server_headers() -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    if MODEL_SERVER_API_KEY:
-        headers["Authorization"] = f"Bearer {MODEL_SERVER_API_KEY}"
-    return headers
+        try:
+            mcp_connection_registry.disconnect_all()
+        finally:
+            # Also reap any child not retained by the connection registry after an error.
+            mcp_process_supervisor.stop_all()
 
 
 def make_event(payload: dict) -> str:
@@ -523,70 +508,48 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Return the stable Workspace runtime snapshot using provider adapters."""
-    discovery = await discover_runtime(
-        MODEL_SERVER_URL,
-        model_server_headers(),
-        timeout=5.0,
+    """Return Workspace-owned llama.cpp state and its GGUF model inventory."""
+    runtime = llama_runtime_manager.status()
+    models = llama_runtime_manager.list_models()
+    connected = bool(runtime.get("ready"))
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        model_load=bool(runtime.get("installed")),
+        model_unload=bool(runtime.get("installed")),
+        normalizes_reasoning_events=True,
+        chat_tool_calling=True,
+        chat_options=frozenset({
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty",
+            "max_output_tokens",
+            "system_prompt",
+        }),
+        model_load_options=frozenset({"context_length", "threads"}),
     )
-    adapter = discovery.adapter
-    if adapter is None:
-        return {
-            "connected": False,
-            "api_mode": "unavailable",
-            "supports_model_management": False,
-            "runtime_capabilities": UNAVAILABLE_RUNTIME_CAPABILITIES.as_dict(),
-            "base_url": MODEL_SERVER_URL,
-            "models": [],
-            "integrations": [],
-            "system_memory": system_memory_snapshot(),
-            "message": discovery.error
-            or "The model server did not return a readable model list.",
-        }
-
-    runtime_capabilities = getattr(
-        adapter, "capabilities", UNAVAILABLE_RUNTIME_CAPABILITIES
-    ).as_dict()
-
-    if adapter.api_mode == "lm_studio_native":
-        return {
-            "connected": True,
-            "api_mode": adapter.api_mode,
-            "supports_model_management": adapter.supports_model_management,
-            "runtime_capabilities": runtime_capabilities,
-            "base_url": MODEL_SERVER_URL,
-            "models": discovery.models,
-            "integrations": list_lmstudio_integrations(),
-            "message": None,
-        }
-
+    if not runtime.get("installed"):
+        message = "llama.cpp has not been installed by Workspace yet."
+    elif not models:
+        message = "Import a GGUF model into Workspace to get started."
+    elif not connected:
+        message = "Select a Workspace model and load it to start llama.cpp."
+    else:
+        message = None
     return {
-        "connected": True,
-        "api_mode": adapter.api_mode,
-        "supports_model_management": adapter.supports_model_management,
-        "runtime_capabilities": runtime_capabilities,
-        "base_url": MODEL_SERVER_URL,
-        "models": discovery.models,
+        "connected": connected,
+        "api_mode": "openai_compatible" if connected else "unavailable",
+        "supports_model_management": bool(runtime.get("installed")),
+        "runtime_capabilities": capabilities.as_dict(),
+        "base_url": runtime.get("base_url"),
+        "models": models,
         "integrations": [],
         "system_memory": system_memory_snapshot(),
-        "message": None,
+        "runtime": runtime,
+        "message": runtime.get("message") or message,
     }
-
-
-async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
-    """Run an LM Studio-native management request through its adapter."""
-    adapter = LMStudioNativeAdapter(
-        MODEL_SERVER_URL,
-        model_server_headers(),
-        timeout=HTTP_TIMEOUT,
-    )
-    try:
-        return await adapter.request_json(method, endpoint, payload)
-    except RuntimeAdapterHTTPError as error:
-        raise HTTPException(
-            status_code=error.status_code,
-            detail=error.detail,
-        ) from error
 
 
 def decode_json(value, fallback):
@@ -663,9 +626,6 @@ class LabRunRequest(BaseModel):
 class ModelLoadRequest(BaseModel):
     model: str = Field(min_length=1)
     context_length: int | None = Field(default=None, ge=256, le=1048576)
-    eval_batch_size: int | None = Field(default=None, ge=1, le=8192)
-    flash_attention: bool | None = None
-    offload_kv_cache_to_gpu: bool | None = None
 
 
 class ModelUnloadRequest(BaseModel):
@@ -732,70 +692,33 @@ async def desktop_shutdown(
     return {"status": "shutting_down"}
 
 
-def _runtime_lifecycle_provider_conflict(snapshot: dict[str, Any]) -> bool:
-    """True when the connected provider is not the LM Studio lifecycle target."""
-    return bool(
-        snapshot.get("connected")
-        and snapshot.get("api_mode") != "lm_studio_native"
-    )
-
-
-def _external_runtime_lifecycle_status(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Describe a connected compatible runtime without mislabeling it as LM Studio."""
-    return {
-        "provider": snapshot.get("api_mode") or "external",
-        "mode": "external",
-        "base_url": snapshot.get("base_url") or MODEL_SERVER_URL,
-        "running": True,
-        "control_available": False,
-        "managed_by_workspace": False,
-        "can_start": False,
-        "can_stop": False,
-        "daemon_running": None,
-        "message": (
-            "The connected model server is OpenAI-compatible. "
-            "This lifecycle controller currently manages LM Studio only."
-        ),
-    }
-
-
 @app.get("/api/runtime/lifecycle")
 async def runtime_lifecycle() -> dict:
-    """Report runtime ownership without assigning LM Studio controls to another provider."""
-    snapshot = await get_runtime_snapshot()
-    if _runtime_lifecycle_provider_conflict(snapshot):
-        return _external_runtime_lifecycle_status(snapshot)
-    return runtime_process_controller.status().as_dict()
+    return llama_runtime_manager.status()
+
+
+@app.post("/api/runtime/install")
+async def install_runtime() -> dict:
+    try:
+        return await asyncio.to_thread(llama_runtime_manager.install_runtime)
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 @app.post("/api/runtime/start")
 async def start_runtime() -> dict:
-    """Start LM Studio only when another compatible provider is not connected."""
-    snapshot = await get_runtime_snapshot()
-    if _runtime_lifecycle_provider_conflict(snapshot):
-        raise HTTPException(
-            status_code=409,
-            detail="The connected model server is OpenAI-compatible; this lifecycle controller manages LM Studio only.",
-        )
-    try:
-        return runtime_process_controller.start().as_dict()
-    except RuntimeControlError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    status = llama_runtime_manager.status()
+    if not status.get("installed"):
+        raise HTTPException(status_code=409, detail="Install the llama.cpp runtime before loading a model.")
+    raise HTTPException(status_code=409, detail="Select a Workspace model and use Load model to start inference.")
 
 
 @app.post("/api/runtime/stop")
 async def stop_runtime() -> dict:
-    """Stop only a Workspace-owned LM Studio server."""
-    snapshot = await get_runtime_snapshot()
-    if _runtime_lifecycle_provider_conflict(snapshot):
-        raise HTTPException(
-            status_code=409,
-            detail="The connected model server is OpenAI-compatible; this lifecycle controller manages LM Studio only.",
-        )
     try:
-        return runtime_process_controller.stop().as_dict()
-    except RuntimeControlError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        return await asyncio.to_thread(llama_runtime_manager.stop)
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/api/status")
@@ -808,25 +731,41 @@ async def list_models() -> dict:
     return await get_runtime_snapshot()
 
 
+@app.post("/api/models/import")
+async def import_model(file: UploadFile = File(...)) -> dict:
+    filename = file.filename or ""
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.import_model, file.file, filename)
+        return {"success": True, "model": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        await file.close()
+
+
+@app.delete("/api/models/{model_id}")
+async def delete_model(model_id: str) -> dict:
+    try:
+        await asyncio.to_thread(llama_runtime_manager.remove_model, model_id)
+        return {"success": True, "model_id": model_id}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
-    snapshot = await get_runtime_snapshot()
-    if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
-    if not snapshot.get("runtime_capabilities", {}).get(
-        "model_load", snapshot.get("supports_model_management", False)
-    ):
-        raise HTTPException(
-            status_code=501,
-            detail="Model loading requires a runtime with native model-management support. Compatible chat can still be used for loaded models.",
-        )
-    payload = {"model": request.model, "echo_load_config": True}
-    for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
-        value = getattr(request, key)
-        if value is not None:
-            payload[key] = value
+    runtime = llama_runtime_manager.status()
+    if not runtime.get("installed"):
+        raise HTTPException(status_code=409, detail="Install llama.cpp before loading a model.")
     memory_before = psutil.virtual_memory()
-    result = await native_api_request("POST", "/api/v1/models/load", payload)
+    try:
+        result = await asyncio.to_thread(
+            llama_runtime_manager.start_model,
+            request.model,
+            context_length=request.context_length or 10_240,
+        )
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     memory_after = psutil.virtual_memory()
     gb = 1024 ** 3
     resource_metrics = {
@@ -840,15 +779,15 @@ async def load_model(request: ModelLoadRequest) -> dict:
 
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
-    snapshot = await get_runtime_snapshot()
-    if not snapshot.get("runtime_capabilities", {}).get(
-        "model_unload", snapshot.get("supports_model_management", False)
-    ):
-        raise HTTPException(status_code=501, detail="Model unloading requires a runtime with native model-management support.")
-    result = await native_api_request(
-        "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
-    )
-    return {"success": True, "result": result}
+    runtime = llama_runtime_manager.status()
+    active_model = runtime.get("active_model")
+    if not runtime.get("running") or request.instance_id != active_model:
+        raise HTTPException(status_code=409, detail="The requested model is not currently loaded by Workspace.")
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.stop)
+        return {"success": True, "result": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/api/conversations")
@@ -1126,9 +1065,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
     runtime_adapter = create_runtime_adapter(
-        snapshot["api_mode"],
-        MODEL_SERVER_URL,
-        model_server_headers(),
+        "openai_compatible",
+        snapshot["base_url"],
         timeout=HTTP_TIMEOUT,
     )
 
@@ -1589,9 +1527,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         effective_api_mode = "openai_compatible"
 
     runtime_adapter = create_runtime_adapter(
-        effective_api_mode,
-        MODEL_SERVER_URL,
-        model_server_headers(),
+        "openai_compatible",
+        snapshot["base_url"],
         timeout=HTTP_TIMEOUT,
     )
 

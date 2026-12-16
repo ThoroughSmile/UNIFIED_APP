@@ -4,3 +4,4 @@ uvicorn[standard]>=0.30,<1
 psutil>=5.9,<8
 keyring==25.7.0
 jsonschema>=4.23,<5
+python-multipart>=0.0.20,<1
