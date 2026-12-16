@@ -232,6 +232,92 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertFalse(second.is_alive())
         self.assertEqual(errors, [])
 
+    def test_disconnect_waits_for_its_call_without_blocking_other_servers(self):
+        first_server = self.create_stdio_server(
+            "Busy fixture", allowed_tools=["fixture_read"]
+        )
+        second_server = self.create_stdio_server(
+            "Independent fixture", allowed_tools=["fixture_read"]
+        )
+        self.registry.connect(first_server["id"])
+        self.registry.connect(second_server["id"])
+
+        first_connection = self.registry._connections[first_server["id"]].connection
+        original_request = first_connection.request
+        first_started = threading.Event()
+        release_first = threading.Event()
+        disconnect_attempting = threading.Event()
+        disconnect_done = threading.Event()
+        second_completed = threading.Event()
+        errors = []
+
+        def blocking_request(method, params=None, *, timeout=None, cancel_event=None):
+            if method == "tools/call":
+                first_started.set()
+                if not release_first.wait(timeout=3):
+                    raise RuntimeError("The blocked MCP request was not released.")
+            return original_request(
+                method,
+                params,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+
+        first_connection.request = blocking_request
+
+        def invoke_first():
+            try:
+                self.registry.call_tool(
+                    first_server["id"], "fixture_read", {"text": "busy"}
+                )
+            except Exception as error:
+                errors.append(error)
+
+        def disconnect_first():
+            disconnect_attempting.set()
+            try:
+                self.registry.disconnect(first_server["id"])
+            except Exception as error:
+                errors.append(error)
+            finally:
+                disconnect_done.set()
+
+        def invoke_second():
+            try:
+                self.registry.call_tool(
+                    second_server["id"], "fixture_read", {"text": "independent"}
+                )
+            except Exception as error:
+                errors.append(error)
+            finally:
+                second_completed.set()
+
+        first = threading.Thread(target=invoke_first)
+        disconnect = threading.Thread(target=disconnect_first)
+        second = threading.Thread(target=invoke_second)
+        first.start()
+        self.assertTrue(first_started.wait(timeout=2))
+        disconnect.start()
+        self.assertTrue(disconnect_attempting.wait(timeout=2))
+        time.sleep(0.05)
+        second.start()
+
+        completed_while_first_busy = second_completed.wait(timeout=1)
+        disconnect_waited_for_first = not disconnect_done.is_set()
+        release_first.set()
+        first.join(timeout=3)
+        disconnect.join(timeout=3)
+        second.join(timeout=3)
+
+        self.assertTrue(completed_while_first_busy)
+        self.assertTrue(disconnect_waited_for_first)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(disconnect.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIsNone(self.supervisor.get(first_server["id"]))
+        self.assertIsNotNone(self.supervisor.get(second_server["id"]))
+
     def test_tool_invocation_rejects_arguments_that_violate_input_schema(self):
         server = self.create_stdio_server(allowed_tools=["fixture_read"])
         self.registry.connect(server["id"])
