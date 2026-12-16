@@ -186,6 +186,15 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertEqual(status.transport, "http")
         self.assertEqual(status.reason, "persistent_stdio_only")
 
+    def test_http_tool_invocation_is_not_mistaken_for_a_persistent_session(self):
+        server = self.service.create_server({
+            "name": "Remote fixture",
+            "transport": "http",
+            "url": "http://127.0.0.1:8765/mcp",
+        })
+        with self.assertRaisesRegex(MCPStdioTransportError, "local stdio"):
+            self.registry.call_tool(server["id"], "remote_read", {})
+
     def test_disabled_server_cannot_be_connected(self):
         server = self.create_stdio_server()
         self.service.update_server(server["id"], {"enabled": False})
