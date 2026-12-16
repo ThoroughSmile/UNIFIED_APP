@@ -302,7 +302,6 @@ class MCPProcessSupervisor:
         for key, value in credential_map.items():
             if (
                 not isinstance(key, str)
-                or not isinstance(key, str)
                 or not _ENV_KEY_PATTERN.fullmatch(key)
                 or not isinstance(value, str)
                 or "\x00" in value
