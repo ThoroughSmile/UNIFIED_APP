@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
+from mcp_schema import MCPToolSchemaError, validate_tool_arguments, validate_tool_schema
 
 
 MAX_MODEL_TOOLS = 64
@@ -28,6 +29,7 @@ class MCPToolTarget:
     server_name: str
     tool_name: str
     transport: str = "stdio"
+    input_schema: dict[str, Any] | None = None
 
     @property
     def display_name(self) -> str:
@@ -150,8 +152,9 @@ class MCPToolOrchestrator:
                     dict(raw_schema) if isinstance(raw_schema, Mapping)
                     else {"type": "object", "properties": {}}
                 )
-                schema.setdefault("type", "object")
-                if schema.get("type") != "object":
+                try:
+                    schema = validate_tool_schema(schema)
+                except MCPToolSchemaError:
                     continue
                 try:
                     schema_bytes = json.dumps(
@@ -170,7 +173,7 @@ class MCPToolOrchestrator:
                     description = ""
                 description = description[:MAX_TOOL_DESCRIPTION_LENGTH]
                 alias = self._function_name(server_id, tool_name)
-                target = MCPToolTarget(server_id, server_name, tool_name, transport)
+                target = MCPToolTarget(server_id, server_name, tool_name, transport, schema)
                 if alias in targets and targets[alias] != target:
                     raise MCPToolOrchestrationError(
                         "Two MCP tools produced the same model-facing function name."
@@ -218,6 +221,10 @@ class MCPToolOrchestrator:
             raise MCPToolOrchestrationError("The requested MCP function is not in the approved tool catalog.")
         if not isinstance(arguments, dict):
             raise MCPToolOrchestrationError("MCP function arguments must be a JSON object.")
+        try:
+            validate_tool_arguments(target.input_schema, arguments)
+        except MCPToolSchemaError as error:
+            raise MCPToolOrchestrationError(str(error)) from error
         try:
             if target.transport == "http":
                 return self.discovery_service.call_tool(

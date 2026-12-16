@@ -3,3 +3,4 @@ httpx>=0.27,<1
 uvicorn[standard]>=0.30,<1
 psutil>=5.9,<8
 keyring==25.7.0
+jsonschema>=4.23,<5

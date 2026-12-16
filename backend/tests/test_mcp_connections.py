@@ -7,7 +7,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from mcp_connections import MCPConnectionRegistry
+from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
 from mcp_processes import MCPProcessSupervisor
 from mcp_policy import MCPToolPolicyError
 from mcp_services import MCPConfigRepository, MCPConfigService
@@ -48,7 +48,15 @@ for raw in sys.stdin:
             'serverInfo': {'name': 'persistent-fixture', 'version': '1'},
         }
     elif method == 'tools/list':
-        result = {'tools': [{'name': 'fixture_read', 'description': 'test tool'}]}
+        result = {'tools': [{
+            'name': 'fixture_read',
+            'description': 'test tool',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {'text': {'type': 'string'}},
+                'additionalProperties': False,
+            },
+        }]}
     elif method == 'tools/call':
         arguments = request.get('params', {}).get('arguments', {})
         result = {
@@ -127,6 +135,13 @@ class MCPConnectionRegistryTests(unittest.TestCase):
             result["result"]["content"][0]["text"],
             "approved result",
         )
+
+    def test_tool_invocation_rejects_arguments_that_violate_input_schema(self):
+        server = self.create_stdio_server(allowed_tools=["fixture_read"])
+        self.registry.connect(server["id"])
+
+        with self.assertRaisesRegex(MCPConnectionRegistryError, "input schema"):
+            self.registry.call_tool(server["id"], "fixture_read", {"text": 123})
 
     def test_tool_invocation_rejects_oversized_arguments(self):
         server = self.create_stdio_server(allowed_tools=["fixture_read"])

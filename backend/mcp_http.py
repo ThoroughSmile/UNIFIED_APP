@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
+from mcp_schema import MCPToolSchemaError, validate_tool_arguments, validate_tool_schema
 from mcp_services import (
     CredentialStoreError,
     MCPConfigError,
@@ -1077,9 +1078,10 @@ class MCPHTTPProbe:
         result: list[dict[str, Any]] = []
         for tool in visible:
             try:
+                validate_tool_schema(tool.get("inputSchema"))
                 MCPHTTPProbe._parameter_header_specs(tool)
-            except MCPHTTPProbeError:
-                # Invalid HTTP header annotations invalidate only that tool.
+            except (MCPHTTPProbeError, MCPToolSchemaError):
+                # Unsafe input schemas or HTTP header annotations invalidate only that tool.
                 continue
             result.append(tool)
         return result
@@ -1180,6 +1182,10 @@ class MCPHTTPProbe:
         current_server, tool = self._authorize_tool_call(
             server_id, started_server, credentials, tool_name, tools
         )
+        try:
+            validate_tool_arguments(tool.get("inputSchema"), arguments)
+        except MCPToolSchemaError as error:
+            raise MCPHTTPProbeError(str(error)) from error
         request_id = page_count + 1
         metadata = {
             "io.modelcontextprotocol/protocolVersion": LATEST_PROTOCOL_VERSION,
@@ -1331,9 +1337,13 @@ class MCPHTTPProbe:
                     f"The remote MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
                 )
 
-            current_server, _tool = self._authorize_tool_call(
+            current_server, tool = self._authorize_tool_call(
                 server_id, started_server, credentials, tool_name, tools
             )
+            try:
+                validate_tool_arguments(tool.get("inputSchema"), arguments)
+            except MCPToolSchemaError as error:
+                raise MCPHTTPProbeError(str(error)) from error
             request_id = page_count + 2
             response = self._legacy_post(
                 connection,
@@ -1505,8 +1515,9 @@ class MCPHTTPProbe:
             safe_tools: list[dict[str, Any]] = []
             for tool in visible:
                 try:
+                    validate_tool_schema(tool.get("inputSchema"))
                     self._parameter_header_specs(tool)
-                except MCPHTTPProbeError:
+                except (MCPHTTPProbeError, MCPToolSchemaError):
                     continue
                 name = tool.get("name")
                 if isinstance(name, str) and any(secret in name for secret in secrets):

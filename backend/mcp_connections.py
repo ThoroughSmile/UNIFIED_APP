@@ -13,6 +13,7 @@ from typing import Any
 
 from mcp_discovery import _redact_value, _secret_values
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
+from mcp_schema import MCPToolSchemaError, validate_tool_arguments
 
 from mcp_stdio import (
     MCPDiscoveryResult,
@@ -312,6 +313,20 @@ class MCPConnectionRegistry:
                 tool_name,
                 entry.connection.tools,
             )
+            tool_definition = next(
+                (
+                    item for item in entry.connection.tools
+                    if isinstance(item, dict) and item.get("name") == tool_name
+                ),
+                None,
+            )
+            try:
+                validate_tool_arguments(
+                    tool_definition.get("inputSchema") if tool_definition else None,
+                    arguments,
+                )
+            except MCPToolSchemaError as error:
+                raise MCPConnectionRegistryError(str(error)) from error
             credentials = self.config_service.get_credentials(server_id)
             result = entry.connection.request(
                 "tools/call",

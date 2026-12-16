@@ -417,6 +417,42 @@ class MCPHTTPProbeTests(unittest.TestCase):
         self.assertEqual(call_request.headers["Mcp-Name"], "lookup")
         self.assertEqual(call_request.headers["Mcp-Param-Region"], "us-west1")
 
+    def test_modern_tool_call_rejects_arguments_outside_the_declared_schema(self):
+        invoked = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/list":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0", "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{
+                            "name": "lookup",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"region": {"type": "string"}},
+                                "required": ["region"],
+                                "additionalProperties": False,
+                            },
+                        }],
+                    },
+                })
+            if payload.get("method") == "tools/call":
+                invoked.append(payload)
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0", "id": payload["id"],
+                "result": {"resultType": "complete", "content": []},
+            })
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["lookup"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            with self.assertRaisesRegex(MCPHTTPProbeError, "input schema"):
+                probe.call_tool(server["id"], "lookup", {"region": 42})
+
+        self.assertEqual(invoked, [])
+
     def test_modern_tool_call_base64_encodes_non_ascii_parameter_header_values(self):
         observed = []
         def handler(request):

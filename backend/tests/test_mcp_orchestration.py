@@ -122,6 +122,15 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         with self.assertRaises(MCPToolOrchestrationError):
             self.orchestrator.execute(catalog, alias, ["not", "an", "object"])
 
+    def test_model_arguments_must_match_the_discovered_input_schema(self):
+        catalog = self.orchestrator.build_catalog()
+        alias = catalog.definitions[0]["function"]["name"]
+
+        with self.assertRaisesRegex(MCPToolOrchestrationError, "input schema"):
+            self.orchestrator.execute(catalog, alias, {"path": 42})
+
+        self.assertEqual(self.registry.calls, [])
+
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))
 
