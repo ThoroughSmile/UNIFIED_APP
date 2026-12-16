@@ -27,6 +27,7 @@ class MCPToolTarget:
     server_id: str
     server_name: str
     tool_name: str
+    transport: str = "stdio"
 
     @property
     def display_name(self) -> str:
@@ -42,10 +43,10 @@ class MCPToolCatalog:
 
 
 class MCPToolOrchestrator:
-    """Expose only approved tools on healthy stdio sessions and route calls safely.
+    """Expose approved tools on healthy stdio sessions or discovered HTTP servers.
 
-    The registry performs the authoritative permission and inventory check again
-    when a call is executed. The catalog is only a model-facing snapshot.
+    Each catalog is a per-chat snapshot. Both transports recheck server state,
+    current inventory, and explicit approval when a tool is actually invoked.
     """
 
     def __init__(self, config_service: Any, connection_registry: Any, discovery_service: Any):
@@ -95,18 +96,28 @@ class MCPToolOrchestrator:
             if not isinstance(server, Mapping):
                 continue
             server_id = server.get("id")
+            transport = server.get("transport")
             if (
                 not isinstance(server_id, str)
-                or server_id not in connected
                 or server.get("enabled") is not True
-                or server.get("transport") != "stdio"
+                or transport not in {"stdio", "http"}
             ):
                 continue
 
-            try:
-                cached = self.connection_registry.discovery_result(server_id)
+            cached = None
+            if transport == "stdio":
+                if server_id not in connected:
+                    continue
+                try:
+                    cached = self.connection_registry.discovery_result(server_id)
+                except Exception:
+                    continue
                 if cached is None:
                     continue
+
+            try:
+                # Remote HTTP discovery is request-scoped; it does not require
+                # or pretend to establish a persistent connection.
                 discovery = self.discovery_service.test_server(
                     server_id,
                     cached_discovery=cached,
@@ -159,7 +170,7 @@ class MCPToolOrchestrator:
                     description = ""
                 description = description[:MAX_TOOL_DESCRIPTION_LENGTH]
                 alias = self._function_name(server_id, tool_name)
-                target = MCPToolTarget(server_id, server_name, tool_name)
+                target = MCPToolTarget(server_id, server_name, tool_name, transport)
                 if alias in targets and targets[alias] != target:
                     raise MCPToolOrchestrationError(
                         "Two MCP tools produced the same model-facing function name."
@@ -208,6 +219,12 @@ class MCPToolOrchestrator:
         if not isinstance(arguments, dict):
             raise MCPToolOrchestrationError("MCP function arguments must be a JSON object.")
         try:
+            if target.transport == "http":
+                return self.discovery_service.call_tool(
+                    target.server_id,
+                    target.tool_name,
+                    arguments,
+                )
             return self.connection_registry.call_tool(
                 target.server_id,
                 target.tool_name,
