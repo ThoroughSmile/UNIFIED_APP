@@ -273,6 +273,28 @@ class MCPServerValidator:
                 raise MCPConfigError("Disabled tool names cannot contain duplicates.")
             disabled_tools.append(tool_name)
 
+        raw_allowed_tools = merged.get("allowed_tools", [])
+        if not isinstance(raw_allowed_tools, list):
+            raise MCPConfigError("Allowed tools must be a list of tool names.")
+        if len(raw_allowed_tools) > MAX_DISABLED_TOOLS:
+            raise MCPConfigError(f"Allowed tools cannot contain more than {MAX_DISABLED_TOOLS} names.")
+        allowed_tools: list[str] = []
+        for tool_name in raw_allowed_tools:
+            if not isinstance(tool_name, str):
+                raise MCPConfigError("Allowed tool names must be strings.")
+            if (
+                not tool_name
+                or tool_name != tool_name.strip()
+                or len(tool_name) > MAX_TOOL_NAME_LENGTH
+                or any(character in tool_name for character in ("\\x00", "\\r", "\\n"))
+            ):
+                raise MCPConfigError(
+                    f"Allowed tool names must be non-empty, trimmed strings of at most {MAX_TOOL_NAME_LENGTH} characters."
+                )
+            if tool_name in allowed_tools:
+                raise MCPConfigError("Allowed tool names cannot contain duplicates.")
+            allowed_tools.append(tool_name)
+
         raw_id = merged.get("id") or (existing or {}).get("id") or name
         server_id = _ID_PATTERN.sub("-", str(raw_id).strip().lower()).strip("-_")[:64]
         if not server_id:
@@ -284,6 +306,7 @@ class MCPServerValidator:
             "transport": transport,
             "enabled": enabled,
             "disabled_tools": disabled_tools,
+            "allowed_tools": allowed_tools,
         }
 
         if transport == "stdio":
@@ -439,6 +462,10 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
             name for name in server.get("disabled_tools", [])
             if isinstance(name, str) and name and len(name) <= MAX_TOOL_NAME_LENGTH
         ] if isinstance(server.get("disabled_tools", []), list) else [],
+        "allowed_tools": [
+            name for name in server.get("allowed_tools", [])
+            if isinstance(name, str) and name and len(name) <= MAX_TOOL_NAME_LENGTH
+        ] if isinstance(server.get("allowed_tools", []), list) else [],
         "has_env": bool(env_refs) if transport == "stdio" and isinstance(env_refs, Mapping) else False,
         "has_headers": bool(header_refs) if transport == "http" and isinstance(header_refs, Mapping) else False,
     }
