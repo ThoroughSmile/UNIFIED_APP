@@ -1,9 +1,4 @@
-"""Fail-closed MCP tool visibility and invocation policy.
-
-This module is deliberately transport- and process-independent. Discovery and
-tool-call code must use the same policy object, and must re-read the current
-server record before each invocation rather than trusting a stale tool list.
-"""
+"""Fail-closed MCP tool visibility and invocation policy."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -19,10 +14,10 @@ class MCPToolPolicyError(PermissionError):
 
 
 class MCPToolPolicy:
-    """Apply server enablement and per-tool deny rules to discovery and calls."""
+    """Apply server enablement, deny rules, and explicit per-tool approvals."""
 
     @staticmethod
-    def _state(server: Mapping[str, Any]) -> tuple[bool, frozenset[str]]:
+    def _state(server: Mapping[str, Any]) -> tuple[bool, frozenset[str], frozenset[str]]:
         if not isinstance(server, Mapping):
             raise MCPToolPolicyError("MCP server policy is unavailable; access is denied.")
 
@@ -30,24 +25,25 @@ class MCPToolPolicy:
         if not isinstance(enabled, bool):
             raise MCPToolPolicyError("MCP server enablement is invalid; access is denied.")
 
-        raw_disabled = server.get("disabled_tools", [])
-        if not isinstance(raw_disabled, list) or len(raw_disabled) > MAX_DISABLED_TOOLS:
-            raise MCPToolPolicyError("MCP tool policy is invalid; access is denied.")
+        def names_for(field: str) -> frozenset[str]:
+            raw_names = server.get(field, [])
+            if not isinstance(raw_names, list) or len(raw_names) > MAX_DISABLED_TOOLS:
+                raise MCPToolPolicyError(f"MCP {field.replace('_', ' ')} policy is invalid; access is denied.")
+            names: set[str] = set()
+            for name in raw_names:
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or name != name.strip()
+                    or len(name) > MAX_TOOL_NAME_LENGTH
+                    or any(character in name for character in ("\\x00", "\\r", "\\n"))
+                    or name in names
+                ):
+                    raise MCPToolPolicyError(f"MCP {field.replace('_', ' ')} policy is invalid; access is denied.")
+                names.add(name)
+            return frozenset(names)
 
-        disabled: set[str] = set()
-        for name in raw_disabled:
-            if (
-                not isinstance(name, str)
-                or not name
-                or name != name.strip()
-                or len(name) > MAX_TOOL_NAME_LENGTH
-                or any(character in name for character in ("\x00", "\r", "\n"))
-                or name in disabled
-            ):
-                raise MCPToolPolicyError("MCP tool policy is invalid; access is denied.")
-            disabled.add(name)
-
-        return enabled, frozenset(disabled)
+        return enabled, names_for("disabled_tools"), names_for("allowed_tools")
 
     @staticmethod
     def _available_names(available_tools: Any) -> set[str]:
@@ -68,7 +64,7 @@ class MCPToolPolicy:
                 and name
                 and name == name.strip()
                 and len(name) <= MAX_TOOL_NAME_LENGTH
-                and not any(character in name for character in ("\x00", "\r", "\n"))
+                and not any(character in name for character in ("\\x00", "\\r", "\\n"))
             ):
                 names.add(name)
         return names
@@ -79,8 +75,8 @@ class MCPToolPolicy:
         server: Mapping[str, Any],
         tools: Any,
     ) -> list[dict[str, Any]]:
-        """Return visible tool definitions; disabled or malformed policy fails closed."""
-        enabled, disabled = cls._state(server)
+        """Return visible definitions; visibility does not grant execution permission."""
+        enabled, disabled, _allowed = cls._state(server)
         if not enabled:
             return []
         if not isinstance(tools, list):
@@ -96,7 +92,7 @@ class MCPToolPolicy:
                 and name
                 and name == name.strip()
                 and len(name) <= MAX_TOOL_NAME_LENGTH
-                and not any(character in name for character in ("\x00", "\r", "\n"))
+                and not any(character in name for character in ("\\x00", "\\r", "\\n"))
                 and name not in disabled
             ):
                 visible.append(dict(tool))
@@ -109,8 +105,8 @@ class MCPToolPolicy:
         tool_name: str,
         available_tools: Any,
     ) -> bool:
-        """Re-check the latest server policy and live tool inventory before invocation."""
-        enabled, disabled = cls._state(server)
+        """Re-check approval, server state, deny rules, and live inventory per call."""
+        enabled, disabled, allowed = cls._state(server)
         if not enabled:
             raise MCPToolPolicyError("This MCP server is disabled; tool calls are denied.")
         if (
@@ -118,11 +114,15 @@ class MCPToolPolicy:
             or not tool_name
             or tool_name != tool_name.strip()
             or len(tool_name) > MAX_TOOL_NAME_LENGTH
-            or any(character in tool_name for character in ("\x00", "\r", "\n"))
+            or any(character in tool_name for character in ("\\x00", "\\r", "\\n"))
         ):
             raise MCPToolPolicyError("The requested MCP tool name is invalid; tool calls are denied.")
         if tool_name in disabled:
             raise MCPToolPolicyError(f"The '{tool_name}' tool is disabled by MCP policy.")
         if tool_name not in cls._available_names(available_tools):
             raise MCPToolPolicyError("The requested tool is not in the current MCP inventory.")
+        if tool_name not in allowed:
+            raise MCPToolPolicyError(
+                f"The '{tool_name}' tool has not been explicitly approved; tool calls are denied."
+            )
         return True
