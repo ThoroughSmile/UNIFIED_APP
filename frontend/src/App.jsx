@@ -355,15 +355,14 @@ export default function App() {
 
     const env = {};
     for (const [index, rawLine] of mcpNewEnv.split(/\r?\n/).entries()) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const separator = line.indexOf("=");
+      if (!rawLine.trim()) continue;
+      const separator = rawLine.indexOf("=");
       if (separator < 1) {
         setMcpError("Environment line " + (index + 1) + " must use KEY=VALUE format.");
         return;
       }
-      const key = line.slice(0, separator).trim();
-      const value = line.slice(separator + 1);
+      const key = rawLine.slice(0, separator).trim();
+      const value = rawLine.slice(separator + 1);
       if (!key || Object.prototype.hasOwnProperty.call(env, key)) {
         setMcpError("Environment variable names must be non-empty and unique.");
         return;
