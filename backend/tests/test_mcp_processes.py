@@ -126,6 +126,31 @@ for line in sys.stdin:
         self.assertFalse(second_process.is_running)
         self.assertEqual(supervisor.stop_all(), {})
 
+    def test_stop_all_attempts_remaining_children_after_one_stop_fails(self):
+        supervisor = MCPProcessSupervisor()
+        attempted = []
+
+        class FakeManagedProcess:
+            def __init__(self, server_id, *, fail=False):
+                self.server_id = server_id
+                self.fail = fail
+
+            def stop(self, **_kwargs):
+                attempted.append(self.server_id)
+                if self.fail:
+                    raise MCPProcessError("simulated process-stop failure")
+                return 0
+
+        supervisor._processes = {
+            "first": FakeManagedProcess("first", fail=True),
+            "second": FakeManagedProcess("second"),
+        }
+
+        with self.assertRaisesRegex(MCPProcessError, "could not be stopped"):
+            supervisor.stop_all()
+
+        self.assertEqual(attempted, ["first", "second"])
+
     def test_windows_batch_files_use_cmd_wrapper_without_shell_true(self):
         result = build_process_args(
             [r"C:\Program Files\MCP\server.cmd", "--mode", "safe"],
