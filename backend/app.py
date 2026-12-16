@@ -1895,11 +1895,25 @@ def call_mcp_tool(
 ) -> dict:
     """Invoke one explicitly approved stdio or request-scoped HTTP MCP tool."""
     try:
-        if mcp_discovery_service.config_service is not mcp_config_service:
-            raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
-        server = mcp_discovery_service._load_server(server_id)
+        config = mcp_config_service.repository.load()
+        servers = config.get("servers") if isinstance(config, dict) else None
+        server = next(
+            (
+                item for item in servers or []
+                if isinstance(item, dict) and item.get("id") == server_id
+            ),
+            None,
+        )
+        if server is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        if server.get("enabled") is not True:
+            raise HTTPException(status_code=409, detail="This MCP server is disabled.")
+
         if server.get("transport") == "http":
+            if mcp_discovery_service.config_service is not mcp_config_service:
+                raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
             return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
+
         if mcp_connection_registry.config_service is not mcp_config_service:
             raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
         return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
