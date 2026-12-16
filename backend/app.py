@@ -1538,12 +1538,33 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     if not isinstance(provider_info, dict):
                         provider_info = {}
                     call_id_value = data.get("call_id")
-                    call_id = (
+                    explicit_call_id = (
                         call_id_value
                         if isinstance(call_id_value, str) and call_id_value
-                        else str(len(tool_calls))
+                        else None
                     )
                     if event.kind == "tool_started":
+                        call = None
+                    elif explicit_call_id is not None:
+                        call = next(
+                            (
+                                item for item in reversed(tool_calls)
+                                if item["call_id"] == explicit_call_id and item["status"] == "running"
+                            ),
+                            None,
+                        )
+                    else:
+                        # Native LM Studio integrations identify calls by tool
+                        # name and may omit call IDs on argument/result events.
+                        call = next(
+                            (
+                                item for item in reversed(tool_calls)
+                                if item["tool"] == tool_name and item["status"] == "running"
+                            ),
+                            None,
+                        )
+                    if call is None:
+                        call_id = explicit_call_id or str(len(tool_calls))
                         call = {
                             "call_id": call_id,
                             "tool": tool_name,
@@ -1552,21 +1573,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         }
                         tool_calls.append(call)
                     else:
-                        call = next(
-                            (
-                                item for item in reversed(tool_calls)
-                                if item["call_id"] == call_id and item["status"] == "running"
-                            ),
-                            None,
-                        )
-                        if call is None:
-                            call = {
-                                "call_id": call_id,
-                                "tool": tool_name,
-                                "provider_info": provider_info,
-                                "status": "running",
-                            }
-                            tool_calls.append(call)
+                        call_id = call["call_id"]
                     if event.kind == "tool_arguments":
                         call["arguments"] = data.get("arguments")
                     elif event.kind == "tool_succeeded":
