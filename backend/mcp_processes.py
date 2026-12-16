@@ -410,9 +410,22 @@ class MCPProcessSupervisor:
             self._processes.clear()
 
         results: dict[str, int | None] = {}
+        failed_server_ids: list[str] = []
+        first_error: Exception | None = None
         for server_id, managed in processes:
-            results[server_id] = managed.stop(
-                graceful_timeout=graceful_timeout,
-                terminate_timeout=terminate_timeout,
-            )
+            try:
+                results[server_id] = managed.stop(
+                    graceful_timeout=graceful_timeout,
+                    terminate_timeout=terminate_timeout,
+                )
+            except Exception as error:
+                # One failed child must not prevent cleanup attempts for the
+                # remaining children during application shutdown.
+                failed_server_ids.append(server_id)
+                first_error = first_error or error
+
+        if first_error is not None:
+            raise MCPProcessError(
+                "One or more MCP processes could not be stopped during shutdown."
+            ) from first_error
         return results
