@@ -6,9 +6,13 @@ change, health failure, or application shutdown.
 """
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 from typing import Any
+
+from mcp_discovery import _redact_value, _secret_values
+from mcp_policy import MCPToolPolicy, MCPToolPolicyError
 
 from mcp_stdio import (
     MCPDiscoveryResult,
@@ -19,6 +23,10 @@ from mcp_stdio import (
     MCPStdioServerNotFoundError,
     MCPStdioTransportError,
 )
+
+
+MAX_TOOL_ARGUMENT_BYTES = 256 * 1024
+MAX_TOOL_RESULT_BYTES = 512 * 1024
 
 
 class MCPConnectionRegistryError(RuntimeError):
@@ -252,6 +260,68 @@ class MCPConnectionRegistry:
                 page_count=connection.page_count,
                 protocol_era=connection.protocol_era,
             )
+
+    def call_tool(
+        self,
+        server_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke one explicitly approved tool on a healthy retained stdio session."""
+        if not isinstance(arguments, dict):
+            raise MCPConnectionRegistryError("MCP tool arguments must be a JSON object.")
+        try:
+            encoded_arguments = json.dumps(
+                arguments,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise MCPConnectionRegistryError("MCP tool arguments must contain valid JSON values.") from error
+        if len(encoded_arguments) > MAX_TOOL_ARGUMENT_BYTES:
+            raise MCPConnectionRegistryError("MCP tool arguments exceed the 256 KiB safety limit.")
+
+        with self._lock:
+            status = self.status(server_id)
+            if not status.connected:
+                raise MCPConnectionRegistryError(
+                    "Connect this local stdio MCP server before invoking its tools."
+                )
+            entry = self._connections.get(server_id)
+            if entry is None:
+                raise MCPConnectionRegistryError("The MCP connection is no longer available.")
+            current_server = self._load_server(server_id)
+            MCPToolPolicy.authorize_tool_call(
+                current_server,
+                tool_name,
+                entry.connection.tools,
+            )
+            credentials = self.config_service.get_credentials(server_id)
+            result = entry.connection.request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments},
+            )
+            latest_server = self._load_server(server_id)
+            if latest_server != current_server or not entry.connection.is_running:
+                raise MCPConnectionRegistryError(
+                    "The MCP server or its permissions changed during tool execution; discard the result."
+                )
+            if not isinstance(result, dict):
+                raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
+            safe_result = _redact_value(result, _secret_values(credentials))
+            try:
+                encoded_result = json.dumps(
+                    safe_result,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            except (TypeError, ValueError) as error:
+                raise MCPConnectionRegistryError("The MCP tool returned a non-JSON result.") from error
+            if len(encoded_result) > MAX_TOOL_RESULT_BYTES:
+                raise MCPConnectionRegistryError("MCP tool results exceed the 512 KiB safety limit.")
+            return {"server_id": server_id, "tool": tool_name, "result": safe_result}
 
     def disconnect_all(self) -> dict[str, bool]:
         """Release every retained process during application shutdown."""
