@@ -574,7 +574,7 @@ export default function App() {
     setMcpError("");
     setMcpMessage("");
     try {
-      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" });
+      const result = await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" });
       setMcpDeleteConfirmId(null);
       setMcpEdit((current) => current?.id === server.id ? null : current);
       setMcpTools((current) => {
@@ -583,7 +583,9 @@ export default function App() {
         return next;
       });
       await refreshMcpData();
-      setMcpMessage(server.name + " removed from Workspace. The external server software was not uninstalled.");
+      setMcpMessage(result.credential_cleanup_pending
+        ? server.name + " was removed, but one or more saved credentials could not be deleted from the operating-system credential store."
+        : server.name + " removed from Workspace. The external server software was not uninstalled.");
     } catch (error) {
       setMcpError("Could not remove " + server.name + ": " + error.message);
     } finally {
