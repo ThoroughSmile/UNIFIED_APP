@@ -43,7 +43,14 @@ from mcp_discovery import (
 )
 from mcp_http import MCPHTTPProbe, MCPHTTPProbeError
 from mcp_processes import MCPProcessSupervisor
-from mcp_stdio import MCPStdioProbe, MCPStdioProbeError
+from mcp_stdio import (
+    MCPStdioProbe,
+    MCPStdioProbeError,
+    MCPStdioServerDisabledError,
+    MCPStdioServerNotFoundError,
+    MCPStdioTransportError,
+)
+from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
 
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
@@ -57,9 +64,11 @@ MCP_CONFIG_PATH = Path(
 ).expanduser()
 mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
 mcp_process_supervisor = MCPProcessSupervisor()
+mcp_stdio_probe = MCPStdioProbe(mcp_config_service, mcp_process_supervisor)
+mcp_connection_registry = MCPConnectionRegistry(mcp_config_service, mcp_stdio_probe)
 mcp_discovery_service = MCPDiscoveryService(
     mcp_config_service,
-    MCPStdioProbe(mcp_config_service, mcp_process_supervisor),
+    mcp_stdio_probe,
     MCPHTTPProbe(mcp_config_service),
 )
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
@@ -323,6 +332,11 @@ def initialize_database() -> None:
 @app.on_event("startup")
 def on_startup() -> None:
     initialize_database()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    mcp_connection_registry.disconnect_all()
 
 
 def model_server_headers() -> dict[str, str]:
@@ -1469,7 +1483,9 @@ def create_mcp_server(payload: dict) -> dict:
 def update_mcp_server(server_id: str, payload: dict) -> dict:
     """Update an MCP definition while retaining secret fields omitted from the patch."""
     try:
-        return {"server": mcp_config_service.update_server(server_id, payload)}
+        updated = mcp_config_service.update_server(server_id, payload)
+        connection = mcp_connection_registry.disconnect(server_id)
+        return {"server": updated, "connection": connection.as_dict()}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPConfigConflictError as error:
@@ -1484,7 +1500,11 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
 def test_mcp_server(server_id: str) -> dict:
     """Run one-shot MCP discovery and return safe tool metadata; never invoke tools."""
     try:
-        return mcp_discovery_service.test_server(server_id)
+        cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        return mcp_discovery_service.test_server(
+            server_id,
+            cached_discovery=cached_discovery,
+        )
     except MCPDiscoveryNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPDiscoveryDisabledError as error:
@@ -1501,9 +1521,44 @@ def test_mcp_server(server_id: str) -> dict:
 def delete_mcp_server(server_id: str) -> dict:
     """Delete a stored MCP definition without stopping or deleting external software."""
     try:
+        mcp_connection_registry.disconnect(server_id)
         cleanup_pending = mcp_config_service.delete_server(server_id)
         return {"deleted": True, "credential_cleanup_pending": cleanup_pending}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPConfigError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+@app.get("/api/mcp/connections")
+def list_mcp_connections() -> dict:
+    """Return safe health metadata for configured MCP connections."""
+    try:
+        return {"connections": mcp_connection_registry.list_status()}
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/connect")
+def connect_mcp_server(server_id: str) -> dict:
+    """Establish or reuse a persistent local stdio MCP session."""
+    try:
+        return {"connection": mcp_connection_registry.connect(server_id).as_dict()}
+    except MCPStdioServerNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (MCPStdioServerDisabledError, MCPStdioTransportError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPStdioProbeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.delete("/api/mcp/connections/{server_id}")
+def disconnect_mcp_server(server_id: str) -> dict:
+    """Stop one persistent local stdio MCP session."""
+    try:
+        return {"connection": mcp_connection_registry.disconnect(server_id).as_dict()}
+    except MCPConnectionRegistryError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
