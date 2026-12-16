@@ -23,6 +23,7 @@ MAX_ARGUMENTS = 100
 MAX_ARGUMENT_LENGTH = 2_048
 MAX_ENV_ENTRIES = 256
 MAX_ENV_VALUE_LENGTH = 8_192
+_ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class MCPProcessError(RuntimeError):
@@ -149,14 +150,14 @@ class ManagedMCPProcess:
 
             return process.poll()
         finally:
+            if self._stderr_thread.is_alive():
+                self._stderr_thread.join(timeout=max(0.1, terminate_timeout))
             for stream in (process.stdin, process.stdout, process.stderr):
                 try:
                     if stream and not stream.closed:
                         stream.close()
                 except (OSError, ValueError):
                     pass
-            if self._stderr_thread.is_alive():
-                self._stderr_thread.join(timeout=max(0.1, terminate_timeout))
 
     @staticmethod
     def _terminate_process_tree(
@@ -301,11 +302,12 @@ class MCPProcessSupervisor:
         for key, value in credential_map.items():
             if (
                 not isinstance(key, str)
-                or not key
-                or "=" in key
-                or "\x00" in key
+                or not isinstance(key, str)
+                or not _ENV_KEY_PATTERN.fullmatch(key)
                 or not isinstance(value, str)
                 or "\x00" in value
+                or "\r" in value
+                or "\n" in value
                 or len(value) > MAX_ENV_VALUE_LENGTH
             ):
                 raise MCPProcessError("A resolved MCP environment variable is invalid.")
