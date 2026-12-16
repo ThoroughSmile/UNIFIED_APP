@@ -137,6 +137,37 @@ class MCPConnectionRegistryTests(unittest.TestCase):
             "approved result",
         )
 
+    def test_tool_call_discards_result_when_approval_is_revoked_in_flight(self):
+        server = self.create_stdio_server(allowed_tools=["fixture_read"])
+        self.registry.connect(server["id"])
+        connection = self.registry._connections[server["id"]].connection
+        original_request = connection.request
+        calls = []
+
+        def revoke_after_remote_call(method, params=None, *, timeout=None, cancel_event=None):
+            result = original_request(
+                method,
+                params,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+            if method == "tools/call":
+                calls.append(params)
+                # Simulate a permission change after the child accepted and
+                # completed the call but before its result is returned upstream.
+                self.service.update_server(server["id"], {"allowed_tools": []})
+            return result
+
+        connection.request = revoke_after_remote_call
+
+        with self.assertRaisesRegex(MCPConnectionRegistryError, "permissions changed"):
+            self.registry.call_tool(
+                server["id"], "fixture_read", {"text": "must not reach the model"}
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.service.list_servers()[0]["allowed_tools"], [])
+
     def test_slow_call_on_one_server_does_not_block_another_server(self):
         first_server = self.create_stdio_server(
             "Slow fixture", allowed_tools=["fixture_read"]
