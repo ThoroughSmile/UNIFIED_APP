@@ -16,6 +16,7 @@ from typing import Any
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
 from mcp_processes import MCPProcessError, MCPProcessSupervisor, ManagedMCPProcess
+from mcp_services import CredentialStoreError
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -255,6 +256,8 @@ class MCPStdioProbe:
         started_server = self._load_server(server_id)
         try:
             credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
         except Exception as error:
             raise MCPStdioProbeError(
                 "Saved MCP credentials could not be resolved from the operating-system credential store."
