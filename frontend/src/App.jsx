@@ -252,6 +252,11 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState("");
   const [mcpError, setMcpError] = useState("");
   const [mcpMessage, setMcpMessage] = useState("");
+  const [mcpNewName, setMcpNewName] = useState("");
+  const [mcpNewCommand, setMcpNewCommand] = useState("");
+  const [mcpNewArgs, setMcpNewArgs] = useState("");
+  const [mcpNewCwd, setMcpNewCwd] = useState("");
+  const [mcpNewEnv, setMcpNewEnv] = useState("");
   const chatAbortRef = useRef(null);
   const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
@@ -338,6 +343,65 @@ export default function App() {
       return null;
     }
   }, []);
+
+  async function createMcpServer(event) {
+    event.preventDefault();
+    const name = mcpNewName.trim();
+    const command = mcpNewCommand.trim();
+    if (!name || !command) {
+      setMcpError("Enter a server name and command.");
+      return;
+    }
+
+    const env = {};
+    for (const [index, rawLine] of mcpNewEnv.split(/\r?\n/).entries()) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const separator = line.indexOf("=");
+      if (separator < 1) {
+        setMcpError("Environment line " + (index + 1) + " must use KEY=VALUE format.");
+        return;
+      }
+      const key = line.slice(0, separator).trim();
+      const value = line.slice(separator + 1);
+      if (!key || Object.prototype.hasOwnProperty.call(env, key)) {
+        setMcpError("Environment variable names must be non-empty and unique.");
+        return;
+      }
+      env[key] = value;
+    }
+
+    const args = mcpNewArgs.split(/\r?\n/).filter((value) => value.length > 0);
+    setMcpBusy("create");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const payload = {
+        name,
+        transport: "stdio",
+        enabled: true,
+        command,
+        args,
+        cwd: mcpNewCwd.trim(),
+      };
+      if (Object.keys(env).length) payload.env = env;
+      const result = await apiJson("/api/mcp/servers", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setMcpNewName("");
+      setMcpNewCommand("");
+      setMcpNewArgs("");
+      setMcpNewCwd("");
+      setMcpNewEnv("");
+      await refreshMcpData();
+      setMcpMessage((result.server?.name || name) + " added. Discover tools to review permissions.");
+    } catch (error) {
+      setMcpError("Could not add MCP server: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
 
   async function inspectMcpServer(serverId) {
     setMcpBusy(serverId + ":inspect");
@@ -1490,6 +1554,40 @@ export default function App() {
                 <strong>Tool access is explicit, but not per-call.</strong>
                 <span>Approving a tool allows a connected model to invoke it automatically. Local MCP processes run with your operating-system permissions and are not sandboxed. Only approve servers and tools you trust.</span>
               </div>
+              <details className="mcp-add-server">
+                <summary>Add a local stdio server</summary>
+                <form className="mcp-add-form" onSubmit={createMcpServer}>
+                  <div className="mcp-form-grid">
+                    <div className="form-field">
+                      <label htmlFor="mcp-new-name">Display name</label>
+                      <input id="mcp-new-name" value={mcpNewName} onChange={(event) => setMcpNewName(event.target.value)} maxLength={100} required />
+                    </div>
+                    <div className="form-field">
+                      <label htmlFor="mcp-new-command">Command or executable path</label>
+                      <input id="mcp-new-command" value={mcpNewCommand} onChange={(event) => setMcpNewCommand(event.target.value)} maxLength={500} placeholder="python, node, or full path" required />
+                    </div>
+                    <div className="form-field">
+                      <label htmlFor="mcp-new-args">Arguments <span className="optional">One argument per line</span></label>
+                      <textarea id="mcp-new-args" value={mcpNewArgs} onChange={(event) => setMcpNewArgs(event.target.value)} rows={4} placeholder="-m\nmy_mcp_server" />
+                    </div>
+                    <div className="form-field">
+                      <label htmlFor="mcp-new-cwd">Working directory <span className="optional">Optional</span></label>
+                      <input id="mcp-new-cwd" value={mcpNewCwd} onChange={(event) => setMcpNewCwd(event.target.value)} maxLength={1024} />
+                    </div>
+                    <div className="form-field mcp-env-field">
+                      <label htmlFor="mcp-new-env">Environment variables <span className="optional">Optional · KEY=VALUE per line</span></label>
+                      <textarea id="mcp-new-env" value={mcpNewEnv} onChange={(event) => setMcpNewEnv(event.target.value)} rows={4} placeholder="API_TOKEN=your-secret-value" autoComplete="off" />
+                      <small>Values are sent to the backend's operating-system credential store and are not returned in server listings.</small>
+                    </div>
+                  </div>
+                  <p className="mcp-limitation">The command and arguments run as your current operating-system user. They are not sandboxed. Arguments are passed separately; they are not interpreted by a shell.</p>
+                  <div className="mcp-server-actions">
+                    <button className="button primary" type="submit" disabled={Boolean(mcpBusy) || !mcpNewName.trim() || !mcpNewCommand.trim()}>
+                      {mcpBusy === "create" ? "Saving…" : "Add server"}
+                    </button>
+                  </div>
+                </form>
+              </details>
               {mcpError && <div className="notice error"><strong>MCP error</strong><span>{mcpError}</span></div>}
               {mcpMessage && <p className="mcp-status-message">{mcpMessage}</p>}
               {!mcpServers.length ? (
