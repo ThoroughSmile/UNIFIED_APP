@@ -1,63 +1,56 @@
 # AI Workspace
 
-AI Workspace is a local-first desktop application for chatting with your own models and connecting MCP tools. The main areas are **Chat**, **MCP**, and **Settings**.
+AI Workspace is a local-first Windows desktop application for chatting with local GGUF models and connecting MCP tools. Its main areas are **Chat**, **MCP**, and **Settings**.
+
+**[Download the latest Windows installer](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)**
+
+The installer is a normal Windows setup executable. The source-code ZIP is for developers and does not contain the installer.
 
 ## Chat
 
-Chat uses a model loaded from Settings. Conversations are stored locally and are restored when Workspace is reopened. Messages can be copied, and conversations can be searched, renamed, exported, and removed.
+The Chat model selector lists every model in Workspace storage. Selecting a model loads it and unloads the previously active model; the selector also provides an Unload action. Conversation history is stored locally and restored when Workspace is reopened.
+
+Generation preferences are saved separately for each model. They include maximum response tokens, thinking mode, temperature, top-p, top-k, min-p, and repeat penalty. Context length and reasoning-token budget are load-time settings and require reloading the model to change.
 
 ## Settings
 
-Settings keeps setup and model management in one place.
+Settings keeps engine setup and model management in one place.
 
 ### AI engine
 
-Workspace automatically looks for an existing llama.cpp server executable in PATH and common installation locations. When it finds one, it uses that installation. If no compatible installation is found, **Set up engine** downloads and verifies the supported Windows x64 CPU build into Workspace's own data directory.
+Workspace searches PATH and common installation locations for a compatible llama.cpp server. If none is found, **Set up engine** downloads and verifies the supported Windows x64 CPU build into Workspace's own data directory.
 
-The engine starts when a model is loaded. It does not need to be started separately.
+The engine starts automatically when a model is loaded.
 
 ### Models
 
-Models can be added in either of two ways:
+Models are currently added by **Import from computer**, which copies a local GGUF file into Workspace model storage. Model search/catalogue and online downloads are not currently included.
 
-- **Import from computer** copies a local GGUF file into Workspace's model storage. The original file is left untouched.
-- **Download** accepts a direct public Hugging Face GGUF file link. Paste the link to the individual .gguf file, not the model's general landing page. Workspace downloads it into its model storage and checks the GGUF file header.
-
-A model can be selected and loaded from Settings. Only one model is loaded at a time. Unload it before switching to another model. Models can be removed from Workspace when they are not loaded.
+Only one model can be loaded at a time. The Chat selector can switch between saved models and unload the active model. Models can be removed from Settings when they are not loaded.
 
 ## MCP
 
-Select **Add server** and choose the folder that contains a local MCP server. Workspace looks for a supported Python or Node.js project and prepares the launch details from the files in that folder. The folder name is used as the server name; users do not enter command lines, transport settings, or environment variables.
+Select **Add server** and choose the folder containing a local MCP server project. Workspace looks for common Python and Node.js project layouts and prepares launch details automatically. The folder name is used as the server name; users do not enter command lines, transport settings, or environment variables.
 
-Python server folders should contain a recognizable entry file such as mcp_server.py, server.py, or main.py. A local .venv is used when present. Node.js server folders should contain a package.json with a start script or a recognizable entry point. Required language runtimes and project dependencies must be available on the computer.
+Python server folders should contain a recognizable entry file such as `mcp_server.py`, `server.py`, or `main.py`. A local `.venv` is used when present. Node.js server folders should contain a `package.json` with a start script or a recognizable entry point. Required language runtimes and project dependencies must already be available.
 
-After adding a server, Workspace starts it and discovers its tools. The user can allow or disable individual tools for chat. Removing a server removes its Workspace entry; it does not delete the selected project folder.
+The native folder picker is available in the installed desktop app and in the Tauri desktop development build. A browser-only Vite preview cannot access native folder selection.
 
-UNIFIED_MCP and UNIFIED_MCP_MANAGER remain separate projects. Workspace manages connections to MCP servers without absorbing either repository.
+After adding a server, Workspace can start it and discover its tools. Individual tools can be allowed or disabled for chat. Removing a server removes its Workspace entry; it does not delete the selected project folder.
+
+`UNIFIED_MCP` and `UNIFIED_MCP_MANAGER` remain separate projects.
 
 ## Local runtime architecture
 
 Workspace manages the local inference lifecycle:
 
-1. It detects an existing llama-server executable or downloads the supported runtime if none is found.
-2. It stores imported/downloaded GGUF models in its own per-user model directory.
+1. It detects a compatible `llama-server` executable or downloads the supported runtime if none is found.
+2. It stores imported GGUF models in its own per-user model directory.
 3. When a model is loaded, it launches its own local inference process bound to loopback and verifies that the process is ready for that model.
 4. Chat sends requests through the Workspace backend to that process.
 5. Workspace tracks and shuts down only the inference process it owns.
 
-LM Studio and an externally launched model server are not required.
-
-## Local data
-
-Workspace stores its database, model files, runtime, configuration, and logs in the per-user application data directory:
-
-- Windows: %LOCALAPPDATA%\Local AI Workspace
-- macOS: ~/Library/Application Support/Local AI Workspace
-- Linux: $XDG_DATA_HOME/local-ai-workspace, or ~/.local/share/local-ai-workspace when XDG_DATA_HOME is unset or not absolute.
-
-The current local runtime package supports Windows x64 CPU and Ubuntu/Linux x64 CPU. The current build is CPU-only; Vulkan/CUDA detection and GPU offload are not included. macOS runtime acquisition and macOS/Linux desktop packaging are not part of this milestone.
-
-The Windows installer includes the Workspace desktop app and backend. It does not bundle llama.cpp or model weights. Workspace detects or obtains the runtime after installation, and the user imports or downloads models.
+The current runtime build is CPU-only. Vulkan/CUDA detection and GPU offload are not included. The installer does not bundle llama.cpp or model weights; Workspace installs the runtime when needed and users import their own GGUF files.
 
 ## Run from source on Windows
 
@@ -66,28 +59,40 @@ Requirements:
 - Windows 10 or later.
 - Python 3.11 or newer.
 - Node.js 22.12 or newer.
+- Rust 1.94 or newer (install through [rustup](https://rustup.rs)).
 
-1. Run setup.bat to install or update development dependencies.
-2. Run start.bat.
-3. Open http://127.0.0.1:5173 if it does not open automatically.
-4. Open Settings to confirm engine detection, add a GGUF model, and load it.
-5. Use Chat.
+1. Run `setup.bat` to install or update Python and frontend dependencies.
+2. Ensure Rust 1.94+ is installed and available on PATH.
+3. Run `start.bat`.
+4. The Tauri desktop window opens. The Tauri host starts the backend automatically; do not start a second backend separately.
 
-For the installed desktop app, use the native folder picker to add local MCP server projects.
+## Local data
+
+Workspace stores its database, model files, runtime, configuration, and logs in the per-user application data directory:
+
+- Windows: `%LOCALAPPDATA%\Local AI Workspace`
+- macOS: `~/Library/Application Support/Local AI Workspace`
+- Linux: `$XDG_DATA_HOME/local-ai-workspace`, or `~/.local/share/local-ai-workspace` when XDG_DATA_HOME is unset or not absolute.
+
+The current milestone packages the Windows x64 desktop application. macOS/Linux desktop installers, mobile hosts, and signed update distribution are outside this milestone.
 
 ## Development and verification
 
-- backend/ — FastAPI service, llama.cpp runtime/model management, MCP folder discovery and process management, SQLite persistence, and tests.
-- frontend/ — React/Vite interface and Tauri 2 desktop host.
-- setup.bat — development dependency setup.
-- start.bat — launches the backend and frontend for development.
-- .github/workflows/ci.yml — Windows and Ubuntu backend/frontend validation, managed-runtime integration tests, and Windows installer/sidecar smoke tests.
+- `backend/` — FastAPI service, llama.cpp runtime/model management, MCP directory discovery and process management, SQLite persistence, and tests.
+- `frontend/` — React/Vite interface and Tauri 2 desktop host.
+- `setup.bat` — Python and frontend dependency setup.
+- `start.bat` — starts the Tauri desktop development host (which starts Vite and the backend).
+- `.github/workflows/ci.yml` — Windows and Ubuntu backend/frontend validation plus Windows NSIS installer packaging and release publishing.
 
 Backend tests from the repository root:
 
     backend\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
 
-Frontend production build from frontend/:
+Frontend production build from `frontend/`:
 
     npm install
     npm run build
+
+Build the Windows installer from `frontend/`:
+
+    npm run desktop:build
