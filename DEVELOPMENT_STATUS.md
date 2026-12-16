@@ -1,6 +1,6 @@
 # AI Workspace — Development Checkpoint
 
-**Updated:** December 16, 2026  
+**Updated:** December 16, 2026 — post-CI installer checkpoint  
 **Repository:** `ThoroughSmile/UNIFIED_APP`  
 **Active branch:** `architecture/normalized-runtime-events`  
 **PR:** [#8 — Complete shared runtime, MCP and Windows desktop foundation](https://github.com/ThoroughSmile/UNIFIED_APP/pull/8)  
@@ -44,7 +44,7 @@ No unrelated features or scope expansion during this milestone.
 
 CI run [49920351078](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49920351078) is running on the source code head `d6ec66b3d713de486cffea947fad0ee84c538fa1`.
 
-At checkpoint creation, the following exact-head jobs/steps had passed:
+The exact-head workflow has now completed successfully. All three jobs passed:
 - Windows backend compile and unit tests.
 - Windows managed-runtime test: download and verify llama.cpp, import test GGUF, start Workspace-owned server, model inventory, streamed inference, shutdown.
 - Windows frontend production build.
@@ -56,16 +56,57 @@ The Windows Tauri installer/packaged-backend job is still running on this exact 
 
 ## Available verified Windows installer
 
-A complete installer is already available from fully green CI run [49919626395](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49919626395), built from commit `2a41598d5b0fa15376dcd23e7bf2997cb592c13a`.
+The exact-source installer is now available from fully green CI run [49920351078](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49920351078), built from the exact source head `d6ec66b3d713de486cffea947fad0ee84c538fa1`.
 
-- Artifact ID: `17055177990`
+- Artifact ID: `17056736727`
 - Artifact name: `local-ai-workspace-windows-installer`
-- Installer: `Local AI Workspace_0.1.0_x64-setup.exe`
-- Installer size: 20,270,684 bytes
-- Installer SHA-256: `e7d8196e310e891b53c4077781f73f13c32aad7b32f1352cea690c9c941212a0`
-- The run passed Windows backend/frontend tests, the full live Workspace-managed llama.cpp test on Windows and Ubuntu, Windows installer build, packaged-backend startup/health/authenticated graceful-shutdown smoke test, and artifact verification.
+- Artifact ZIP size: 20,259,123 bytes
+- Artifact ZIP SHA-256: `90f4ac6707deb071e11a5d565e151b52e0c631d40e3e615a6768c5e66067fa0d`
+- Extracted installer: `Local AI Workspace_0.1.0_x64-setup.exe`
+- Extracted installer size: 20,272,076 bytes
+- Extracted installer SHA-256: `a595cbedd3b474acfbfc104becf513ac8117537b5bcea5218a71e8dae324250d`
 
-This artifact is suitable for beginning installed-app testing. It predates only the later executable-candidate selection hardening, test assertion correction, and documentation updates. The Windows managed-runtime test passed on both the artifact's source commit and the current source head. Prefer the exact-head installer from run 49920351078 once its job completes.
+The artifact was downloaded and extracted in the working session; the exact executable path and hash above were verified. The previous installer from run 49919626395 is superseded.
+
+## Program walkthrough and first-run failure isolation
+
+### What is installed
+
+- The Windows installer installs the Tauri desktop shell and bundled FastAPI/PyInstaller backend.
+- It does **not** bundle llama.cpp or model weights.
+- On first use, Workspace downloads the pinned llama.cpp Windows x64 CPU runtime into its per-user data directory.
+- The user supplies an existing local GGUF file; Workspace copies it into its managed model library.
+- The backend, runtime, models, logs, and SQLite database live under `%LOCALAPPDATA%\\Local AI Workspace`.
+- Workspace launches its own loopback-only `llama-server` on a dynamically selected port. Chat and Model Lab send inference requests through the Workspace backend to this process.
+- Workspace owns the runtime process lifecycle and should stop only the process it started.
+
+### First-run checkpoints (do not skip ahead)
+
+1. Installer download completes and the ZIP/executable is present.
+2. Windows installer launches and completes installation.
+3. Tauri window opens and the bundled backend reports ready.
+4. **Install runtime** downloads, verifies, and extracts the llama.cpp package.
+5. A small local GGUF imports and appears in the model list.
+6. The model loads; the managed server reports healthy and the expected model.
+7. A Model Lab prompt returns streamed text.
+8. A Chat prompt returns streamed text and the conversation is saved.
+9. Close/reopen restores the conversation; closing Workspace stops its managed server.
+
+If a checkpoint fails, stop there and capture the exact visible error and which numbered step failed. Do not treat later symptoms as separate defects until the first failure is understood.
+
+### What CI has and has not proved
+
+CI run `49920351078` did prove that, on clean hosted Windows and Ubuntu runners, the backend compiles, unit tests pass, the live runtime is downloaded and verified, a test GGUF is imported, llama.cpp is launched, streamed inference succeeds, and the owned process shuts down. The Windows packaging job also built the installer and passed packaged-backend startup, health, authenticated shutdown, and installer-output checks.
+
+CI does **not** prove that installation and first-run download will succeed on this particular Windows machine. It does not validate local network filtering/proxy behavior, antivirus interference, Windows installer prompts/permissions, the user's selected GGUF, or this machine's CPU inference performance. Those are the purpose of the next hands-on test.
+
+### Known constraints during this test
+
+- CPU-only inference; zero GPU layers. Do not assess GPU acceleration or expected final performance in this build.
+- One model loaded at a time.
+- Existing local GGUF import only; no Hugging Face catalogue/downloader.
+- The installer is an unsigned CI test build, not a signed public release.
+- The first runtime installation requires network access to the pinned llama.cpp release asset. The initial GGUF import is local and does not download the model.
 
 ## Current supported scope and limitations
 
@@ -80,15 +121,9 @@ This artifact is suitable for beginning installed-app testing. It predates only 
 
 ## Immediate next actions
 
-1. Complete the Windows desktop installer/sidecar smoke test on exact current head `d6ec66b`.
-2. Start hands-on Windows testing using the verified installer already available or the newer exact-head installer once uploaded:
-   - Install and launch the Tauri app.
-   - Use **Install runtime**.
-   - Import a small GGUF.
-   - Load it and run one Model Lab prompt and one Chat prompt.
-   - Confirm conversation persistence and that shutdown stops the managed `llama-server`.
-   - Test MCP approval/revocation after core inference works.
-3. Record actual Windows failures and fix/retest them before adding GPU backend support or expanding to other platforms.
+1. Begin hands-on Windows testing with the exact-head installer from run `49920351078`.
+2. Use the staged acceptance sequence below. Record the first failing checkpoint before proceeding to later steps.
+3. Fix demonstrated Windows defects and rerun the relevant CI plus a rebuilt installer. Do not start GPU backend work or feature expansion until this first installed-app pass is complete.
 
 ## Development guardrails
 
