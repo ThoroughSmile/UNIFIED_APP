@@ -428,7 +428,7 @@ class LlamaCppRuntimeManager:
             "--ctx-size", str(context_length),
             "--threads", str(threads),
             "--n-gpu-layers", str(gpu_layers),
-            "--alias", Path(model_path).stem,
+            "--alias", Path(model_path).name,
             "--jinja",
         ]
 
@@ -534,8 +534,24 @@ class LlamaCppRuntimeManager:
             return False
         try:
             response = httpx.get(f"{self._base_url}/health", timeout=self.http_timeout)
-            return response.status_code == 200
-        except httpx.HTTPError:
+            if response.status_code != 200:
+                return False
+            models_response = httpx.get(
+                f"{self._base_url}/v1/models",
+                timeout=self.http_timeout,
+            )
+            if models_response.status_code != 200:
+                return False
+            payload = models_response.json()
+            available = payload.get("data") if isinstance(payload, dict) else None
+            return (
+                isinstance(available, list)
+                and any(
+                    isinstance(item, dict) and item.get("id") == self._model_id
+                    for item in available
+                )
+            )
+        except (httpx.HTTPError, ValueError, TypeError):
             return False
 
     def _process_pid(self) -> int | None:

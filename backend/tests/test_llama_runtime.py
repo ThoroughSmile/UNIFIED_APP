@@ -97,6 +97,8 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "--ctx-size", "8192",
             "--threads", "4",
             "--n-gpu-layers", "0",
+            "--alias", "test.gguf",
+            "--jinja",
         ])
 
     def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):

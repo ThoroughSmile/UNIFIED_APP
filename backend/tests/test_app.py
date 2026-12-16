@@ -62,7 +62,6 @@ from mcp_services import MCPConfigRepository, MCPConfigService
 from mcp_connections import MCPConnectionStatus
 from mcp_orchestration import MCPToolCatalog, MCPToolTarget
 from runtime_adapters import RuntimeEvent
-from runtime_processes import RuntimeControlError
 
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -570,306 +569,158 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(merged, "complete response")
         self.assertEqual(missing, "complete response")
 
-    def test_native_chat_uses_configured_integrations_and_persists_state(self):
-        created = self.client.post("/api/conversations", json={"title": "Native chat test"})
-        conversation_id = created.json()["id"]
-        self.client.post(
-            f"/api/conversations/{conversation_id}/messages",
-            json={"role": "user", "content": "Find the project readme."},
-        )
-        self.assertEqual(created.status_code, 201)
-
-        with tempfile.TemporaryDirectory(prefix="workspace-mcp-config-") as folder:
-            config_path = Path(folder) / "mcp.json"
-            config_path.write_text(json.dumps({
-                "mcpServers": {
-                    "project": {"command": "node", "args": ["server.mjs"]},
-                    "disabled": {"enabled": False, "command": "node", "args": ["disabled.mjs"]},
-                }
-            }), encoding="utf-8")
-            sent_requests = []
-
-            async def mock_handler(outgoing):
-                if outgoing.url.path == "/api/v1/models":
-                    return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
-                if outgoing.url.path == "/api/v1/chat":
-                    payload = json.loads(outgoing.content)
-                    sent_requests.append(payload)
-                    events = [
-                        {"type": "prompt_processing.start"},
-                        {"type": "prompt_processing.end"},
-                        {"type": "reasoning.delta", "content": "I will inspect the project."},
-                        {"type": "tool_call.start", "tool": "search", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                        {"type": "tool_call.arguments", "tool": "search", "arguments": {"query": "README"}, "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                        {"type": "message.delta", "content": "I found README.md."},
-                        {"type": "chat.end", "result": {
-                            "response_id": "resp_native_1",
-                            "output": [
-                                {"type": "reasoning", "content": "I will inspect the project."},
-                                {"type": "tool_call", "tool": "search", "arguments": {"query": "README"}, "output": "README.md found", "provider_info": {"type": "plugin", "plugin_id": "mcp/project"}},
-                                {"type": "message", "content": "I found README.md."},
-                            ],
-                            "stats": {
-                                "input_tokens": 28, "total_output_tokens": 18,
-                                "reasoning_output_tokens": 7, "tokens_per_second": 9.0,
-                                "time_to_first_token_seconds": 0.42,
-                            },
-                        }},
-                    ]
-                    stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
-                    return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
-                return httpx.Response(404, text="unexpected endpoint")
-
-            def client_factory(*args, **kwargs):
-                return ORIGINAL_ASYNC_CLIENT(
-                    *args, transport=httpx.MockTransport(mock_handler), **kwargs
-                )
-
-            with (
-                patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"),
-                patch.object(workspace_module, "LMSTUDIO_MCP_CONFIG_PATH", config_path),
-                patch.object(workspace_module.httpx, "AsyncClient", client_factory),
-            ):
-                response = self.client.post("/api/chat/stream", json={
-                    "model": "test/model",
-                    "conversation_id": conversation_id,
-                    "messages": [{"role": "user", "content": "Find the project readme."}],
-                })
-
-            self.assertEqual(response.status_code, 200)
-            events = [
-                json.loads(block.split("data:", 1)[1].strip())
-                for block in response.text.split("\n\n") if "data:" in block
-            ]
-            self.assertTrue(any(event.get("type") == "tool_call" for event in events))
-            self.assertTrue(any(event.get("type") == "reasoning" for event in events))
-            metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
-            self.assertEqual(metrics["input_tokens"], 28)
-            self.assertEqual(metrics["tokens_per_second"], 9.0)
-            self.assertEqual(metrics["integrations_available"], 1)
-            self.assertEqual(len(metrics["tool_calls"]), 1)
-            self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
-            self.assertEqual(metrics["tool_calls"][0]["output"], "README.md found")
-
-            self.assertEqual(sent_requests[0]["input"], "Find the project readme.")
-            self.assertEqual(sent_requests[0]["integrations"], ["mcp/project"])
-            self.assertTrue(sent_requests[0]["store"])
-            self.assertNotIn("previous_response_id", sent_requests[0])
-
-            state = workspace_module.get_native_chat_state(conversation_id)
-            self.assertEqual(state["response_id"], "resp_native_1")
-            self.assertEqual(state["model_id"], "test/model")
-            self.assertEqual(state["message_count"], 2)
-
-    def test_native_chat_continues_previous_response_for_same_model(self):
-        created = self.client.post("/api/conversations", json={"title": "Continuation test"})
-        conversation_id = created.json()["id"]
-        self.client.post(f"/api/conversations/{conversation_id}/messages", json={
-            "role": "user", "content": "First question",
-        })
-        with workspace_module.db_connection() as connection:
-            connection.execute(
-                "UPDATE conversations SET native_response_id = ?, native_model_id = ?, native_message_count = 2 WHERE id = ?",
-                ("resp_previous", "test/model", conversation_id),
-            )
-
-        async def mock_handler(outgoing):
-            if outgoing.url.path == "/api/v1/models":
-                return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
-            if outgoing.url.path == "/api/v1/chat":
-                payload = json.loads(outgoing.content)
-                self.assertEqual(payload["previous_response_id"], "resp_previous")
-                self.assertEqual(payload["input"], "Follow-up question")
-                event = {"type": "chat.end", "result": {
-                    "response_id": "resp_next",
-                    "output": [{"type": "message", "content": "Follow-up answer"}],
-                    "stats": {"input_tokens": 12, "total_output_tokens": 5, "tokens_per_second": 5},
-                }}
-                return httpx.Response(
-                    200, content="data: " + json.dumps(event) + "\n\n",
-                    headers={"content-type": "text/event-stream"},
-                )
-            return httpx.Response(404)
-
-        def client_factory(*args, **kwargs):
-            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
-
-        with patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"), patch.object(
-            workspace_module.httpx, "AsyncClient", client_factory
+    def test_workspace_runtime_status_reports_managed_llama_cpp_and_local_models(self):
+        runtime = {
+            "provider": "llama.cpp",
+            "runtime_version": "b13382",
+            "installed": True,
+            "running": True,
+            "ready": True,
+            "managed_by_workspace": True,
+            "can_start": False,
+            "can_stop": True,
+            "active_model": "qwen-test.gguf",
+            "base_url": "http://127.0.0.1:43210",
+            "pid": 1234,
+            "load_config": {"context_length": 4096, "threads": 4, "gpu_layers": 0},
+            "message": None,
+        }
+        models = [{
+            "id": "qwen-test.gguf",
+            "key": "qwen-test.gguf",
+            "name": "qwen-test",
+            "type": "llm",
+            "is_loaded": True,
+            "loaded_instances": [{"id": "qwen-test.gguf", "config": runtime["load_config"]}],
+            "size_bytes": 1024,
+        }]
+        with (
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
+            patch.object(workspace_module.llama_runtime_manager, "list_models", return_value=models),
         ):
-            response = self.client.post("/api/chat/stream", json={
-                "model": "test/model",
-                "conversation_id": conversation_id,
-                "messages": [
-                    {"role": "user", "content": "First question"},
-                    {"role": "assistant", "content": "First answer"},
-                    {"role": "user", "content": "Follow-up question"},
-                ],
+            response = self.client.get("/api/status")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["connected"])
+        self.assertEqual(payload["api_mode"], "openai_compatible")
+        self.assertTrue(payload["supports_model_management"])
+        self.assertEqual(payload["runtime"]["provider"], "llama.cpp")
+        self.assertEqual(payload["models"][0]["id"], "qwen-test.gguf")
+        self.assertTrue(payload["models"][0]["is_loaded"])
+        self.assertEqual(payload["base_url"], "http://127.0.0.1:43210")
+
+    def test_runtime_install_endpoint_uses_workspace_runtime_manager(self):
+        status = {
+            "provider": "llama.cpp",
+            "runtime_version": "b13382",
+            "installed": True,
+            "running": False,
+            "ready": False,
+            "managed_by_workspace": False,
+            "can_start": True,
+            "can_stop": False,
+            "active_model": None,
+            "base_url": None,
+            "pid": None,
+            "load_config": {},
+            "message": None,
+        }
+        with patch.object(
+            workspace_module.llama_runtime_manager,
+            "install_runtime",
+            return_value=status,
+        ) as install:
+            response = self.client.post("/api/runtime/install")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["installed"])
+        install.assert_called_once_with()
+
+    def test_model_import_endpoint_adds_gguf_to_workspace_library(self):
+        model = {
+            "id": "qwen-test.gguf",
+            "key": "qwen-test.gguf",
+            "name": "qwen-test",
+            "type": "llm",
+            "size_bytes": 128,
+            "is_loaded": False,
+            "loaded_instances": [],
+        }
+        with patch.object(
+            workspace_module.llama_runtime_manager,
+            "import_model",
+            return_value=model,
+        ) as importer:
+            response = self.client.post(
+                "/api/models/import",
+                files={"file": ("qwen-test.gguf", b"GGUF" + b"0" * 124, "application/octet-stream")},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["model"]["id"], "qwen-test.gguf")
+        importer.assert_called_once()
+        self.assertEqual(importer.call_args.args[1], "qwen-test.gguf")
+
+    def test_model_load_starts_workspace_managed_llama_server(self):
+        runtime = {
+            "provider": "llama.cpp", "runtime_version": "b13382",
+            "installed": True, "running": False, "ready": False,
+            "managed_by_workspace": False, "can_start": True,
+            "can_stop": False, "active_model": None, "base_url": None,
+            "pid": None, "load_config": {}, "message": None,
+        }
+        loaded = {
+            "model_id": "qwen-test.gguf",
+            "load_time_seconds": 3.2,
+            "load_config": {"context_length": 4096, "threads": 4, "gpu_layers": 0},
+            "already_loaded": False,
+        }
+        with (
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
+            patch.object(workspace_module.llama_runtime_manager, "start_model", return_value=loaded) as start,
+        ):
+            response = self.client.post("/api/models/load", json={
+                "model": "qwen-test.gguf",
+                "context_length": 4096,
             })
         self.assertEqual(response.status_code, 200)
-        self.assertIn("Follow-up answer", response.text)
-        self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_next")
+        self.assertEqual(response.json()["result"]["model_id"], "qwen-test.gguf")
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[0], "qwen-test.gguf")
+        self.assertEqual(start.call_args.kwargs["context_length"], 4096)
 
-    def test_native_chat_rebuilds_transcript_when_lm_studio_forgets_response_id(self):
-        created = self.client.post("/api/conversations", json={"title": "Stale response test"})
-        conversation_id = created.json()["id"]
-        with workspace_module.db_connection() as connection:
-            connection.execute(
-                "UPDATE conversations SET native_response_id = ?, native_model_id = ?, native_message_count = 1 WHERE id = ?",
-                ("resp_stale", "test/model", conversation_id),
-            )
-        sent = []
-
-        async def mock_handler(outgoing):
-            if outgoing.url.path == "/api/v1/models":
-                return httpx.Response(200, json={"models": [{"key": "test/model", "type": "llm"}]})
-            if outgoing.url.path == "/api/v1/chat":
-                payload = json.loads(outgoing.content)
-                sent.append(payload)
-                if payload.get("previous_response_id"):
-                    return httpx.Response(404, text='{"error":"previous_response_id not found"}')
-                event = {"type": "chat.end", "result": {
-                    "response_id": "resp_rebuilt",
-                    "output": [{"type": "message", "content": "Recovered context."}],
-                    "stats": {},
-                }}
-                return httpx.Response(
-                    200, content="data: " + json.dumps(event) + "\n\n",
-                    headers={"content-type": "text/event-stream"},
-                )
-            return httpx.Response(404)
-
-        def client_factory(*args, **kwargs):
-            return ORIGINAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(mock_handler), **kwargs)
-
-        with patch.object(workspace_module, "MODEL_SERVER_URL", "http://lm-studio.test"), patch.object(
-            workspace_module.httpx, "AsyncClient", client_factory
+    def test_model_unload_stops_only_the_active_workspace_managed_model(self):
+        runtime = {
+            "provider": "llama.cpp", "runtime_version": "b13382",
+            "installed": True, "running": True, "ready": True,
+            "managed_by_workspace": True, "can_start": False,
+            "can_stop": True, "active_model": "qwen-test.gguf",
+            "base_url": "http://127.0.0.1:43210", "pid": 1234,
+            "load_config": {"context_length": 4096}, "message": None,
+        }
+        stopped = {**runtime, "running": False, "ready": False, "managed_by_workspace": False}
+        with (
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
+            patch.object(workspace_module.llama_runtime_manager, "stop", return_value=stopped) as stop,
         ):
-            response = self.client.post("/api/chat/stream", json={
-                "model": "test/model",
-                "conversation_id": conversation_id,
-                "messages": [
-                    {"role": "user", "content": "Earlier question"},
-                    {"role": "assistant", "content": "Earlier answer"},
-                    {"role": "user", "content": "Current question"},
-                ],
-            })
+            response = self.client.post("/api/models/unload", json={"instance_id": "qwen-test.gguf"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[0]["previous_response_id"], "resp_stale")
-        self.assertNotIn("previous_response_id", sent[1])
-        self.assertIn("Earlier answer", sent[1]["input"])
-        self.assertIn("Current question", sent[1]["input"])
-        self.assertEqual(workspace_module.get_native_chat_state(conversation_id)["response_id"], "resp_rebuilt")
+        stop.assert_called_once_with()
 
-    def test_openai_compatible_runtime_disables_native_model_management_routes(self):
-        seen = []
+    def test_model_unload_rejects_non_active_model(self):
+        runtime = {
+            "provider": "llama.cpp", "runtime_version": "b13382",
+            "installed": True, "running": True, "ready": True,
+            "managed_by_workspace": True, "can_start": False,
+            "can_stop": True, "active_model": "qwen-test.gguf",
+            "base_url": "http://127.0.0.1:43210", "pid": 1234,
+            "load_config": {}, "message": None,
+        }
+        with patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime):
+            response = self.client.post("/api/models/unload", json={"instance_id": "other.gguf"})
+        self.assertEqual(response.status_code, 409)
 
-        async def mock_handler(outgoing):
-            seen.append((outgoing.method, outgoing.url.path))
-            if outgoing.url.path == "/api/v1/models":
-                return httpx.Response(404, text="native API unavailable")
-            if outgoing.url.path == "/v1/models":
-                return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
-            return httpx.Response(404, text="unexpected request")
-
-        def client_factory(*args, **kwargs):
-            return ORIGINAL_ASYNC_CLIENT(
-                *args,
-                transport=httpx.MockTransport(mock_handler),
-                **kwargs,
-            )
-
-        with (
-            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
-            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
-        ):
-            status = self.client.get("/api/status")
-            load = self.client.post("/api/models/load", json={"model": "qwen-test"})
-            unload = self.client.post("/api/models/unload", json={"instance_id": "loaded-1"})
-
-        self.assertEqual(status.status_code, 200)
-        self.assertEqual(status.json()["api_mode"], "openai_compatible")
-        self.assertFalse(status.json()["supports_model_management"])
-        compatible_capabilities = status.json()["runtime_capabilities"]
-        self.assertTrue(compatible_capabilities["model_inventory"])
-        self.assertTrue(compatible_capabilities["chat_stream"])
-        self.assertFalse(compatible_capabilities["model_load"])
-        self.assertFalse(compatible_capabilities["model_unload"])
-        self.assertIn("max_output_tokens", compatible_capabilities["chat_options"])
-        self.assertNotIn("repeat_penalty", compatible_capabilities["chat_options"])
-        self.assertEqual(status.json()["models"][0]["id"], "qwen-test")
-        self.assertFalse(status.json()["models"][0]["capabilities_reported"])
-        self.assertEqual(load.status_code, 501)
-        self.assertEqual(unload.status_code, 501)
-        self.assertFalse(any(
-            method == "POST" and path.startswith("/api/v1/")
-            for method, path in seen
-        ))
-
-    def test_lmstudio_runtime_keeps_native_model_management_options(self):
-        seen = []
-
-        async def mock_handler(outgoing):
-            if outgoing.url.path == "/api/v1/models" and outgoing.method == "GET":
-                return httpx.Response(200, json={"models": [{"key": "qwen-test"}]})
-            if outgoing.url.path == "/api/v1/models/load":
-                payload = json.loads(outgoing.content)
-                seen.append(("load", payload))
-                return httpx.Response(200, json={"success": True, "instance_id": "loaded-1"})
-            if outgoing.url.path == "/api/v1/models/unload":
-                payload = json.loads(outgoing.content)
-                seen.append(("unload", payload))
-                return httpx.Response(200, json={"success": True})
-            return httpx.Response(404, text="unexpected endpoint")
-
-        def client_factory(*args, **kwargs):
-            return ORIGINAL_ASYNC_CLIENT(
-                *args,
-                transport=httpx.MockTransport(mock_handler),
-                **kwargs,
-            )
-
-        with (
-            patch.object(workspace_module, "MODEL_SERVER_URL", "http://runtime.test"),
-            patch.object(workspace_module.httpx, "AsyncClient", client_factory),
-        ):
-            status = self.client.get("/api/status")
-            load = self.client.post("/api/models/load", json={
-                "model": "qwen-test",
-                "context_length": 4096,
-                "eval_batch_size": 128,
-                "flash_attention": True,
-                "offload_kv_cache_to_gpu": False,
-            })
-            unload = self.client.post("/api/models/unload", json={"instance_id": "loaded-1"})
-
-        self.assertEqual(status.status_code, 200)
-        self.assertTrue(status.json()["supports_model_management"])
-        native_capabilities = status.json()["runtime_capabilities"]
-        self.assertTrue(native_capabilities["model_load"])
-        self.assertTrue(native_capabilities["model_unload"])
-        self.assertTrue(native_capabilities["response_continuation"])
-        self.assertTrue(native_capabilities["native_integrations"])
-        self.assertIn("top_k", native_capabilities["chat_options"])
-        self.assertIn("offload_kv_cache_to_gpu", native_capabilities["model_load_options"])
-        self.assertEqual(load.status_code, 200)
-        self.assertEqual(unload.status_code, 200)
-        self.assertEqual(seen, [
-            ("load", {
-                "model": "qwen-test",
-                "echo_load_config": True,
-                "context_length": 4096,
-                "eval_batch_size": 128,
-                "flash_attention": True,
-                "offload_kv_cache_to_gpu": False,
-            }),
-            ("unload", {"instance_id": "loaded-1"}),
-        ])
-
-    def test_model_lab_unsupported_settings_are_derived_from_runtime_capabilities(self):
+    def test_model_lab_supports_llama_cpp_sampling_parameters(self):
         request = workspace_module.LabRunRequest(
-            model="qwen-test",
+            model="qwen-test.gguf",
             prompt="Test capability checks",
             top_k=40,
             min_p=0.1,
@@ -877,36 +728,14 @@ class WorkspaceApiTests(unittest.TestCase):
             reasoning="high",
             context_length=8192,
         )
-
-        compatible_unsupported = workspace_module.unsupported_lab_settings(
-            request,
-            {"chat_options": ["temperature", "top_p", "max_output_tokens", "system_prompt"]},
-        )
-        self.assertEqual(
-            compatible_unsupported,
-            ["top_k", "min_p", "repeat_penalty", "reasoning", "context_length"],
-        )
-
-        native_supported = workspace_module.unsupported_lab_settings(
-            request,
-            {"chat_options": [
-                "temperature", "top_p", "top_k", "min_p", "repeat_penalty",
-                "max_output_tokens", "reasoning", "context_length", "system_prompt",
-            ]},
-        )
-        self.assertEqual(native_supported, [])
-
-    def test_lmstudio_integrations_are_read_without_exposing_server_configuration(self):
-        with tempfile.TemporaryDirectory(prefix="workspace-mcp-list-") as folder:
-            config_path = Path(folder) / "mcp.json"
-            config_path.write_text(json.dumps({
-                "mcpServers": {
-                    "project": {"command": "node", "env": {"TOKEN": "secret"}},
-                    "disabled": {"enabled": False, "command": "node"},
-                }
-            }), encoding="utf-8")
-            with patch.object(workspace_module, "LMSTUDIO_MCP_CONFIG_PATH", config_path):
-                self.assertEqual(workspace_module.list_lmstudio_integrations(), ["mcp/project"])
+        capabilities = {
+            "chat_options": [
+                "temperature", "top_p", "top_k", "min_p",
+                "repeat_penalty", "max_output_tokens", "system_prompt",
+            ],
+        }
+        unsupported = workspace_module.unsupported_lab_settings(request, capabilities)
+        self.assertEqual(unsupported, ["reasoning", "context_length"])
 
     def test_system_resource_metrics_are_returned(self):
         metrics = finish_resource_tracking(start_resource_tracking())
@@ -1457,129 +1286,45 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
 
 
-class RuntimeLifecycleApiTests(unittest.TestCase):
-    def setUp(self):
-        self.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
-        self.client = self.client_context.__enter__()
-        self.addCleanup(self.client_context.__exit__, None, None, None)
-        self.calls = []
-        self.status_value = {
-            "provider": "lm_studio",
-            "mode": "desktop",
-            "base_url": "http://127.0.0.1:1234",
-            "running": False,
-            "control_available": True,
-            "managed_by_workspace": False,
-            "can_start": True,
-            "can_stop": False,
-            "daemon_running": None,
-            "message": None,
+class ManagedLlamaRuntimeApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
+        cls.client = cls.client_context.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client_context.__exit__(None, None, None)
+
+    def test_lifecycle_endpoint_reports_workspace_owned_llama_cpp(self):
+        status = {
+            "provider": "llama.cpp", "runtime_version": "b13382",
+            "installed": True, "running": True, "ready": True,
+            "managed_by_workspace": True, "can_start": False,
+            "can_stop": True, "active_model": "model.gguf",
+            "base_url": "http://127.0.0.1:43210", "pid": 1234,
+            "load_config": {}, "message": None,
         }
-
-        class FakeController:
-            def __init__(inner_self, outer):
-                inner_self.outer = outer
-
-            def status(inner_self):
-                inner_self.outer.calls.append("status")
-                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
-
-            def start(inner_self):
-                inner_self.outer.calls.append("start")
-                inner_self.outer.status_value["running"] = True
-                inner_self.outer.status_value["managed_by_workspace"] = True
-                inner_self.outer.status_value["can_start"] = False
-                inner_self.outer.status_value["can_stop"] = True
-                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
-
-            def stop(inner_self):
-                inner_self.outer.calls.append("stop")
-                inner_self.outer.status_value["running"] = False
-                inner_self.outer.status_value["managed_by_workspace"] = False
-                inner_self.outer.status_value["can_start"] = True
-                inner_self.outer.status_value["can_stop"] = False
-                return SimpleNamespace(as_dict=lambda: dict(inner_self.outer.status_value))
-
-        self.controller = FakeController(self)
-        self.patcher = patch.object(workspace_module, "runtime_process_controller", self.controller)
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.runtime_snapshot = AsyncMock(return_value={
-            "connected": False,
-            "api_mode": "unavailable",
-            "base_url": "http://127.0.0.1:1234",
-        })
-        self.snapshot_patcher = patch.object(
-            workspace_module, "get_runtime_snapshot", self.runtime_snapshot
-        )
-        self.snapshot_patcher.start()
-        self.addCleanup(self.snapshot_patcher.stop)
-
-    def test_lifecycle_endpoint_reports_runtime_ownership(self):
-        response = self.client.get("/api/runtime/lifecycle")
-
+        with patch.object(workspace_module.llama_runtime_manager, "status", return_value=status):
+            response = self.client.get("/api/runtime/lifecycle")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["provider"], "lm_studio")
-        self.assertTrue(response.json()["can_start"])
-        self.assertEqual(self.calls, ["status"])
+        self.assertEqual(response.json()["provider"], "llama.cpp")
+        self.assertTrue(response.json()["managed_by_workspace"])
+        self.assertTrue(response.json()["can_stop"])
 
-    def test_start_and_stop_endpoints_dispatch_to_runtime_controller(self):
-        started = self.client.post("/api/runtime/start")
-        stopped = self.client.post("/api/runtime/stop")
-
-        self.assertEqual(started.status_code, 200)
-        self.assertTrue(started.json()["managed_by_workspace"])
-        self.assertEqual(stopped.status_code, 200)
-        self.assertFalse(stopped.json()["running"])
-        self.assertEqual(self.calls, ["start", "stop"])
-
-    def test_generic_compatible_runtime_is_not_labeled_or_managed_as_lm_studio(self):
-        self.runtime_snapshot.return_value = {
-            "connected": True,
-            "api_mode": "openai_compatible",
-            "base_url": "http://127.0.0.1:9931",
+    def test_runtime_stop_dispatches_to_workspace_manager(self):
+        status = {
+            "provider": "llama.cpp", "runtime_version": "b13382",
+            "installed": True, "running": False, "ready": False,
+            "managed_by_workspace": False, "can_start": True,
+            "can_stop": False, "active_model": None, "base_url": None,
+            "pid": None, "load_config": {}, "message": None,
         }
-
-        response = self.client.get("/api/runtime/lifecycle")
-
+        with patch.object(workspace_module.llama_runtime_manager, "stop", return_value=status) as stop:
+            response = self.client.post("/api/runtime/stop")
         self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertEqual(payload["provider"], "openai_compatible")
-        self.assertEqual(payload["base_url"], "http://127.0.0.1:9931")
-        self.assertFalse(payload["control_available"])
-        self.assertFalse(payload["can_start"])
-        self.assertFalse(payload["can_stop"])
-        self.assertEqual(self.calls, [])
-
-    def test_generic_compatible_runtime_blocks_lm_studio_start_and_stop(self):
-        self.runtime_snapshot.return_value = {
-            "connected": True,
-            "api_mode": "openai_compatible",
-            "base_url": "http://127.0.0.1:9931",
-        }
-
-        started = self.client.post("/api/runtime/start")
-        stopped = self.client.post("/api/runtime/stop")
-
-        self.assertEqual(started.status_code, 409)
-        self.assertEqual(stopped.status_code, 409)
-        self.assertIn("OpenAI-compatible", started.json()["detail"])
-        self.assertEqual(self.calls, [])
-
-    def test_runtime_control_errors_are_reported_as_conflicts(self):
-        class FailedController:
-            def status(inner_self):
-                raise RuntimeControlError("runtime unavailable")
-            def start(inner_self):
-                raise RuntimeControlError("runtime unavailable")
-            def stop(inner_self):
-                raise RuntimeControlError("runtime unavailable")
-
-        with patch.object(workspace_module, "runtime_process_controller", FailedController()):
-            response = self.client.post("/api/runtime/start")
-
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()["detail"], "runtime unavailable")
+        self.assertFalse(response.json()["running"])
+        stop.assert_called_once_with()
 
 
 if __name__ == "__main__":
