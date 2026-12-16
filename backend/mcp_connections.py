@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mcp_stdio import (
+    MCPDiscoveryResult,
     MCPStdioConnection,
     MCPStdioProbe,
     MCPStdioProbeError,
@@ -226,6 +227,25 @@ class MCPConnectionRegistry:
             for server_id in stale_ids:
                 self._disconnect_locked(server_id, reason="server_removed")
         return results
+
+    def discovery_result(self, server_id: str) -> MCPDiscoveryResult | None:
+        """Return a validated cached inventory without starting a second child."""
+        with self._lock:
+            status = self.status(server_id)
+            if not status.connected:
+                return None
+            entry = self._connections.get(server_id)
+            if entry is None:
+                return None
+            connection = entry.connection
+            return MCPDiscoveryResult(
+                server_id=connection.server_id,
+                protocol_version=connection.protocol_version,
+                tools=[dict(tool) for tool in connection.tools],
+                total_tools=connection.total_tools,
+                page_count=connection.page_count,
+                protocol_era=connection.protocol_era,
+            )
 
     def disconnect_all(self) -> dict[str, bool]:
         """Release every retained process during application shutdown."""
