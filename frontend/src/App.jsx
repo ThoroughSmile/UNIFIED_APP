@@ -223,33 +223,6 @@ export default function App() {
   const [modelDownloadUrl, setModelDownloadUrl] = useState("");
   const [modelDownloadBusy, setModelDownloadBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
-  const [lastLoadInfo, setLastLoadInfo] = useState(null);
-  const [tests, setTests] = useState([]);
-  const [runs, setRuns] = useState([]);
-  const [selectedTestId, setSelectedTestId] = useState("");
-  const [testName, setTestName] = useState("");
-  const [testCategory, setTestCategory] = useState("Custom");
-  const [testPrompt, setTestPrompt] = useState("");
-  const [systemPrompt, setSystemPrompt] = useState("");
-  const [temperature, setTemperature] = useState("0.7");
-  const [topP, setTopP] = useState("1");
-  const [topK, setTopK] = useState("");
-  const [minP, setMinP] = useState("");
-  const [repeatPenalty, setRepeatPenalty] = useState("1");
-  const [maxOutputTokens, setMaxOutputTokens] = useState("512");
-  const [reasoning, setReasoning] = useState("auto");
-  const [testSaving, setTestSaving] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [runProgress, setRunProgress] = useState(null);
-  const [liveResponse, setLiveResponse] = useState("");
-  const [liveReasoning, setLiveReasoning] = useState("");
-  const [liveMetrics, setLiveMetrics] = useState(null);
-  const [runError, setRunError] = useState("");
-  const [activeRunId, setActiveRunId] = useState("");
-  const [compareIds, setCompareIds] = useState([]);
-  const [feedbackRating, setFeedbackRating] = useState(null);
-  const [feedbackNotes, setFeedbackNotes] = useState("");
-  const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
@@ -264,22 +237,9 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState("");
   const [mcpError, setMcpError] = useState("");
   const [mcpMessage, setMcpMessage] = useState("");
-  const [mcpNewName, setMcpNewName] = useState("");
-  const [mcpNewCommand, setMcpNewCommand] = useState("");
-  const [mcpNewArgs, setMcpNewArgs] = useState("");
-  const [mcpNewCwd, setMcpNewCwd] = useState("");
-  const [mcpNewEnv, setMcpNewEnv] = useState("");
-  const [mcpNewTransport, setMcpNewTransport] = useState("stdio");
-  const [mcpNewUrl, setMcpNewUrl] = useState("");
-  const [mcpNewHeaders, setMcpNewHeaders] = useState("");
-  const [mcpNewPrivateNetwork, setMcpNewPrivateNetwork] = useState(false);
-  const [mcpEdit, setMcpEdit] = useState(null);
-  const [mcpDeleteConfirmId, setMcpDeleteConfirmId] = useState(null);
   const chatAbortRef = useRef(null);
-  const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
-  const loadedTestIdRef = useRef("");
   const initialConversationRestoreRef = useRef(false);
 
   const refreshConnection = useCallback(async () => {
@@ -300,22 +260,6 @@ export default function App() {
         connected: false, api_mode: "unavailable", models: [], message: error.message,
       });
       return null;
-    }
-  }, []);
-
-  const refreshLabData = useCallback(async () => {
-    try {
-      const [testData, runData] = await Promise.all([
-        apiJson("/api/lab/tests"),
-        apiJson("/api/lab/runs"),
-      ]);
-      setTests(testData.tests || []);
-      setRuns(runData.runs || []);
-      setSelectedTestId((current) => current && (testData.tests || []).some((test) => test.id === current)
-        ? current
-        : (testData.tests?.[0]?.id || ""));
-    } catch (error) {
-      setStatusMessage("Could not load Model Lab data: " + error.message);
     }
   }, []);
 
@@ -361,169 +305,6 @@ export default function App() {
       return null;
     }
   }, []);
-
-  function parseMcpKeyValueLines(rawText, label) {
-    const values = {};
-    for (const [index, rawLine] of rawText.split(/\r?\n/).entries()) {
-      if (!rawLine.trim()) continue;
-      const separator = rawLine.indexOf("=");
-      if (separator < 1) {
-        throw new Error(label + " line " + (index + 1) + " must use KEY=VALUE format.");
-      }
-      const key = rawLine.slice(0, separator).trim();
-      const value = rawLine.slice(separator + 1);
-      if (!key || Object.prototype.hasOwnProperty.call(values, key)) {
-        throw new Error(label + " names must be non-empty and unique.");
-      }
-      values[key] = value;
-    }
-    return values;
-  }
-
-  async function createMcpServer(event) {
-    event.preventDefault();
-    const name = mcpNewName.trim();
-    if (!name) {
-      setMcpError("Enter a server name.");
-      return;
-    }
-
-    let payload = { name, transport: mcpNewTransport, enabled: true };
-    try {
-      if (mcpNewTransport === "stdio") {
-        const command = mcpNewCommand.trim();
-        if (!command) {
-          setMcpError("Enter a server command or executable path.");
-          return;
-        }
-        payload = {
-          ...payload,
-          command,
-          args: mcpNewArgs.split(/\r?\n/).filter((value) => value.length > 0),
-          cwd: mcpNewCwd.trim(),
-        };
-        const env = parseMcpKeyValueLines(mcpNewEnv, "Environment variable");
-        if (Object.keys(env).length) payload.env = env;
-      } else {
-        const url = mcpNewUrl.trim();
-        if (!url) {
-          setMcpError("Enter the remote MCP endpoint URL.");
-          return;
-        }
-        payload.url = url;
-        payload.allow_private_network = mcpNewPrivateNetwork;
-        const headers = parseMcpKeyValueLines(mcpNewHeaders, "HTTP header");
-        if (Object.keys(headers).length) payload.headers = headers;
-      }
-    } catch (error) {
-      setMcpError(error.message);
-      return;
-    }
-
-    setMcpBusy("create");
-    setMcpError("");
-    setMcpMessage("");
-    try {
-      const result = await apiJson("/api/mcp/servers", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      setMcpNewName("");
-      setMcpNewCommand("");
-      setMcpNewArgs("");
-      setMcpNewCwd("");
-      setMcpNewEnv("");
-      setMcpNewUrl("");
-      setMcpNewHeaders("");
-      setMcpNewPrivateNetwork(false);
-      await refreshMcpData();
-      setMcpMessage((result.server?.name || name) + " added. Discover tools to review permissions.");
-    } catch (error) {
-      setMcpError("Could not add MCP server: " + error.message);
-    } finally {
-      setMcpBusy("");
-    }
-  }
-
-  function beginMcpServerEdit(server) {
-    setMcpEdit({
-      id: server.id,
-      transport: server.transport,
-      name: server.name,
-      command: "",
-      args: "",
-      cwd: "",
-      env: "",
-      url: "",
-      headers: "",
-      allowPrivateNetwork: Boolean(server.allow_private_network),
-      clearArguments: false,
-      clearWorkingDirectory: false,
-      clearCredentials: false,
-    });
-  }
-
-  function updateMcpEdit(field, value) {
-    setMcpEdit((current) => current ? { ...current, [field]: value } : current);
-  }
-
-  async function saveMcpServerEdit(event, server) {
-    event.preventDefault();
-    if (!mcpEdit || mcpEdit.id !== server.id) return;
-    const name = mcpEdit.name.trim();
-    if (!name) {
-      setMcpError("Enter a server name.");
-      return;
-    }
-
-    const payload = { name };
-    try {
-      if (server.transport === "stdio") {
-        if (mcpEdit.command.trim()) payload.command = mcpEdit.command.trim();
-        if (mcpEdit.args.trim()) {
-          payload.args = mcpEdit.args.split(/\r?\n/).filter((value) => value.length > 0);
-        } else if (mcpEdit.clearArguments) {
-          payload.args = [];
-        }
-        if (mcpEdit.cwd.trim()) payload.cwd = mcpEdit.cwd.trim();
-        else if (mcpEdit.clearWorkingDirectory) payload.cwd = "";
-        if (mcpEdit.env.trim() || mcpEdit.clearCredentials) {
-          payload.env = parseMcpKeyValueLines(mcpEdit.env, "Environment variable");
-        }
-      } else {
-        if (mcpEdit.url.trim()) payload.url = mcpEdit.url.trim();
-        payload.allow_private_network = Boolean(mcpEdit.allowPrivateNetwork);
-        if (mcpEdit.headers.trim() || mcpEdit.clearCredentials) {
-          payload.headers = parseMcpKeyValueLines(mcpEdit.headers, "HTTP header");
-        }
-      }
-    } catch (error) {
-      setMcpError(error.message);
-      return;
-    }
-
-    setMcpBusy(server.id + ":edit");
-    setMcpError("");
-    setMcpMessage("");
-    try {
-      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), {
-        method: "PATCH",
-        body: JSON.stringify(payload),
-      });
-      setMcpEdit(null);
-      setMcpTools((current) => {
-        const next = { ...current };
-        delete next[server.id];
-        return next;
-      });
-      await refreshMcpData();
-      setMcpMessage(server.name + " updated. Rediscover tools and reconnect local servers.");
-    } catch (error) {
-      setMcpError("Could not update " + server.name + ": " + error.message);
-    } finally {
-      setMcpBusy("");
-    }
-  }
 
   async function inspectMcpServer(serverId) {
     setMcpBusy(serverId + ":inspect");
@@ -614,8 +395,6 @@ export default function App() {
     setMcpMessage("");
     try {
       const result = await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" });
-      setMcpDeleteConfirmId(null);
-      setMcpEdit((current) => current?.id === server.id ? null : current);
       setMcpTools((current) => {
         const next = { ...current };
         delete next[server.id];
@@ -627,24 +406,6 @@ export default function App() {
         : server.name + " removed from Workspace. The external server software was not uninstalled.");
     } catch (error) {
       setMcpError("Could not remove " + server.name + ": " + error.message);
-    } finally {
-      setMcpBusy("");
-    }
-  }
-
-  async function setMcpServerEnabled(server, enabled) {
-    setMcpBusy(server.id + ":enable");
-    setMcpError("");
-    setMcpMessage("");
-    try {
-      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), {
-        method: "PATCH",
-        body: JSON.stringify({ enabled }),
-      });
-      await refreshMcpData();
-      setMcpMessage(server.name + (enabled ? " enabled." : " disabled and disconnected."));
-    } catch (error) {
-      setMcpError("Could not update " + server.name + ": " + error.message);
     } finally {
       setMcpBusy("");
     }
@@ -679,7 +440,7 @@ export default function App() {
     refreshConnection();
     refreshConversations();
     refreshMcpData();
-  }, [refreshConnection, refreshLabData, refreshConversations, refreshMcpData]);
+  }, [refreshConnection, refreshConversations, refreshMcpData]);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -706,26 +467,12 @@ export default function App() {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  useEffect(() => {
-    const test = tests.find((item) => item.id === selectedTestId);
-    if (test && loadedTestIdRef.current !== selectedTestId) {
-      loadedTestIdRef.current = selectedTestId;
-      setTestName(test.name);
-      setTestCategory(test.category || "Custom");
-      setTestPrompt(test.prompt);
-      setSystemPrompt(test.system_prompt || "");
-    }
-  }, [selectedTestId, tests]);
-
   const currentModel = useMemo(
     () => connection.models.find((item) => item.id === selectedModel) || null,
     [connection.models, selectedModel],
   );
   const isLoaded = Boolean(currentModel?.is_loaded);
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
-  const activeRun = runs.find((run) => run.id === activeRunId) || null;
-  const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
-
   useEffect(() => {
     const maxContext = currentModel?.max_context_length;
     if (maxContext && Number(loadContext) > maxContext) {
@@ -733,23 +480,16 @@ export default function App() {
     }
   }, [currentModel?.id, currentModel?.max_context_length]);
 
-  useEffect(() => {
-    if (activeRun) {
-      setFeedbackRating(activeRun.rating || null);
-      setFeedbackNotes(activeRun.notes || "");
-    }
-  }, [activeRunId, runs]);
-
   async function installRuntime() {
     if (runtimeBusy) return;
     setRuntimeBusy(true);
-    setStatusMessage("Downloading and installing the llama.cpp runtime…");
+    setStatusMessage("Setting up the AI engine…");
     try {
       await apiJson("/api/runtime/install", { method: "POST" });
       await refreshConnection();
-      setStatusMessage("llama.cpp is installed. Import a GGUF model to continue.");
+      setStatusMessage("The engine is ready. Add a model to continue.");
     } catch (error) {
-      setStatusMessage("Could not install llama.cpp: " + error.message);
+      setStatusMessage("Could not set up the engine: " + error.message);
     } finally {
       setRuntimeBusy(false);
     }
@@ -759,7 +499,7 @@ export default function App() {
     const file = event.target.files?.[0];
     if (!file || modelImportBusy) return;
     setModelImportBusy(true);
-    setStatusMessage("Importing " + file.name + " into Workspace…");
+    setStatusMessage("Adding " + file.name + "…");
     try {
       const form = new FormData();
       form.append("file", file, file.name);
@@ -776,7 +516,7 @@ export default function App() {
       const result = await response.json();
       await refreshConnection();
       if (result.model?.id) setSelectedModel(result.model.id);
-      setStatusMessage("Model imported into Workspace.");
+      setStatusMessage("Model added.");
     } catch (error) {
       setStatusMessage("Could not import model: " + error.message);
     } finally {
@@ -815,7 +555,7 @@ export default function App() {
       await apiJson("/api/models/" + encodeURIComponent(currentModel.id), { method: "DELETE" });
       setSelectedModel("");
       await refreshConnection();
-      setStatusMessage("Model removed from Workspace storage.");
+      setStatusMessage("Model removed.");
     } catch (error) {
       setStatusMessage("Could not remove model: " + error.message);
     } finally {
@@ -835,14 +575,8 @@ export default function App() {
           context_length: loadContext ? Number(loadContext) : undefined,
         }),
       });
-      setLastLoadInfo({
-        model_id: currentModel.id,
-        load_time_seconds: loadResult.result?.load_time_seconds ?? null,
-        load_config: loadResult.result?.load_config ?? {},
-        resource_metrics: loadResult.resource_metrics ?? null,
-      });
       await refreshConnection();
-      setStatusMessage("Model loaded.");
+      setStatusMessage("Model loaded. You can start chatting.");
     } catch (error) {
       setStatusMessage("Could not load model: " + error.message);
     } finally {
@@ -854,7 +588,7 @@ export default function App() {
     if (!currentModel || modelBusy) return;
     const instance = currentModel.loaded_instances?.[0];
     if (!instance?.id) {
-      setStatusMessage("The runtime did not provide a loaded model instance ID.");
+      setStatusMessage("No model is currently loaded.");
       return;
     }
     setModelBusy(true);
@@ -864,7 +598,6 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ instance_id: instance.id }),
       });
-      setLastLoadInfo((current) => current?.model_id === currentModel.id ? null : current);
       await refreshConnection();
       setStatusMessage("Model unloaded.");
     } catch (error) {
@@ -872,197 +605,6 @@ export default function App() {
     } finally {
       setModelBusy(false);
     }
-  }
-
-  async function deleteSelectedTest() {
-    const selected = tests.find((test) => test.id === selectedTestId);
-    if (!selected || selected.is_builtin) return;
-    if (!window.confirm("Delete the saved test '" + selected.name + "'? Previous test results will be kept.")) return;
-    try {
-      await apiJson("/api/lab/tests/" + encodeURIComponent(selected.id), { method: "DELETE" });
-      loadedTestIdRef.current = "";
-      setSelectedTestId("");
-      await refreshLabData();
-      setStatusMessage("Saved test deleted. Existing test results were kept.");
-    } catch (error) {
-      setStatusMessage("Could not delete test: " + error.message);
-    }
-  }
-
-  async function saveCustomTest() {
-    if (!testName.trim() || !testPrompt.trim() || testSaving) return;
-    setTestSaving(true);
-    try {
-      const selected = tests.find((test) => test.id === selectedTestId);
-      const updating = Boolean(selected && !selected.is_builtin);
-      const url = updating
-        ? "/api/lab/tests/" + encodeURIComponent(selected.id)
-        : "/api/lab/tests";
-      const saved = await apiJson(url, {
-        method: updating ? "PATCH" : "POST",
-        body: JSON.stringify({
-          name: testName.trim(),
-          category: testCategory.trim() || "Custom",
-          prompt: testPrompt,
-          system_prompt: systemPrompt,
-        }),
-      });
-      await refreshLabData();
-      setSelectedTestId(saved.id);
-      setStatusMessage(updating ? "Saved prompt changes." : "Test saved to your prompt library.");
-    } catch (error) {
-      setStatusMessage("Could not save test: " + error.message);
-    } finally {
-      setTestSaving(false);
-    }
-  }
-
-  async function runTest(event) {
-    event?.preventDefault();
-    if (!currentModel || currentModel.type !== "llm" || !isLoaded || running || !testPrompt.trim()) return;
-
-    setRunning(true);
-    setRunError("");
-    setStatusMessage("");
-    setRunProgress({ stage: "starting", progress: 0, label: "Starting test" });
-    setLiveResponse("");
-    setLiveReasoning("");
-    setLiveMetrics(null);
-    setActiveRunId("");
-
-    const controller = new AbortController();
-    runAbortRef.current = controller;
-
-    try {
-      const response = await fetch(apiUrl("/api/lab/run"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          test_id: selectedTestId || null,
-          test_name: testName.trim() || "Custom test",
-          model: currentModel.id,
-          prompt: testPrompt,
-          system_prompt: systemPrompt,
-          model_load_metrics: lastLoadInfo?.model_id === currentModel.id ? lastLoadInfo : null,
-          temperature: Number(temperature),
-          top_p: Number(topP),
-          top_k: topK.trim() ? Number(topK) : null,
-          min_p: minP.trim() ? Number(minP) : null,
-          repeat_penalty: Number(repeatPenalty),
-          max_output_tokens: Number(maxOutputTokens),
-          reasoning,
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        let detail = await response.text();
-        try { detail = JSON.parse(detail).detail || detail; } catch {}
-        throw new Error(detail || "Test request failed.");
-      }
-      if (!response.body) throw new Error("The model server did not return a response stream.");
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      function processBlock(block) {
-        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
-        if (!line) return;
-        const raw = line.slice(5).trim();
-        if (!raw) return;
-        const event = JSON.parse(raw);
-        if (event.type === "progress") {
-          setRunProgress(event);
-        } else if (event.type === "delta") {
-          setRunProgress((current) => current?.stage === "generating"
-            ? current
-            : { stage: "generating", progress: null, label: "Generating response" });
-          setLiveResponse((current) => current + event.content);
-        } else if (event.type === "reasoning") {
-          setRunProgress((current) => current?.stage === "generating"
-            ? current
-            : { stage: "generating", progress: null, label: "Generating response" });
-          setLiveReasoning((current) => current + event.content);
-        } else if (event.type === "metrics") {
-          setLiveMetrics(event.metrics || null);
-        } else if (event.type === "run_saved") {
-          setActiveRunId(event.run_id);
-        } else if (event.type === "error") {
-          setRunError(event.message || "The model reported an error.");
-        } else if (event.type === "done") {
-          if (event.error) setRunError(event.error);
-          else setRunProgress({ stage: "complete", progress: 1, label: "Test complete" });
-        }
-      }
-
-      while (true) {
-        const { value, done } = await reader.read();
-        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() || "";
-        for (const block of blocks) processBlock(block);
-        if (done) break;
-      }
-      if (buffer.trim()) processBlock(buffer);
-      await refreshLabData();
-    } catch (error) {
-      if (error.name !== "AbortError") setRunError(error.message);
-      else setRunProgress({ stage: "stopped", progress: 0, label: "Test stopped" });
-    } finally {
-      runAbortRef.current = null;
-      setRunning(false);
-      await refreshLabData();
-    }
-  }
-
-  function restoreRunSetup(run) {
-    if (!run) return;
-    setSelectedModel(run.model_key);
-    setTestName(run.test_name || "Restored test");
-    setTestCategory(tests.find((test) => test.id === run.test_id)?.category || "Restored");
-    setTestPrompt(run.prompt || "");
-    setSystemPrompt(run.system_prompt || "");
-    setSelectedTestId(run.test_id || "");
-    loadedTestIdRef.current = run.test_id || "";
-    setTemperature(String(run.settings?.temperature ?? 0.7));
-    setTopP(String(run.settings?.top_p ?? 1));
-    setTopK(run.settings?.top_k == null ? "" : String(run.settings.top_k));
-    setMinP(run.settings?.min_p == null ? "" : String(run.settings.min_p));
-    setRepeatPenalty(String(run.settings?.repeat_penalty ?? 1));
-    setMaxOutputTokens(String(run.settings?.max_output_tokens ?? 512));
-    setReasoning(run.settings?.reasoning_requested || "auto");
-    setLastLoadInfo(run.settings?.model_load_metrics
-      ? { ...run.settings.model_load_metrics, model_id: run.model_key }
-      : null);
-    setActiveRunId("");
-    setLiveResponse("");
-    setLiveReasoning("");
-    setLiveMetrics(null);
-    setRunError("");
-    setStatusMessage("Test setup restored from saved run. Load the selected model if necessary, then run it again.");
-  }
-
-  async function saveFeedback() {
-    if (!activeRun || feedbackSaving) return;
-    setFeedbackSaving(true);
-    try {
-      await apiJson("/api/lab/runs/" + encodeURIComponent(activeRun.id), {
-        method: "PATCH",
-        body: JSON.stringify({ rating: feedbackRating, notes: feedbackNotes }),
-      });
-      await refreshLabData();
-      setStatusMessage("Evaluation saved.");
-    } catch (error) {
-      setStatusMessage("Could not save evaluation: " + error.message);
-    } finally {
-      setFeedbackSaving(false);
-    }
-  }
-
-  function toggleCompare(runId) {
-    setCompareIds((current) => current.includes(runId)
-      ? current.filter((id) => id !== runId)
-      : current.length < 4 ? [...current, runId] : current);
   }
 
   async function openConversation(conversationId) {
