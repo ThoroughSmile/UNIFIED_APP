@@ -1,0 +1,58 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
+
+
+class MCPDirectoryDiscoveryTests(unittest.TestCase):
+    def test_detects_node_server_from_package_start_script(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "sample-mcp"
+            root.mkdir()
+            (root / "package.json").write_text(
+                json.dumps({"name": "sample-mcp", "scripts": {"start": "node build/index.js"}}),
+                encoding="utf-8",
+            )
+            with patch("mcp_directory.shutil.which", return_value="/usr/bin/npm"):
+                result = discover_mcp_server_directory(str(root))
+            self.assertEqual(result["name"], "sample-mcp")
+            self.assertEqual(result["command"], "/usr/bin/npm")
+            self.assertEqual(result["args"], ["run", "start"])
+            self.assertEqual(result["cwd"], str(root))
+
+    def test_detects_python_server_and_uses_local_virtual_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            python = scripts / "python.exe"
+            python.write_bytes(b"MZ")
+            server = root / "server.py"
+            server.write_text("pass", encoding="utf-8")
+            result = discover_mcp_server_directory(str(root))
+            self.assertEqual(result["command"], str(python))
+            self.assertEqual(result["args"], [str(server)])
+
+    def test_rejects_folder_without_recognizable_server_entry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(MCPDirectoryError, "could not identify"):
+                discover_mcp_server_directory(temporary)
+
+    def test_rejects_file_instead_of_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            file_path = Path(temporary) / "server.py"
+            file_path.write_text("pass", encoding="utf-8")
+            with self.assertRaisesRegex(MCPDirectoryError, "Select a folder"):
+                discover_mcp_server_directory(str(file_path))
+
+
+if __name__ == "__main__":
+    unittest.main()
