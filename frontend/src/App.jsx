@@ -423,11 +423,7 @@ export default function App() {
       );
       await refreshMcpData();
       setMcpMessage(
-        tool.name + (enabled
-          ? (server.transport === "stdio"
-              ? " approved. Reconnect the server to make it available to chat."
-              : " approved for request-scoped remote calls.")
-          : " approval revoked."),
+        tool.name + (enabled ? " is now available to chat." : " is no longer available to chat."),
       );
     } catch (error) {
       setMcpError("Could not update approval for " + tool.name + ": " + error.message);
@@ -793,7 +789,7 @@ export default function App() {
           metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
         } else if (event.type === "error") {
-          throw new Error(event.message || "Model server error.");
+          throw new Error(event.message || "Model error.");
         }
       }
       while (true) {
@@ -1075,6 +1071,9 @@ export default function App() {
                 </select>
                 <span className="chat-integrations-note">Workspace-managed MCP tools are available when approved.</span>
               </div>
+              {!loadedModels.length && (
+                <button className="button primary" type="button" onClick={() => setTab("settings")}>Add or load a model</button>
+              )}
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
             <section className="chat-area">
@@ -1082,7 +1081,7 @@ export default function App() {
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
                   <h2>Chat with your model</h2>
-                  <p>Your conversations stay on this computer.</p>
+                  <p>{loadedModels.length ? "Your conversations stay on this computer." : "Add and load a model in Settings to start chatting."}</p>
                 </div>
               ) : (
                 <div className="chat-message-list">
