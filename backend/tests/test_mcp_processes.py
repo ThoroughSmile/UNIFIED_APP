@@ -1,0 +1,136 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from mcp_processes import MCPProcessError, MCPProcessSupervisor, build_process_args
+
+
+class MCPProcessSupervisorTests(unittest.TestCase):
+    def _server(self, script, **overrides):
+        record = {
+            "id": "local-test",
+            "name": "Local test",
+            "transport": "stdio",
+            "enabled": True,
+            "command": sys.executable,
+            "args": ["-u", "-c", script],
+            "cwd": "",
+        }
+        record.update(overrides)
+        return record
+
+    def test_starts_stdio_child_exposes_protocol_pipes_and_stops_cleanly(self):
+        script = (
+            "import os, sys; "
+            "print('ready', flush=True); "
+            "print(os.environ['MCP_TEST_SECRET'], file=sys.stderr, flush=True); "
+            "for line in sys.stdin: print('reply:' + line.strip(), flush=True)"
+        )
+        supervisor = MCPProcessSupervisor(max_stderr_lines=4)
+        managed = supervisor.start(
+            self._server(script),
+            {"env": {"MCP_TEST_SECRET": "private-process-secret"}},
+        )
+        self.addCleanup(supervisor.stop_all)
+
+        self.assertTrue(managed.is_running)
+        self.assertEqual(managed.process.stdout.readline().strip(), "ready")
+        managed.process.stdin.write("ping\n")
+        managed.process.stdin.flush()
+        self.assertEqual(managed.process.stdout.readline().strip(), "reply:ping")
+
+        return_code = supervisor.stop("local-test")
+        self.assertEqual(return_code, 0)
+        self.assertFalse(managed.is_running)
+        self.assertIsNone(supervisor.get("local-test"))
+        diagnostics = "\n".join(managed.diagnostics())
+        self.assertIn("[REDACTED]", diagnostics)
+        self.assertNotIn("private-process-secret", diagnostics)
+
+    def test_stderr_capture_is_bounded(self):
+        script = (
+            "import sys; "
+            "[print('diagnostic-' + str(i), file=sys.stderr, flush=True) for i in range(10)]; "
+            "print('ready', flush=True); "
+            "sys.stdin.read()"
+        )
+        supervisor = MCPProcessSupervisor(max_stderr_lines=3, max_stderr_line_chars=32)
+        managed = supervisor.start(self._server(script))
+        self.addCleanup(supervisor.stop_all)
+
+        self.assertEqual(managed.process.stdout.readline().strip(), "ready")
+        supervisor.stop("local-test")
+        lines = managed.diagnostics()
+        self.assertLessEqual(len(lines), 3)
+        self.assertLessEqual(max((len(line) for line in lines), default=0), 32)
+
+    def test_rejects_disabled_and_non_stdio_servers(self):
+        supervisor = MCPProcessSupervisor()
+        with self.assertRaisesRegex(MCPProcessError, "disabled"):
+            supervisor.start(self._server("print('no')", enabled=False))
+        with self.assertRaisesRegex(MCPProcessError, "local stdio"):
+            supervisor.start(self._server("print('no')", transport="http"))
+
+    def test_rejects_invalid_command_arguments_environment_and_working_directory(self):
+        supervisor = MCPProcessSupervisor()
+        invalid_servers = (
+            self._server("print('no')", command=""),
+            self._server("print('no')", args="not-a-list"),
+            self._server("print('no')", args=["x\x00y"]),
+            self._server("print('no')", cwd=str(Path(tempfile.gettempdir()) / "missing-mcp-cwd")),
+        )
+        for server in invalid_servers:
+            with self.subTest(server=server), self.assertRaises(MCPProcessError):
+                supervisor.start(server)
+
+        with self.assertRaises(MCPProcessError):
+            supervisor.start(
+                self._server("print('no')"),
+                {"env": {"BAD=NAME": "value"}},
+            )
+
+    def test_rejects_duplicate_running_process_and_unknown_command(self):
+        supervisor = MCPProcessSupervisor()
+        managed = supervisor.start(self._server("import time; time.sleep(30)"))
+        self.addCleanup(supervisor.stop_all)
+
+        with self.assertRaisesRegex(MCPProcessError, "already has a running process"):
+            supervisor.start(self._server("print('duplicate')"))
+
+        with self.assertRaisesRegex(MCPProcessError, "Could not start"):
+            supervisor.start(self._server("print('no')", command="not-a-real-mcp-command-xyz"))
+
+        self.assertTrue(managed.is_running)
+
+    def test_stop_all_stops_every_managed_child(self):
+        supervisor = MCPProcessSupervisor()
+        first = self._server("import time; time.sleep(30)")
+        second = self._server("import time; time.sleep(30)", id="second")
+        first_process = supervisor.start(first)
+        second_process = supervisor.start(second)
+        results = supervisor.stop_all(graceful_timeout=0.1, terminate_timeout=2.0)
+
+        self.assertEqual(set(results), {"local-test", "second"})
+        self.assertFalse(first_process.is_running)
+        self.assertFalse(second_process.is_running)
+        self.assertEqual(supervisor.stop_all(), {})
+
+    def test_windows_batch_files_use_cmd_wrapper_without_shell_true(self):
+        result = build_process_args(
+            [r"C:\Program Files\MCP\server.cmd", "--mode", "safe"],
+            platform="nt",
+            comspec=r"C:\Windows\System32\cmd.exe",
+        )
+        self.assertIsInstance(result, str)
+        self.assertIn("/d /s /c", result)
+        self.assertIn("server.cmd", result)
+        self.assertIn('"C:\\Program Files\\MCP\\server.cmd"', result)
+
+
+if __name__ == "__main__":
+    unittest.main()
