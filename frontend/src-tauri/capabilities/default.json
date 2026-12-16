@@ -3,5 +3,16 @@
   "identifier": "default",
   "description": "Default access for the Local AI Workspace desktop window.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/workspace-backend",
+          "sidecar": true
+        }
+      ]
+    }
+  ]
 }
