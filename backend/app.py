@@ -1893,8 +1893,13 @@ def call_mcp_tool(
     tool_name: str,
     payload: MCPToolCallRequest,
 ) -> dict:
-    """Invoke one approved tool on an already connected local stdio MCP server."""
+    """Invoke one explicitly approved stdio or request-scoped HTTP MCP tool."""
     try:
+        if mcp_discovery_service.config_service is not mcp_config_service:
+            raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
+        server = mcp_discovery_service._load_server(server_id)
+        if server.get("transport") == "http":
+            return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
         if mcp_connection_registry.config_service is not mcp_config_service:
             raise HTTPException(status_code=503, detail="MCP tool execution is unavailable.")
         return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
@@ -1904,12 +1909,14 @@ def call_mcp_tool(
         raise HTTPException(status_code=403, detail=str(error)) from error
     except CredentialStoreError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    except MCPStdioServerNotFoundError as error:
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    except MCPStdioProbeError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
-    except MCPConnectionRegistryError as error:
+    except (MCPDiscoveryDisabledError, MCPConnectionRegistryError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except (MCPDiscoveryError, MCPHTTPProbeError, MCPStdioProbeError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @app.delete("/api/mcp/servers/{server_id}")
