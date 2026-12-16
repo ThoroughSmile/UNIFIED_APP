@@ -58,6 +58,7 @@ import app as workspace_module
 from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
 from mcp_discovery import MCPDiscoveryService
 from mcp_services import MCPConfigRepository, MCPConfigService
+from mcp_connections import MCPConnectionStatus
 
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -952,6 +953,129 @@ class MCPDiscoveryApiTests(unittest.TestCase):
 
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(disabled.status_code, 409)
+
+
+class MCPConnectionApiTests(unittest.TestCase):
+    class FakeRegistry:
+        def __init__(self, config_service):
+            self.config_service = config_service
+            self.disconnected = []
+            self.connected = []
+            self.cached_discovery = None
+
+        def connect(self, server_id):
+            self.connected.append(server_id)
+            return MCPConnectionStatus(
+                server_id=server_id,
+                connected=True,
+                transport="stdio",
+                protocol_version="2025-11-25",
+                protocol_era="legacy",
+                tool_count=2,
+                connected_at="2026-12-15T12:00:00+00:00",
+            )
+
+        def disconnect(self, server_id):
+            self.disconnected.append(server_id)
+            return MCPConnectionStatus(
+                server_id=server_id,
+                connected=False,
+                transport="stdio",
+            )
+
+        def list_status(self):
+            return [
+                self.connect_status(server)
+                for server in self.config_service.list_servers()
+            ]
+
+        @staticmethod
+        def connect_status(server):
+            return MCPConnectionStatus(
+                server_id=server["id"],
+                connected=False,
+                transport=server["transport"],
+                reason="server_disabled" if not server["enabled"] else None,
+            ).as_dict()
+
+        def discovery_result(self, server_id):
+            return self.cached_discovery
+
+        def disconnect_all(self):
+            return {}
+
+    class MemoryCredentialStore:
+        def __init__(self):
+            self.values = {}
+
+        def set_secret(self, reference, value):
+            self.values[reference] = value
+
+        def get_secret(self, reference):
+            return self.values.get(reference)
+
+        def delete_secret(self, reference):
+            self.values.pop(reference, None)
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-connection-api-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"),
+            self.MemoryCredentialStore(),
+        )
+        self.registry = self.FakeRegistry(self.config_service)
+        self.config_patcher = patch.object(workspace_module, "mcp_config_service", self.config_service)
+        self.registry_patcher = patch.object(workspace_module, "mcp_connection_registry", self.registry)
+        self.config_patcher.start()
+        self.registry_patcher.start()
+        self.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
+        self.client = self.client_context.__enter__()
+
+    def tearDown(self):
+        self.client_context.__exit__(None, None, None)
+        self.registry_patcher.stop()
+        self.config_patcher.stop()
+
+    def _create_server(self):
+        return self.config_service.create_server({
+            "name": "API stdio fixture",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["server.py"],
+        })
+
+    def test_connection_status_and_lifecycle_endpoints(self):
+        server = self._create_server()
+
+        connected = self.client.post(f"/api/mcp/servers/{server['id']}/connect")
+        listed = self.client.get("/api/mcp/connections")
+        disconnected = self.client.delete(f"/api/mcp/connections/{server['id']}")
+
+        self.assertEqual(connected.status_code, 200)
+        self.assertTrue(connected.json()["connection"]["connected"])
+        self.assertEqual(connected.json()["connection"]["tool_count"], 2)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.json()["connections"]), 1)
+        self.assertEqual(disconnected.status_code, 200)
+        self.assertFalse(disconnected.json()["connection"]["connected"])
+        self.assertEqual(self.registry.connected, [server["id"]])
+        self.assertEqual(self.registry.disconnected, [server["id"]])
+
+    def test_server_updates_and_deletes_disconnect_retained_sessions(self):
+        server = self._create_server()
+
+        updated = self.client.patch(
+            f"/api/mcp/servers/{server['id']}",
+            json={"name": "Updated stdio fixture"},
+        )
+        deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
+
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()["server"]["name"], "Updated stdio fixture")
+        self.assertFalse(updated.json()["connection"]["connected"])
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.registry.disconnected, [server["id"], server["id"]])
 
 
 if __name__ == "__main__":
