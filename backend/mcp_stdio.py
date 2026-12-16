@@ -19,7 +19,10 @@ from mcp_processes import MCPProcessError, MCPProcessSupervisor, ManagedMCPProce
 from mcp_services import CredentialStoreError
 
 
-MCP_PROTOCOL_VERSION = "2025-11-25"
+MCP_MODERN_PROTOCOL_VERSION = "2026-07-28"
+MCP_LEGACY_PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_MODERN_PROTOCOL_VERSIONS = (MCP_MODERN_PROTOCOL_VERSION,)
+SUPPORTED_LEGACY_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MCP_CLIENT_NAME = "Local AI Workspace"
 MCP_CLIENT_VERSION = "0.3.0"
 MAX_JSONRPC_LINE_CHARS = 1_048_576
@@ -31,6 +34,20 @@ class MCPStdioProbeError(RuntimeError):
     """A local stdio MCP process failed initialization or tool discovery."""
 
 
+class MCPJSONRPCError(MCPStdioProbeError):
+    """A valid JSON-RPC error returned by the MCP server."""
+
+    def __init__(self, code: int | None, data: Any = None):
+        self.code = code
+        self.data = data
+        suffix = f" (code {code})" if isinstance(code, int) else ""
+        super().__init__(f"The MCP returned a JSON-RPC error{suffix}.")
+
+
+class MCPRequestTimeout(MCPStdioProbeError):
+    """An MCP request did not complete before its bounded timeout."""
+
+
 @dataclass(frozen=True)
 class MCPDiscoveryResult:
     server_id: str
@@ -38,6 +55,7 @@ class MCPDiscoveryResult:
     tools: list[dict[str, Any]]
     total_tools: int
     page_count: int
+    protocol_era: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -63,6 +81,21 @@ class _StdoutReader:
     def expect(self, request_id: int | None) -> None:
         with self._expected_lock:
             self._expected_id = request_id
+        pending: list[dict[str, Any] | _ReaderFailure | None] = []
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(event, dict) and event.get("id") != request_id:
+                continue
+            pending.append(event)
+        for event in pending:
+            try:
+                self.events.put_nowait(event)
+            except queue.Full:
+                self._emit_failure("The MCP response queue overflowed.")
+                break
 
     def _emit_failure(self, message: str) -> None:
         try:
@@ -72,6 +105,7 @@ class _StdoutReader:
 
     def _read(self) -> None:
         stream = self.managed_process.process.stdout
+        total_chars = 0
         if stream is None:
             self._emit_failure("The MCP process has no readable stdout stream.")
             return
@@ -87,6 +121,10 @@ class _StdoutReader:
                     return
                 if len(line) > MAX_JSONRPC_LINE_CHARS:
                     self._emit_failure("The MCP server sent an oversized JSON-RPC message.")
+                    return
+                total_chars += len(line)
+                if total_chars > 8 * 1024 * 1024:
+                    self._emit_failure("The MCP server exceeded the 8 MiB discovery output limit.")
                     return
                 if not line.strip():
                     continue
@@ -196,6 +234,8 @@ class MCPStdioProbe:
         method: str,
         params: dict[str, Any] | None,
         deadline: float,
+        *,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -208,11 +248,11 @@ class MCPStdioProbe:
         reader.expect(request_id)
         self._send(managed, request)
 
-        request_deadline = min(deadline, time.monotonic() + self.request_timeout)
+        request_deadline = min(deadline, time.monotonic() + (timeout or self.request_timeout))
         while True:
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
-                raise MCPStdioProbeError(f"The MCP timed out while waiting for {method}.")
+                raise MCPRequestTimeout(f"The MCP timed out while waiting for {method}.")
             try:
                 event = reader.events.get(timeout=min(0.2, remaining))
             except queue.Empty:
@@ -242,15 +282,176 @@ class MCPStdioProbe:
             if "error" in event:
                 error = event.get("error")
                 code = error.get("code") if isinstance(error, dict) else None
-                suffix = f" (code {code})" if isinstance(code, int) else ""
+                data = error.get("data") if isinstance(error, dict) else None
+                if isinstance(code, bool) or not isinstance(code, int):
+                    code = None
                 # Do not echo server-provided error text; it may contain credentials.
-                raise MCPStdioProbeError(f"The MCP request {method} failed{suffix}.")
+                raise MCPJSONRPCError(code, data)
             result = event.get("result")
             if not isinstance(result, dict):
                 raise MCPStdioProbeError(
                     f"The MCP returned an invalid result for {method}; expected an object."
                 )
             return result
+
+    @staticmethod
+    def _request_metadata(protocol_version: str) -> dict[str, Any]:
+        return {
+            "io.modelcontextprotocol/protocolVersion": protocol_version,
+            "io.modelcontextprotocol/clientInfo": {
+                "name": MCP_CLIENT_NAME,
+                "version": MCP_CLIENT_VERSION,
+            },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+
+    @staticmethod
+    def _select_modern_version(supported_versions: Any) -> str:
+        if not isinstance(supported_versions, list) or any(
+            not isinstance(item, str) for item in supported_versions
+        ):
+            raise MCPStdioProbeError(
+                "The MCP server/discover response did not contain a valid supportedVersions list."
+            )
+        for version in SUPPORTED_MODERN_PROTOCOL_VERSIONS:
+            if version in supported_versions:
+                return version
+        raise MCPStdioProbeError(
+            "The MCP server supports no modern protocol version implemented by Workspace."
+        )
+
+    @staticmethod
+    def _select_modern_error_version(error_data: Any) -> str:
+        data = error_data if isinstance(error_data, Mapping) else {}
+        return MCPStdioProbe._select_modern_version(data.get("supported"))
+
+    def _discover_modern(
+        self,
+        managed: ManagedMCPProcess,
+        reader: _StdoutReader,
+        deadline: float,
+    ) -> tuple[str, dict[str, Any]]:
+        result = self._request(
+            managed,
+            reader,
+            1,
+            "server/discover",
+            {"_meta": self._request_metadata(MCP_MODERN_PROTOCOL_VERSION)},
+            deadline,
+            timeout=min(2.0, self.request_timeout),
+        )
+        if result.get("resultType") != "complete":
+            raise MCPStdioProbeError(
+                "The modern MCP server/discover response was not a complete result."
+            )
+        version = self._select_modern_version(result.get("supportedVersions"))
+        capabilities = result.get("capabilities")
+        if not isinstance(capabilities, dict):
+            raise MCPStdioProbeError(
+                "The MCP server/discover response did not contain a capabilities object."
+            )
+        return version, capabilities
+
+    def _discover_legacy(
+        self,
+        managed: ManagedMCPProcess,
+        reader: _StdoutReader,
+        deadline: float,
+    ) -> str:
+        initialized = self._request(
+            managed,
+            reader,
+            2,
+            "initialize",
+            {
+                "protocolVersion": MCP_LEGACY_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": MCP_CLIENT_NAME,
+                    "version": MCP_CLIENT_VERSION,
+                },
+            },
+            deadline,
+        )
+        version = initialized.get("protocolVersion")
+        if not isinstance(version, str) or version not in SUPPORTED_LEGACY_PROTOCOL_VERSIONS:
+            raise MCPStdioProbeError(
+                "The MCP initialize response did not negotiate a supported legacy protocol version."
+            )
+        self._send(
+            managed,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        return version
+
+    def _list_tools(
+        self,
+        managed: ManagedMCPProcess,
+        reader: _StdoutReader,
+        deadline: float,
+        *,
+        protocol_era: str,
+        protocol_version: str,
+        request_id_start: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        discovered: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        page_count = 0
+
+        for request_id in range(request_id_start, request_id_start + MAX_TOOL_PAGES):
+            if time.monotonic() >= deadline:
+                raise MCPRequestTimeout("MCP tool discovery exceeded its total time limit.")
+            page_count += 1
+            params: dict[str, Any] = {}
+            if protocol_era == "modern":
+                params["_meta"] = self._request_metadata(protocol_version)
+            if cursor:
+                params["cursor"] = cursor
+            result = self._request(
+                managed,
+                reader,
+                request_id,
+                "tools/list",
+                params,
+                deadline,
+            )
+            result_type = result.get("resultType")
+            if protocol_era == "modern" and result_type != "complete":
+                raise MCPStdioProbeError(
+                    "The modern MCP tools/list response was not a complete result."
+                )
+            if result_type is not None and result_type != "complete":
+                raise MCPStdioProbeError(
+                    "The MCP tools/list response returned an unsupported result type."
+                )
+
+            page = result.get("tools", [])
+            if not isinstance(page, list):
+                raise MCPStdioProbeError(
+                    "The MCP tools/list result did not contain a tools array."
+                )
+            discovered.extend(tool for tool in page if isinstance(tool, dict))
+            if len(discovered) > MAX_DISCOVERED_TOOLS:
+                raise MCPStdioProbeError(
+                    f"The MCP returned more than {MAX_DISCOVERED_TOOLS} tools."
+                )
+
+            next_cursor = result.get("nextCursor")
+            if next_cursor is None or next_cursor == "":
+                return discovered, page_count
+            if not isinstance(next_cursor, str):
+                raise MCPStdioProbeError("The MCP returned an invalid tools/list cursor.")
+            if next_cursor in seen_cursors:
+                raise MCPStdioProbeError(
+                    "The MCP repeated a tools/list cursor; discovery was stopped."
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+        raise MCPStdioProbeError(
+            f"The MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
+        )
 
     def discover_tools(self, server_id: str) -> MCPDiscoveryResult:
         started_server = self._load_server(server_id)
@@ -270,79 +471,43 @@ class MCPStdioProbe:
 
         reader = _StdoutReader(managed)
         deadline = time.monotonic() + self.total_timeout
+        protocol_era = "legacy"
+        protocol_version = MCP_LEGACY_PROTOCOL_VERSION
         try:
-            initialized = self._request(
-                managed,
-                reader,
-                1,
-                "initialize",
-                {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": MCP_CLIENT_NAME,
-                        "version": MCP_CLIENT_VERSION,
-                    },
-                },
-                deadline,
-            )
-            protocol_version = initialized.get("protocolVersion")
-            if not isinstance(protocol_version, str) or not protocol_version.strip():
-                raise MCPStdioProbeError(
-                    "The MCP initialize response did not include a protocol version."
-                )
-
-            self._send(
-                managed,
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
-                },
-            )
-
-            discovered: list[dict[str, Any]] = []
-            cursor: str | None = None
-            seen_cursors: set[str] = set()
-            page_count = 0
-
-            for request_id in range(2, MAX_TOOL_PAGES + 2):
-                page_count += 1
-                params = {"cursor": cursor} if cursor else {}
-                result = self._request(
+            modern_capabilities: dict[str, Any] | None = None
+            try:
+                protocol_version, modern_capabilities = self._discover_modern(
                     managed,
                     reader,
-                    request_id,
-                    "tools/list",
-                    params,
                     deadline,
                 )
-                page = result.get("tools", [])
-                if not isinstance(page, list):
-                    raise MCPStdioProbeError(
-                        "The MCP tools/list result did not contain a tools array."
-                    )
-                for tool in page:
-                    if isinstance(tool, dict):
-                        discovered.append(tool)
-                if len(discovered) > MAX_DISCOVERED_TOOLS:
-                    raise MCPStdioProbeError(
-                        f"The MCP returned more than {MAX_DISCOVERED_TOOLS} tools."
-                    )
+                protocol_era = "modern"
+            except MCPJSONRPCError as error:
+                if error.code == -32022:
+                    # A recognized modern error stays modern; it must not be
+                    # reinterpreted as a legacy initialize handshake.
+                    protocol_version = self._select_modern_error_version(error.data)
+                    protocol_era = "modern"
+                else:
+                    protocol_version = self._discover_legacy(managed, reader, deadline)
+            except MCPRequestTimeout:
+                # Legacy servers commonly wait for initialize before replying
+                # to an unknown server/discover method.
+                protocol_version = self._discover_legacy(managed, reader, deadline)
 
-                next_cursor = result.get("nextCursor")
-                if next_cursor is None or next_cursor == "":
-                    break
-                if not isinstance(next_cursor, str):
-                    raise MCPStdioProbeError("The MCP returned an invalid tools/list cursor.")
-                if next_cursor in seen_cursors:
-                    raise MCPStdioProbeError(
-                        "The MCP repeated a tools/list cursor; discovery was stopped."
-                    )
-                seen_cursors.add(next_cursor)
-                cursor = next_cursor
+            if protocol_era == "modern" and (
+                not isinstance(modern_capabilities, dict)
+                or not isinstance(modern_capabilities.get("tools"), dict)
+            ):
+                discovered, page_count = [], 0
             else:
-                raise MCPStdioProbeError(
-                    f"The MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
+                discovered, page_count = self._list_tools(
+                    managed,
+                    reader,
+                    deadline,
+                    protocol_era=protocol_era,
+                    protocol_version=protocol_version,
+                    request_id_start=2 if protocol_era == "modern" else 3,
                 )
 
             try:
@@ -364,10 +529,11 @@ class MCPStdioProbe:
                 tools=visible,
                 total_tools=len(discovered),
                 page_count=page_count,
+                protocol_era=protocol_era,
             )
         finally:
             try:
-                if managed.is_running:
+                if protocol_era == "legacy" and managed.is_running:
                     try:
                         self._send(
                             managed,
