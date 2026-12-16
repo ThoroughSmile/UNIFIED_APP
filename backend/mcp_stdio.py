@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from mcp_policy import MCPToolPolicy, MCPToolPolicyError
@@ -32,6 +32,18 @@ MAX_DISCOVERED_TOOLS = 5_000
 
 class MCPStdioProbeError(RuntimeError):
     """A local stdio MCP process failed initialization or tool discovery."""
+
+
+class MCPStdioServerNotFoundError(MCPStdioProbeError):
+    """The requested MCP server no longer exists in configuration."""
+
+
+class MCPStdioServerDisabledError(MCPStdioProbeError):
+    """The configured MCP server is disabled."""
+
+
+class MCPStdioTransportError(MCPStdioProbeError):
+    """The configured MCP server does not use the stdio transport."""
 
 
 class MCPJSONRPCError(MCPStdioProbeError):
@@ -194,11 +206,11 @@ class MCPStdioProbe:
             None,
         )
         if server is None:
-            raise MCPStdioProbeError("The configured MCP server no longer exists.")
+            raise MCPStdioServerNotFoundError("The configured MCP server no longer exists.")
         if server.get("transport") != "stdio":
-            raise MCPStdioProbeError("Only local stdio MCP servers can be probed by this service.")
+            raise MCPStdioTransportError("Only local stdio MCP servers can be managed as persistent processes.")
         if server.get("enabled") is not True:
-            raise MCPStdioProbeError("The MCP server is disabled.")
+            raise MCPStdioServerDisabledError("The MCP server is disabled.")
         return server
 
     @staticmethod
@@ -470,7 +482,8 @@ class MCPStdioProbe:
             f"The MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
         )
 
-    def discover_tools(self, server_id: str) -> MCPDiscoveryResult:
+    def open_connection(self, server_id: str) -> "MCPStdioConnection":
+        """Start, negotiate, and discover a stdio server while retaining its process."""
         started_server = self._load_server(server_id)
         try:
             credentials = self.config_service.get_credentials(server_id)
@@ -490,6 +503,7 @@ class MCPStdioProbe:
         deadline = time.monotonic() + self.total_timeout
         protocol_era = "legacy"
         protocol_version = MCP_LEGACY_PROTOCOL_VERSION
+        legacy_initialized = False
         try:
             modern_capabilities: dict[str, Any] | None = None
             try:
@@ -508,31 +522,36 @@ class MCPStdioProbe:
                     modern_capabilities = {"tools": {}}
                 else:
                     protocol_version = self._discover_legacy(managed, reader, deadline)
+                    legacy_initialized = True
             except MCPRequestTimeout:
                 # Legacy servers commonly wait for initialize before replying
                 # to an unknown server/discover method.
                 protocol_version = self._discover_legacy(managed, reader, deadline)
+                legacy_initialized = True
 
             if protocol_era == "modern" and (
                 not isinstance(modern_capabilities, dict)
                 or not isinstance(modern_capabilities.get("tools"), dict)
             ):
                 discovered, page_count = [], 0
+                next_request_id = 2
             else:
+                request_id_start = 2 if protocol_era == "modern" else 3
                 discovered, page_count = self._list_tools(
                     managed,
                     reader,
                     deadline,
                     protocol_era=protocol_era,
                     protocol_version=protocol_version,
-                    request_id_start=2 if protocol_era == "modern" else 3,
+                    request_id_start=request_id_start,
                 )
+                next_request_id = request_id_start + page_count
 
             try:
                 current_server = self._load_server(server_id)
                 if not self._same_runtime_definition(started_server, current_server):
                     raise MCPStdioProbeError(
-                        "The MCP server definition changed during discovery; discard this result and retry."
+                        "The MCP server definition changed during connection setup; discard this connection and retry."
                     )
                 visible = MCPToolPolicy.filter_discoverable_tools(
                     current_server,
@@ -541,27 +560,104 @@ class MCPStdioProbe:
             except MCPToolPolicyError as error:
                 raise MCPStdioProbeError(str(error)) from error
 
-            return MCPDiscoveryResult(
+            return MCPStdioConnection(
                 server_id=server_id,
+                server_definition=dict(started_server),
+                managed=managed,
+                reader=reader,
                 protocol_version=protocol_version,
+                protocol_era=protocol_era,
                 tools=visible,
                 total_tools=len(discovered),
                 page_count=page_count,
-                protocol_era=protocol_era,
+                legacy_initialized=legacy_initialized,
+                next_request_id=next_request_id,
             )
+        except Exception:
+            try:
+                self._close_managed_connection(
+                    managed,
+                    reader,
+                    protocol_era=protocol_era,
+                    legacy_initialized=legacy_initialized,
+                )
+            except Exception:
+                pass
+            raise
+
+    def _close_managed_connection(
+        self,
+        managed: ManagedMCPProcess,
+        reader: _StdoutReader,
+        *,
+        protocol_era: str,
+        legacy_initialized: bool,
+    ) -> None:
+        try:
+            if protocol_era == "legacy" and legacy_initialized and managed.is_running:
+                try:
+                    self._send(
+                        managed,
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/exit",
+                        },
+                    )
+                except MCPStdioProbeError:
+                    pass
         finally:
             try:
-                if protocol_era == "legacy" and managed.is_running:
-                    try:
-                        self._send(
-                            managed,
-                            {
-                                "jsonrpc": "2.0",
-                                "method": "notifications/exit",
-                            },
-                        )
-                    except MCPStdioProbeError:
-                        pass
-                self.supervisor.stop(server_id)
+                self.supervisor.stop(managed.server_id)
             finally:
                 reader.join(timeout=1.0)
+
+    def close_connection(self, connection: "MCPStdioConnection") -> None:
+        """Gracefully release a retained stdio process and its reader thread."""
+        self._close_managed_connection(
+            connection.managed,
+            connection.reader,
+            protocol_era=connection.protocol_era,
+            legacy_initialized=connection.legacy_initialized,
+        )
+
+    def discover_tools(self, server_id: str) -> MCPDiscoveryResult:
+        """Perform one-shot discovery using the same connection setup path."""
+        connection = self.open_connection(server_id)
+        try:
+            return MCPDiscoveryResult(
+                server_id=connection.server_id,
+                protocol_version=connection.protocol_version,
+                tools=connection.tools,
+                total_tools=connection.total_tools,
+                page_count=connection.page_count,
+                protocol_era=connection.protocol_era,
+            )
+        finally:
+            self.close_connection(connection)
+
+
+@dataclass
+class MCPStdioConnection:
+    """A negotiated stdio channel retained independently of any chat conversation."""
+
+    server_id: str
+    server_definition: dict[str, Any]
+    managed: ManagedMCPProcess
+    reader: _StdoutReader
+    protocol_version: str
+    protocol_era: str
+    tools: list[dict[str, Any]]
+    total_tools: int
+    page_count: int
+    legacy_initialized: bool
+    next_request_id: int
+    connected_at: str = field(
+        default_factory=lambda: __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ).isoformat()
+    )
+    request_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def is_running(self) -> bool:
+        return self.managed.is_running
