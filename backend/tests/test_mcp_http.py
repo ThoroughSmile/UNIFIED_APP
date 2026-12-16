@@ -330,7 +330,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
         def handler(request):
             payload = json.loads(request.content)
             return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}
+                "jsonrpc": "2.0", "id": payload["id"], "result": {"resultType": "complete", "tools": []}
             })
         _, probe, server = self._fixture(
             "https://lan.example.test/mcp",
