@@ -1,12 +1,13 @@
-"""Secure one-shot Streamable HTTP MCP discovery.
+"""Secure one-shot Streamable HTTP MCP discovery and approved tool invocation.
 
 The client prefers the 2026-07-28 per-request metadata protocol, then supports
 legacy 2025-era initialize/session servers. Every connection is pinned to an
 IP address validated from a single DNS resolution. Redirects and environment
-proxies are disabled. This module discovers tools only; it never invokes them.
+proxies are disabled. Remote sessions are request-scoped and always closed.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import re
@@ -37,6 +38,9 @@ CLIENT_NAME = "Local AI Workspace"
 CLIENT_VERSION = "0.3.0"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 256 * 1024
+MAX_TOOL_ARGUMENT_BYTES = 256 * 1024
+MAX_TOOL_RESULT_BYTES = 512 * 1024
+MAX_SAFE_INTEGER = (2 ** 53) - 1
 MAX_TOOL_PAGES = 100
 MAX_DISCOVERED_TOOLS = 5_000
 MAX_DNS_ANSWERS = 16
@@ -536,6 +540,7 @@ class MCPHTTPProbe:
         modern: bool,
         expect_response: bool = True,
         deadline: float | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> HTTPResult:
         try:
             encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -557,6 +562,24 @@ class MCPHTTPProbe:
             headers["MCP-Protocol-Version"] = protocol_version
         if modern:
             headers["Mcp-Method"] = str(message.get("method", ""))
+
+        if extra_headers is not None:
+            existing_names = {name.casefold() for name in headers}
+            for name, value in extra_headers.items():
+                folded_name = name.casefold() if isinstance(name, str) else ""
+                if (
+                    not isinstance(name, str)
+                    or not _HEADER_NAME.fullmatch(name)
+                    or folded_name in existing_names
+                    or (folded_name in RESERVED_REQUEST_HEADERS and folded_name != "mcp-name")
+                    or not isinstance(value, str)
+                    or not value.isascii()
+                    or any(not (character == "\\t" or 0x20 <= ord(character) <= 0x7E) for character in value)
+                    or len(value) > MAX_HTTP_HEADER_VALUE
+                ):
+                    raise MCPHTTPProbeError("A protocol-derived remote MCP request header is invalid.")
+                headers[name] = value
+                existing_names.add(folded_name)
 
         response = connection.send(
             "POST",
@@ -927,6 +950,497 @@ class MCPHTTPProbe:
             # Session deletion is best-effort; a server may not implement DELETE.
             return
 
+
+    @staticmethod
+    def _contains_header_annotation(value: Any) -> bool:
+        if isinstance(value, Mapping):
+            if "x-mcp-header" in value:
+                return True
+            return any(MCPHTTPProbe._contains_header_annotation(item) for item in value.values())
+        if isinstance(value, list):
+            return any(MCPHTTPProbe._contains_header_annotation(item) for item in value)
+        return False
+
+    @classmethod
+    def _parameter_header_specs(cls, tool: Mapping[str, Any]) -> list[tuple[tuple[str, ...], str, str]]:
+        """Validate the 2026 HTTP parameter-header schema extension."""
+        schema = tool.get("inputSchema")
+        if not isinstance(schema, Mapping):
+            return []
+
+        specs: list[tuple[tuple[str, ...], str, str]] = []
+        seen_names: set[str] = set()
+
+        def visit(node: Any, path: tuple[str, ...]) -> None:
+            if not isinstance(node, Mapping):
+                if cls._contains_header_annotation(node):
+                    raise MCPHTTPProbeError("A remote MCP tool has an invalid HTTP parameter-header schema.")
+                return
+
+            if "x-mcp-header" in node:
+                name = node.get("x-mcp-header")
+                value_type = node.get("type")
+                folded = name.casefold() if isinstance(name, str) else ""
+                if (
+                    not path
+                    or not isinstance(name, str)
+                    or not _HEADER_NAME.fullmatch(name)
+                    or folded in seen_names
+                    or value_type not in {"string", "integer", "boolean"}
+                    or len(specs) >= 32
+                ):
+                    raise MCPHTTPProbeError("A remote MCP tool has an invalid HTTP parameter-header annotation.")
+                seen_names.add(folded)
+                specs.append((path, name, value_type))
+
+            properties = node.get("properties")
+            if properties is not None:
+                if not isinstance(properties, Mapping):
+                    raise MCPHTTPProbeError("A remote MCP tool has an invalid properties schema.")
+                for property_name, property_schema in properties.items():
+                    if not isinstance(property_name, str) or not isinstance(property_schema, Mapping):
+                        if cls._contains_header_annotation(property_schema):
+                            raise MCPHTTPProbeError("A remote MCP tool has an invalid HTTP parameter-header schema.")
+                        continue
+                    visit(property_schema, path + (property_name,))
+
+            for key, value in node.items():
+                if key != "properties" and cls._contains_header_annotation(value):
+                    raise MCPHTTPProbeError(
+                        "A remote MCP tool places an HTTP parameter-header annotation outside static properties."
+                    )
+
+        visit(schema, ())
+        return specs
+
+    @staticmethod
+    def _encode_protocol_header_value(value: str) -> str:
+        """Encode values that are not safe plain HTTP field values."""
+        sentinel = value.startswith("=?base64?") and value.endswith("?=")
+        plain_safe = (
+            not sentinel
+            and not value.startswith((" ", "\\t"))
+            and not value.endswith((" ", "\\t"))
+            and all(character == "\\t" or 0x20 <= ord(character) <= 0x7E for character in value)
+        )
+        if plain_safe:
+            return value
+        return "=?base64?" + base64.b64encode(value.encode("utf-8")).decode("ascii") + "?="
+
+    @classmethod
+    def _parameter_headers(
+        cls,
+        tool: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        for path, header_name, value_type in cls._parameter_header_specs(tool):
+            current: Any = arguments
+            for part in path:
+                if not isinstance(current, Mapping) or part not in current:
+                    current = None
+                    break
+                current = current[part]
+            if current is None:
+                continue
+
+            if value_type == "string":
+                if not isinstance(current, str):
+                    raise MCPHTTPProbeError("A remote MCP tool argument does not match its HTTP header schema.")
+                value = current
+            elif value_type == "integer":
+                if (
+                    isinstance(current, bool)
+                    or not isinstance(current, int)
+                    or abs(current) > MAX_SAFE_INTEGER
+                ):
+                    raise MCPHTTPProbeError("A remote MCP tool argument does not match its HTTP header schema.")
+                value = str(current)
+            else:
+                if not isinstance(current, bool):
+                    raise MCPHTTPProbeError("A remote MCP tool argument does not match its HTTP header schema.")
+                value = "true" if current else "false"
+
+            encoded = cls._encode_protocol_header_value(value)
+            if len(encoded) > MAX_HTTP_HEADER_VALUE:
+                raise MCPHTTPProbeError("A remote MCP tool parameter header exceeds the safety limit.")
+            headers[f"Mcp-Param-{header_name}"] = encoded
+        return headers
+
+    @staticmethod
+    def _filter_http_tools(server: Mapping[str, Any], tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        try:
+            visible = MCPToolPolicy.filter_discoverable_tools(server, tools)
+        except MCPToolPolicyError as error:
+            raise MCPHTTPProbeError(str(error)) from error
+
+        result: list[dict[str, Any]] = []
+        for tool in visible:
+            try:
+                MCPHTTPProbe._parameter_header_specs(tool)
+            except MCPHTTPProbeError:
+                # Invalid HTTP header annotations invalidate only that tool.
+                continue
+            result.append(tool)
+        return result
+
+    def _authorize_tool_call(
+        self,
+        server_id: str,
+        started_server: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+        tool_name: str,
+        tools: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        current_server = self._load_server(server_id)
+        if not self._same_runtime_definition(started_server, current_server):
+            raise MCPHTTPProbeError(
+                "The remote MCP definition changed during the request; discard this result and retry."
+            )
+        try:
+            current_credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
+        except Exception as error:
+            raise MCPHTTPProbeError(
+                "Saved remote MCP credentials could not be revalidated from the operating-system credential store."
+            ) from error
+        if current_credentials != credentials:
+            raise MCPHTTPProbeError(
+                "The remote MCP credentials changed during the request; discard this result and retry."
+            )
+
+        visible_tools = self._filter_http_tools(current_server, tools)
+        MCPToolPolicy.authorize_tool_call(current_server, tool_name, visible_tools)
+        selected = next((tool for tool in visible_tools if tool.get("name") == tool_name), None)
+        if selected is None:
+            raise MCPToolPolicyError("The requested remote MCP tool is not in the current inventory.")
+        return current_server, selected
+
+    def _finish_tool_call(
+        self,
+        server_id: str,
+        tool_name: str,
+        result: dict[str, Any],
+        current_server: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        latest_server = self._load_server(server_id)
+        if latest_server != current_server:
+            raise MCPHTTPProbeError(
+                "The remote MCP definition or tool permissions changed during execution; discard the result."
+            )
+        try:
+            latest_credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
+        except Exception as error:
+            raise MCPHTTPProbeError(
+                "The remote MCP credentials could not be revalidated after execution."
+            ) from error
+        if latest_credentials != credentials:
+            raise MCPHTTPProbeError(
+                "The remote MCP credentials changed during execution; discard the result."
+            )
+
+        secrets = {
+            value
+            for values in credentials.values()
+            if isinstance(values, Mapping)
+            for value in values.values()
+            if isinstance(value, str) and value
+        }
+        safe_result = self._redact_value(result, secrets)
+        try:
+            encoded = json.dumps(
+                safe_result,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise MCPHTTPProbeError("The remote MCP tool returned a non-JSON result.") from error
+        if len(encoded) > MAX_TOOL_RESULT_BYTES:
+            raise MCPHTTPProbeError("The remote MCP tool result exceeded the 512 KiB safety limit.")
+        return {"server_id": server_id, "tool": tool_name, "result": safe_result}
+
+    def _call_modern_tool(
+        self,
+        connection: _PinnedHTTPConnection,
+        credential_headers: Mapping[str, str],
+        deadline: float,
+        server_id: str,
+        started_server: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        tools: list[dict[str, Any]],
+        page_count: int,
+    ) -> dict[str, Any]:
+        current_server, tool = self._authorize_tool_call(
+            server_id, started_server, credentials, tool_name, tools
+        )
+        request_id = page_count + 1
+        metadata = {
+            "io.modelcontextprotocol/protocolVersion": LATEST_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": {
+                "name": CLIENT_NAME,
+                "version": CLIENT_VERSION,
+            },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        params = {
+            "name": tool_name,
+            "arguments": arguments,
+            "_meta": metadata,
+        }
+        message = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": params,
+        }
+        extra_headers = {
+            "Mcp-Name": self._encode_protocol_header_value(tool_name),
+            **self._parameter_headers(tool, arguments),
+        }
+        response = self._post(
+            connection,
+            credential_headers,
+            message,
+            protocol_version=LATEST_PROTOCOL_VERSION,
+            modern=True,
+            deadline=deadline,
+            extra_headers=extra_headers,
+        )
+        if response.status_code == 400:
+            modern_error = self._modern_error(response.body, request_id)
+            if modern_error is not None:
+                code = modern_error["error"]["code"]
+                if code == -32020:
+                    raise MCPHTTPProbeError(
+                        "The remote MCP rejected the required request headers; refresh tool discovery before retrying."
+                    )
+                if code == -32021:
+                    raise MCPHTTPProbeError(
+                        "The remote MCP requires a client capability that Workspace does not advertise."
+                    )
+                raise MCPHTTPProbeError("The remote MCP rejected the tools/call protocol version.")
+        if response.status_code < 200 or response.status_code >= 300:
+            raise MCPHTTPProbeError(f"The remote MCP tools/call request failed (HTTP {response.status_code}).")
+        result = self._parse_jsonrpc_response(response, request_id)
+        result_type = result.get("resultType")
+        if result_type != "complete":
+            if result_type == "input_required":
+                raise MCPHTTPProbeError(
+                    "The remote MCP tool requires interactive input that Workspace does not support yet."
+                )
+            raise MCPHTTPProbeError("The remote MCP tools/call result was incomplete or invalid.")
+        return self._finish_tool_call(server_id, tool_name, result, current_server, credentials)
+
+    def _call_legacy_tool(
+        self,
+        connection: _PinnedHTTPConnection,
+        credential_headers: Mapping[str, str],
+        deadline: float,
+        server_id: str,
+        started_server: Mapping[str, Any],
+        credentials: Mapping[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        requested_version: str,
+    ) -> dict[str, Any]:
+        session_id: str | None = None
+        negotiated = requested_version
+        try:
+            initialized = self._legacy_post(
+                connection,
+                credential_headers,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": requested_version,
+                        "capabilities": {},
+                        "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+                    },
+                },
+                protocol_version=None,
+                session_id=None,
+                deadline=deadline,
+            )
+            if initialized.status_code < 200 or initialized.status_code >= 300:
+                raise MCPHTTPProbeError(
+                    f"The remote MCP initialize request failed (HTTP {initialized.status_code})."
+                )
+            initialized_result = self._parse_jsonrpc_response(initialized, 1)
+            negotiated_value = initialized_result.get("protocolVersion")
+            if negotiated_value not in LEGACY_PROTOCOL_VERSIONS:
+                raise MCPHTTPProbeError("The remote MCP negotiated an unsupported legacy protocol version.")
+            negotiated = negotiated_value
+            session_id = initialized.headers.get("mcp-session-id")
+
+            self._legacy_post(
+                connection,
+                credential_headers,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                protocol_version=negotiated,
+                session_id=session_id,
+                expect_response=False,
+                deadline=deadline,
+            )
+
+            tools: list[dict[str, Any]] = []
+            seen_cursors: set[str] = set()
+            cursor: str | None = None
+            page_count = 0
+            for request_id in range(2, MAX_TOOL_PAGES + 2):
+                if time.monotonic() >= deadline:
+                    raise MCPHTTPProbeError("Remote MCP tool invocation exceeded its total time limit.")
+                page_count += 1
+                response = self._legacy_post(
+                    connection,
+                    credential_headers,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/list",
+                        "params": {"cursor": cursor} if cursor else {},
+                    },
+                    protocol_version=negotiated,
+                    session_id=session_id,
+                    deadline=deadline,
+                )
+                if response.status_code < 200 or response.status_code >= 300:
+                    raise MCPHTTPProbeError(f"The remote MCP tools/list request failed (HTTP {response.status_code}).")
+                page, next_cursor = self._check_page(self._parse_jsonrpc_response(response, request_id))
+                tools.extend(page)
+                if len(tools) > MAX_DISCOVERED_TOOLS:
+                    raise MCPHTTPProbeError(
+                        f"The remote MCP returned more than {MAX_DISCOVERED_TOOLS} tools."
+                    )
+                if not next_cursor:
+                    break
+                if next_cursor in seen_cursors:
+                    raise MCPHTTPProbeError("The remote MCP repeated a tools/list cursor; invocation was stopped.")
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            else:
+                raise MCPHTTPProbeError(
+                    f"The remote MCP exceeded the {MAX_TOOL_PAGES}-page discovery limit."
+                )
+
+            current_server, _tool = self._authorize_tool_call(
+                server_id, started_server, credentials, tool_name, tools
+            )
+            request_id = page_count + 2
+            response = self._legacy_post(
+                connection,
+                credential_headers,
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                },
+                protocol_version=negotiated,
+                session_id=session_id,
+                deadline=deadline,
+            )
+            if response.status_code < 200 or response.status_code >= 300:
+                raise MCPHTTPProbeError(f"The remote MCP tools/call request failed (HTTP {response.status_code}).")
+            result = self._parse_jsonrpc_response(response, request_id)
+            result_type = result.get("resultType", "complete")
+            if result_type != "complete":
+                raise MCPHTTPProbeError(
+                    "The legacy remote MCP returned an unsupported interactive tool result."
+                )
+            return self._finish_tool_call(server_id, tool_name, result, current_server, credentials)
+        finally:
+            if session_id:
+                self._delete_legacy_session(
+                    connection,
+                    credential_headers,
+                    negotiated,
+                    session_id,
+                )
+
+    def call_tool(
+        self,
+        server_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a fresh, explicitly approved tool over one request-scoped HTTP session."""
+        if not isinstance(arguments, dict):
+            raise MCPHTTPProbeError("Remote MCP tool arguments must be a JSON object.")
+        try:
+            encoded_arguments = json.dumps(
+                arguments,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            raise MCPHTTPProbeError("Remote MCP tool arguments must contain valid JSON values.") from error
+        if len(encoded_arguments) > MAX_TOOL_ARGUMENT_BYTES:
+            raise MCPHTTPProbeError("Remote MCP tool arguments exceed the 256 KiB safety limit.")
+
+        started_server = self._load_server(server_id)
+        try:
+            credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
+        except Exception as error:
+            raise MCPHTTPProbeError(
+                "Saved remote MCP credentials could not be resolved from the operating-system credential store."
+            ) from error
+        credential_headers = self._headers(credentials)
+        destinations = MCPDestinationPolicy.resolve(started_server)
+        timeout = httpx.Timeout(
+            connect=min(5.0, self.request_timeout),
+            read=self.request_timeout,
+            write=min(10.0, self.request_timeout),
+            pool=min(5.0, self.request_timeout),
+        )
+        connection = _PinnedHTTPConnection(
+            destinations,
+            timeout=timeout,
+            transport_factory=self.transport_factory,
+        )
+        deadline = time.monotonic() + self.total_timeout
+        try:
+            try:
+                tools, page_count = self._discover_modern(connection, credential_headers, deadline)
+            except _LegacyProtocolFallback as fallback:
+                return self._call_legacy_tool(
+                    connection,
+                    credential_headers,
+                    deadline,
+                    server_id,
+                    started_server,
+                    credentials,
+                    tool_name,
+                    arguments,
+                    fallback.protocol_version or LEGACY_PROTOCOL_VERSIONS[0],
+                )
+            filtered_tools = self._filter_http_tools(started_server, tools)
+            return self._call_modern_tool(
+                connection,
+                credential_headers,
+                deadline,
+                server_id,
+                started_server,
+                credentials,
+                tool_name,
+                arguments,
+                filtered_tools,
+                page_count,
+            )
+        finally:
+            connection.close()
+
     def discover_tools(self, server_id: str) -> MCPHTTPDiscoveryResult:
         started_server = self._load_server(server_id)
         try:
@@ -990,6 +1504,10 @@ class MCPHTTPProbe:
             }
             safe_tools: list[dict[str, Any]] = []
             for tool in visible:
+                try:
+                    self._parameter_header_specs(tool)
+                except MCPHTTPProbeError:
+                    continue
                 name = tool.get("name")
                 if isinstance(name, str) and any(secret in name for secret in secrets):
                     continue
