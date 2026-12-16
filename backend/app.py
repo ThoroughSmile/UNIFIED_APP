@@ -27,6 +27,14 @@ from runtime_adapters import (
     discover_runtime,
 )
 
+from mcp_services import (
+    CredentialStoreError,
+    MCPConfigConflictError,
+    MCPConfigError,
+    MCPConfigRepository,
+    MCPConfigService,
+)
+
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
@@ -34,6 +42,10 @@ LMSTUDIO_MCP_CONFIG_PATH = Path(
     os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
 ).expanduser()
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+MCP_CONFIG_PATH = Path(
+    os.getenv("WORKSPACE_MCP_CONFIG_PATH", str(DEFAULT_DATA_DIR / "mcp_servers.json"))
+).expanduser()
+mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
@@ -1414,3 +1426,51 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+@app.get("/api/mcp/servers")
+def list_mcp_servers() -> dict:
+    """List configured MCP servers without returning commands, arguments, URLs, or credentials."""
+    try:
+        return {"servers": mcp_config_service.list_servers()}
+    except MCPConfigError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers")
+def create_mcp_server(payload: dict) -> dict:
+    """Save an MCP definition; this endpoint does not launch or probe it."""
+    try:
+        return {"server": mcp_config_service.create_server(payload)}
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.patch("/api/mcp/servers/{server_id}")
+def update_mcp_server(server_id: str, payload: dict) -> dict:
+    """Update an MCP definition while retaining secret fields omitted from the patch."""
+    try:
+        return {"server": mcp_config_service.update_server(server_id, payload)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+def delete_mcp_server(server_id: str) -> dict:
+    """Delete a stored MCP definition without stopping or deleting external software."""
+    try:
+        cleanup_pending = mcp_config_service.delete_server(server_id)
+        return {"deleted": True, "credential_cleanup_pending": cleanup_pending}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
