@@ -236,6 +236,7 @@ class MCPStdioProbe:
         deadline: float,
         *,
         timeout: float | None = None,
+        cancellable: bool = True,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -252,6 +253,21 @@ class MCPStdioProbe:
         while True:
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
+                if cancellable:
+                    try:
+                        self._send(
+                            managed,
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/cancelled",
+                                "params": {
+                                    "requestId": request_id,
+                                    "reason": f"Timed out waiting for {method}.",
+                                },
+                            },
+                        )
+                    except MCPStdioProbeError:
+                        pass
                 raise MCPRequestTimeout(f"The MCP timed out while waiting for {method}.")
             try:
                 event = reader.events.get(timeout=min(0.2, remaining))
@@ -372,6 +388,7 @@ class MCPStdioProbe:
                 },
             },
             deadline,
+            cancellable=False,
         )
         version = initialized.get("protocolVersion")
         if not isinstance(version, str) or version not in SUPPORTED_LEGACY_PROTOCOL_VERSIONS:
