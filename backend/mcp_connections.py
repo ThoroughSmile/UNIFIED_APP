@@ -10,10 +10,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from mcp_services import MCPConfigError
 from mcp_stdio import (
     MCPStdioConnection,
-    MCPStdioDisabledError,
     MCPStdioProbe,
     MCPStdioProbeError,
     MCPStdioServerDisabledError,
@@ -174,10 +172,16 @@ class MCPConnectionRegistry:
             entry = self._connections.get(server_id)
             if entry is None:
                 current = self._load_server(server_id)
+                if current.get("enabled") is not True:
+                    reason = "server_disabled"
+                elif current.get("transport") != "stdio":
+                    reason = "persistent_stdio_only"
+                else:
+                    reason = None
                 return self._status(
                     server_id,
                     None,
-                    reason="persistent_stdio_only" if current.get("transport") != "stdio" else None,
+                    reason=reason,
                     transport=str(current.get("transport") or "unknown"),
                 )
             try:
@@ -185,6 +189,8 @@ class MCPConnectionRegistry:
             except MCPStdioServerNotFoundError:
                 self._disconnect_locked(server_id, reason="server_removed")
                 raise
+            if current.get("enabled") is not True:
+                return self._disconnect_locked(server_id, reason="server_disabled")
             if not entry.connection.is_running:
                 return self._disconnect_locked(server_id, reason="process_exited")
             if current != entry.connection.server_definition:
@@ -207,7 +213,6 @@ class MCPConnectionRegistry:
             for item in servers
             if isinstance(item, dict)
             and isinstance(item.get("id"), str)
-            and item.get("enabled") is True
         ]
         results: list[dict[str, Any]] = []
         for server_id in server_ids:
