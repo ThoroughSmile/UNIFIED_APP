@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from runtime_processes import LMStudioRuntimeController, RuntimeControlError
 from runtime_adapters import (
     LMStudioNativeAdapter,
     RuntimeAdapterHTTPError,
@@ -65,6 +66,11 @@ APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
+LMSTUDIO_RUNTIME_MODE = os.getenv("WORKSPACE_LMSTUDIO_MODE", "desktop").strip().lower()
+runtime_process_controller = LMStudioRuntimeController(
+    MODEL_SERVER_URL,
+    mode=LMSTUDIO_RUNTIME_MODE,
+)
 LMSTUDIO_MCP_CONFIG_PATH = Path(
     os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
 ).expanduser()
@@ -723,6 +729,30 @@ async def desktop_shutdown(
         raise HTTPException(status_code=503, detail="The desktop backend host is not available.")
     server.should_exit = True
     return {"status": "shutting_down"}
+
+
+@app.get("/api/runtime/lifecycle")
+def runtime_lifecycle() -> dict:
+    """Report the configured local runtime and whether Workspace owns its server."""
+    return runtime_process_controller.status().as_dict()
+
+
+@app.post("/api/runtime/start")
+def start_runtime() -> dict:
+    """Start the configured local runtime server without touching an existing server."""
+    try:
+        return runtime_process_controller.start().as_dict()
+    except RuntimeControlError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/runtime/stop")
+def stop_runtime() -> dict:
+    """Stop only a runtime server started by this Workspace backend instance."""
+    try:
+        return runtime_process_controller.stop().as_dict()
+    except RuntimeControlError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.get("/api/status")
