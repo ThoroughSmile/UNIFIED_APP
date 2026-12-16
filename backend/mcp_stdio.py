@@ -174,7 +174,7 @@ class _StdoutReader:
 
 
 class MCPStdioProbe:
-    """Start a configured stdio server, discover tools once, then stop it."""
+    """Create a bounded stdio session for discovery or later supervised use."""
 
     def __init__(
         self,
