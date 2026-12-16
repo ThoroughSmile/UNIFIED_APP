@@ -678,8 +678,12 @@ class MCPStdioConnection:
             or any(character in method for character in ("\x00", "\r", "\n"))
         ):
             raise MCPStdioProbeError("The MCP request method is invalid.")
-        if timeout is not None and (isinstance(timeout, bool) or timeout <= 0):
-            raise MCPStdioProbeError("The MCP request timeout must be positive.")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            raise MCPStdioProbeError("The MCP request timeout must be a positive number.")
         if params is not None and not isinstance(params, dict):
             raise MCPStdioProbeError("The MCP request parameters must be an object.")
 
@@ -710,10 +714,10 @@ class MCPStdioConnection:
         with self.request_lock:
             if self.closed:
                 return
-            self.closed = True
             self.probe._close_managed_connection(
                 self.managed,
                 self.reader,
                 protocol_era=self.protocol_era,
                 legacy_initialized=self.legacy_initialized,
             )
+            self.closed = True
