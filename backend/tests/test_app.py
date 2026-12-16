@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import sys
 import tempfile
 import unittest
@@ -1242,6 +1243,41 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         self.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
         self.client = self.client_context.__enter__()
         self.addCleanup(self.client_context.__exit__, None, None, None)
+
+    def test_mcp_catalog_discovery_runs_off_the_async_event_loop_thread(self):
+        caller_thread = threading.get_ident()
+
+        class RecordingOrchestrator:
+            worker_thread = None
+
+            def build_catalog(inner_self):
+                inner_self.worker_thread = threading.get_ident()
+                return MCPToolCatalog(definitions=[], targets={})
+
+        orchestrator = RecordingOrchestrator()
+        snapshot = {
+            "connected": True,
+            "api_mode": "openai_compatible",
+            "base_url": "http://127.0.0.1:1234",
+            "models": [],
+            "integrations": [],
+            "runtime_capabilities": {},
+        }
+        request = workspace_module.ChatRequest(
+            model="fixture-model",
+            messages=[workspace_module.ChatMessage(role="user", content="hello")],
+        )
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", new=AsyncMock(return_value=snapshot)),
+            patch.object(workspace_module, "mcp_tool_orchestrator", orchestrator),
+            patch.object(workspace_module, "create_runtime_adapter", return_value=object()),
+        ):
+            response = asyncio.run(workspace_module.chat_stream(request))
+
+        self.assertIsNotNone(response)
+        self.assertIsNotNone(orchestrator.worker_thread)
+        self.assertNotEqual(orchestrator.worker_thread, caller_thread)
 
     def test_approved_mcp_tool_runs_and_result_returns_to_model(self):
         alias = "mcp_project_read_file_0123456789ab"

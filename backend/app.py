@@ -1548,7 +1548,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         and mcp_discovery_service.config_service is mcp_config_service
     ):
         try:
-            mcp_tool_catalog = mcp_tool_orchestrator.build_catalog()
+            mcp_tool_catalog = await asyncio.to_thread(
+                mcp_tool_orchestrator.build_catalog
+            )
         except MCPToolOrchestrationError:
             # Chat remains available when MCP configuration is unavailable;
             # in that case no MCP functions are sent to the model.
