@@ -405,24 +405,27 @@ class MCPProcessSupervisor:
         graceful_timeout: float = 1.0,
         terminate_timeout: float = 1.0,
     ) -> dict[str, int | None]:
+        results: dict[str, int | None] = {}
+        first_error: Exception | None = None
+
+        # Keep the registry lock while stopping children: this prevents a
+        # concurrent start from replacing a process being shut down. Remove
+        # only successfully stopped children so failures remain retryable.
         with self._lock:
             processes = list(self._processes.items())
-            self._processes.clear()
-
-        results: dict[str, int | None] = {}
-        failed_server_ids: list[str] = []
-        first_error: Exception | None = None
-        for server_id, managed in processes:
-            try:
-                results[server_id] = managed.stop(
-                    graceful_timeout=graceful_timeout,
-                    terminate_timeout=terminate_timeout,
-                )
-            except Exception as error:
-                # One failed child must not prevent cleanup attempts for the
-                # remaining children during application shutdown.
-                failed_server_ids.append(server_id)
-                first_error = first_error or error
+            for server_id, managed in processes:
+                try:
+                    results[server_id] = managed.stop(
+                        graceful_timeout=graceful_timeout,
+                        terminate_timeout=terminate_timeout,
+                    )
+                except Exception as error:
+                    # One failed child must not prevent cleanup attempts for
+                    # the remaining children during application shutdown.
+                    first_error = first_error or error
+                else:
+                    if self._processes.get(server_id) is managed:
+                        self._processes.pop(server_id, None)
 
         if first_error is not None:
             raise MCPProcessError(
