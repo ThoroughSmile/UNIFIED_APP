@@ -289,6 +289,14 @@ class MCPConnectionRegistry:
         if len(encoded_arguments) > MAX_TOOL_ARGUMENT_BYTES:
             raise MCPConnectionRegistryError("MCP tool arguments exceed the 256 KiB safety limit.")
 
+        current_server = self._load_server(server_id)
+        if current_server.get("transport") != "stdio":
+            raise MCPStdioTransportError(
+                "Tool invocation currently supports connected local stdio MCP servers only."
+            )
+        if current_server.get("enabled") is not True:
+            raise MCPStdioServerDisabledError("The MCP server is disabled.")
+
         with self._lock:
             status = self.status(server_id)
             if not status.connected:
