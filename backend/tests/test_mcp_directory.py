@@ -42,6 +42,17 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["command"], str(python.resolve()))
             self.assertEqual(result["args"], [str(server.resolve())])
 
+    def test_uses_system_python_when_project_has_no_virtual_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server = root / "server.py"
+            server.write_text("pass", encoding="utf-8")
+            python_command = "C:/Python/python.exe" if os.name == "nt" else "/usr/bin/python3"
+            with patch("mcp_directory.shutil.which", return_value=python_command):
+                result = discover_mcp_server_directory(str(root))
+            self.assertEqual(result["command"], python_command)
+            self.assertEqual(result["args"], [str(server.resolve())])
+
     def test_rejects_folder_without_recognizable_server_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(MCPDirectoryError, "could not identify"):
