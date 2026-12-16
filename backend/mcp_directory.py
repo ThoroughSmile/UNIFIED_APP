@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +31,11 @@ def _python_executable(root: Path) -> str:
         candidate = _internal_file(root, name)
         if candidate is not None:
             return str(candidate)
-    return sys.executable
+    for name in (("python.exe", "python") if os.name == "nt" else ("python3", "python")):
+        candidate = shutil.which(name)
+        if candidate:
+            return candidate
+    raise MCPDirectoryError("Python is required to run this server. Install Python or add a .venv folder to the selected project.")
 
 
 def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
@@ -74,7 +77,10 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
             if script is None:
                 for candidate in (
                     "dist/index.js", "build/index.js", "index.js",
+                    "dist/index.mjs", "build/index.mjs", "index.mjs",
                     "server.js", "dist/server.js", "build/server.js",
+                    "server.mjs", "dist/server.mjs", "build/server.mjs",
+                    "index.cjs", "server.cjs",
                 ):
                     script = _internal_file(root, candidate)
                     if script is not None:
@@ -92,7 +98,7 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
 
     if command is None:
         script = None
-        for candidate in ("mcp_server.py", "server.py", "main.py"):
+        for candidate in ("mcp_server.py", "server.py", "main.py", "src/server.py", "src/main.py"):
             script = _internal_file(root, candidate)
             if script is not None:
                 break
