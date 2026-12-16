@@ -630,7 +630,7 @@ class OpenAICompatibleAdapter(_HTTPRuntimeAdapter):
                     total_argument_bytes = MAX_OPENAI_TOOL_TOTAL_ARGUMENT_BYTES
         for event in _normalize_openai_tool_call_buffers(tool_buffers, overflowed):
             yield event
-        yield RuntimeEvent("finished", {"tool_calls_requested": len(tool_buffers) + len(overflowed)})
+        yield RuntimeEvent("finished", {})
 
 
 @dataclass
