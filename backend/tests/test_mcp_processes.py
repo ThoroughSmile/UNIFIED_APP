@@ -141,15 +141,23 @@ for line in sys.stdin:
                     raise MCPProcessError("simulated process-stop failure")
                 return 0
 
-        supervisor._processes = {
-            "first": FakeManagedProcess("first", fail=True),
-            "second": FakeManagedProcess("second"),
-        }
+        first = FakeManagedProcess("first", fail=True)
+        second = FakeManagedProcess("second")
+        supervisor._processes = {"first": first, "second": second}
 
         with self.assertRaisesRegex(MCPProcessError, "could not be stopped"):
             supervisor.stop_all()
 
         self.assertEqual(attempted, ["first", "second"])
+        self.assertIs(supervisor.get("first"), first)
+        self.assertIsNone(supervisor.get("second"))
+
+        # A later shutdown attempt can retry the failed child.
+        first.fail = False
+        results = supervisor.stop_all()
+        self.assertEqual(attempted, ["first", "second", "first"])
+        self.assertEqual(results, {"first": 0})
+        self.assertEqual(supervisor.stop_all(), {})
 
     def test_windows_batch_files_use_cmd_wrapper_without_shell_true(self):
         result = build_process_args(
