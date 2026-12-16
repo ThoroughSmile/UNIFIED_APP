@@ -336,7 +336,11 @@ def on_startup() -> None:
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
-    mcp_connection_registry.disconnect_all()
+    try:
+        mcp_connection_registry.disconnect_all()
+    finally:
+        # Also reap any child not retained by the connection registry after an error.
+        mcp_process_supervisor.stop_all()
 
 
 def model_server_headers() -> dict[str, str]:
