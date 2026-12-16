@@ -207,7 +207,7 @@ class MCPDiscoveryService:
             ) from error
 
         current_server = self._load_server(server_id)
-        for field in ("name", "transport", "enabled", "credential_refs", "disabled_tools"):
+        for field in ("name", "transport", "enabled", "credential_refs", "disabled_tools", "allowed_tools"):
             if current_server.get(field) != server.get(field):
                 raise MCPDiscoveryError(
                     "The MCP definition or credentials changed during discovery; discard this result and retry."
@@ -230,3 +230,16 @@ class MCPDiscoveryService:
         if isinstance(protocol_era, str):
             result["protocol_era"] = protocol_era
         return result
+
+
+    def call_tool(
+        self,
+        server_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke an explicitly approved tool on a request-scoped remote HTTP server."""
+        server = self._load_server(server_id)
+        if server.get("transport") != "http":
+            raise MCPDiscoveryError("This invocation path supports remote HTTP MCP servers only.")
+        return self.http_probe.call_tool(server_id, tool_name, arguments)
