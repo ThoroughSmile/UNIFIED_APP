@@ -158,6 +158,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
             "transport": "http",
             "url": url,
             "headers": headers or {},
+            "disabled_tools": ["delete_file"],
             "allow_private_network": allow_private_network,
         })
         probe = MCPHTTPProbe(
@@ -270,7 +271,8 @@ class MCPHTTPProbeTests(unittest.TestCase):
         self.assertEqual(result.protocol_version, "2025-11-25")
         self.assertEqual([tool["name"] for tool in result.tools], ["legacy_tool"])
         self.assertEqual(methods[1][0], "initialize")
-        self.assertEqual(methods[1][1]["MCP-Session-Id"], "fixture-session")
+        self.assertEqual(methods[2][0], "notifications/initialized")
+        self.assertEqual(methods[2][1]["MCP-Session-Id"], "fixture-session")
 
     def test_unrecognized_modern_400_falls_back_to_legacy_protocol(self):
         methods = []
