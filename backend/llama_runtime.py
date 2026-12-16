@@ -428,6 +428,8 @@ class LlamaCppRuntimeManager:
             "--ctx-size", str(context_length),
             "--threads", str(threads),
             "--n-gpu-layers", str(gpu_layers),
+            "--alias", Path(model_path).stem,
+            "--jinja",
         ]
 
     def start_model(

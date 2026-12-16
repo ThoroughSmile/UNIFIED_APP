@@ -213,10 +213,12 @@ function RunCard({ run, active, comparing, onOpen, onCompare }) {
 export default function App() {
   const [tab, setTab] = useState("lab");
   const [connection, setConnection] = useState({
-    connected: false, api_mode: "unavailable", models: [], message: "Checking model server…",
+    connected: false, api_mode: "unavailable", models: [], message: "Checking Workspace runtime…",
   });
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
+  const [runtimeBusy, setRuntimeBusy] = useState(false);
+  const [modelImportBusy, setModelImportBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
   const [lastLoadInfo, setLastLoadInfo] = useState(null);
   const [tests, setTests] = useState([]);
@@ -702,6 +704,68 @@ export default function App() {
     }
   }, [activeRunId, runs]);
 
+  async function installRuntime() {
+    if (runtimeBusy) return;
+    setRuntimeBusy(true);
+    setStatusMessage("Downloading and installing the llama.cpp runtime…");
+    try {
+      await apiJson("/api/runtime/install", { method: "POST" });
+      await refreshConnection();
+      setStatusMessage("llama.cpp is installed. Import a GGUF model to continue.");
+    } catch (error) {
+      setStatusMessage("Could not install llama.cpp: " + error.message);
+    } finally {
+      setRuntimeBusy(false);
+    }
+  }
+
+  async function importModelFile(event) {
+    const file = event.target.files?.[0];
+    if (!file || modelImportBusy) return;
+    setModelImportBusy(true);
+    setStatusMessage("Importing " + file.name + " into Workspace…");
+    try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await fetch(apiUrl("/api/models/import"), {
+        method: "POST",
+        body: form,
+      });
+      if (!response.ok) {
+        const raw = await response.text();
+        let detail = raw;
+        try { detail = JSON.parse(raw).detail || raw; } catch {}
+        throw new Error(detail || "Model import failed.");
+      }
+      const result = await response.json();
+      await refreshConnection();
+      if (result.model?.id) setSelectedModel(result.model.id);
+      setStatusMessage("Model imported into Workspace.");
+    } catch (error) {
+      setStatusMessage("Could not import model: " + error.message);
+    } finally {
+      event.target.value = "";
+      setModelImportBusy(false);
+    }
+  }
+
+  async function deleteSelectedModel() {
+    if (!currentModel || isLoaded || modelBusy) return;
+    if (!window.confirm("Remove '" + currentModel.name + "' from Workspace model storage?")) return;
+    setModelBusy(true);
+    setStatusMessage("");
+    try {
+      await apiJson("/api/models/" + encodeURIComponent(currentModel.id), { method: "DELETE" });
+      setSelectedModel("");
+      await refreshConnection();
+      setStatusMessage("Model removed from Workspace storage.");
+    } catch (error) {
+      setStatusMessage("Could not remove model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
   async function loadSelectedModel() {
     if (!currentModel || modelBusy) return;
     setModelBusy(true);
@@ -1180,7 +1244,7 @@ export default function App() {
     setChatDraft("");
   }
 
-  const nativeAvailable = connection.api_mode === "lm_studio_native";
+  const runtimeManagementAvailable = Boolean(connection.supports_model_management);
   const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
   const runCanStart = Boolean(currentModel && currentModel.type === "llm" && isLoaded && !running && testPrompt.trim());
 
@@ -1279,7 +1343,7 @@ export default function App() {
 
         <div className="sidebar-runtime">
           <div className={"runtime-dot" + (connection.connected ? " online" : "")} />
-          <div><strong>{connection.connected ? "Runtime connected" : "Runtime offline"}</strong><small>{connection.api_mode === "lm_studio_native" ? "LM Studio native API" : connection.api_mode === "openai_compatible" ? "OpenAI-compatible API" : "Not connected"}</small></div>
+          <div><strong>{connection.runtime?.ready ? "llama.cpp running" : connection.runtime?.installed ? "llama.cpp ready to load" : "Runtime not installed"}</strong><small>{connection.runtime?.runtime_version ? "Managed by Workspace · " + connection.runtime.runtime_version : "Managed by Workspace"}</small></div>
         </div>
       </aside>
 
@@ -1299,17 +1363,58 @@ export default function App() {
 
         {tab === "lab" ? (
           <div className="lab-page">
-            {!connection.connected && (
-              <div className="notice error">
-                <strong>LM Studio is not reachable.</strong>
-                <span>Start the Model Server in LM Studio, then refresh the workspace.</span>
+            {!connection.runtime?.installed && (
+              <section className="panel runtime-setup-panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">LOCAL INFERENCE ENGINE</div>
+                    <h2>Set up llama.cpp</h2>
+                    <p>Workspace downloads, verifies, installs, starts, and manages its own llama.cpp runtime. No separate model server is required.</p>
+                  </div>
+                  <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
+                    {runtimeBusy ? "Installing…" : "Install runtime"}
+                  </button>
+                </div>
+                {runtimeBusy && <p className="inline-hint">The verified runtime package is being downloaded. Keep Workspace open.</p>}
+              </section>
+            )}
+
+            {connection.runtime?.installed && (
+              <section className="panel model-import-panel">
+                <div className="section-heading">
+                  <div>
+                    <div className="eyebrow">WORKSPACE MODEL STORAGE</div>
+                    <h2>Import a GGUF model</h2>
+                    <p>Choose a local GGUF file. Workspace copies it into its managed model library.</p>
+                  </div>
+                  <label className="button secondary" htmlFor="workspace-model-file">
+                    {modelImportBusy ? "Importing…" : "Choose GGUF file"}
+                  </label>
+                  <input
+                    id="workspace-model-file"
+                    type="file"
+                    accept=".gguf,application/octet-stream"
+                    onChange={importModelFile}
+                    disabled={modelImportBusy}
+                    hidden
+                  />
+                </div>
+                {modelImportBusy && <p className="inline-hint">Importing the selected model into Workspace storage.</p>}
+              </section>
+            )}
+
+            {!connection.connected && connection.runtime?.installed && connection.models.length > 0 && (
+              <div className="notice">
+                <strong>llama.cpp is not running.</strong>
+                <span>Select a model below and choose Load model. Workspace will start its managed inference process.</span>
                 {connection.message && <small>{connection.message}</small>}
               </div>
             )}
-            {connection.connected && !nativeAvailable && (
+
+            {!connection.runtime?.installed && connection.message && (
               <div className="notice">
-                <strong>Basic compatibility mode.</strong>
-                <span>Chat and simple tests work, but model loading, detailed prompt metrics, and native reasoning streams require LM Studio's native API.</span>
+                <strong>Runtime setup required.</strong>
+                <span>{connection.message}</span>
               </div>
             )}
 
@@ -1318,7 +1423,7 @@ export default function App() {
                 <div>
                   <div className="eyebrow">MODEL MANAGEMENT</div>
                   <h2>Local models</h2>
-                  <p>Choose a model from your LM Studio library and load it for testing.</p>
+                  <p>Choose a model stored in Workspace and load it for testing.</p>
                 </div>
                 <div className="model-count">{connection.models.length} found</div>
               </div>
@@ -1370,7 +1475,7 @@ export default function App() {
                   )}
                 </div>
                 <div className="model-actions">
-                  {nativeAvailable && (
+                  {runtimeManagementAvailable && (
                     <div className="load-context">
                       <label htmlFor="load-context">Context length when loading</label>
                       <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
@@ -1378,14 +1483,17 @@ export default function App() {
                     </div>
                   )}
                   {isLoaded ? (
-                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !nativeAvailable}>
+                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !runtimeManagementAvailable}>
                       {modelBusy ? "Working…" : "Unload model"}
                     </button>
                   ) : (
-                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !nativeAvailable}>
+                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !runtimeManagementAvailable}>
                       {modelBusy ? "Loading…" : "Load model"}
                     </button>
                   )}
+                  <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={!currentModel || isLoaded || modelBusy}>
+                    Remove model
+                  </button>
                 </div>
               </div>
               {currentModel?.loaded_instances?.length > 0 && (
@@ -1442,15 +1550,15 @@ export default function App() {
                   </div>
                   <div className="form-field">
                     <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
-                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
+                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
                   </div>
                   <div className="form-field">
                     <label htmlFor="min-p">Min-p <span className="optional">Optional</span></label>
-                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
+                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!runtimeManagementAvailable} />
                   </div>
                   <div className="form-field">
                     <label htmlFor="repeat-penalty">Repeat penalty</label>
-                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!nativeAvailable} required />
+                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!runtimeManagementAvailable} required />
                   </div>
                   <div className="form-field">
                     <label htmlFor="max-output">Maximum output tokens</label>
@@ -1458,16 +1566,16 @@ export default function App() {
                   </div>
                   <div className="form-field">
                     <label htmlFor="reasoning-mode">Reasoning mode</label>
-                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!nativeAvailable}>
+                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!runtimeManagementAvailable}>
                       <option value="auto">Automatic</option>
                       {supportedReasoning.map((option) => (
                         <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
                       ))}
                     </select>
-                    {!nativeAvailable && <small>Requires native LM Studio API.</small>}
+                    <small>Explicit reasoning controls are not exposed by the current llama.cpp profile.</small>
                   </div>
                 </div>
-                {!nativeAvailable && <p className="inline-hint">Top-k, min-p and repeat penalty are only sent through the native LM Studio API.</p>}
+
 
                 <div className="test-actions">
                   <div className="save-test-controls">
@@ -1614,15 +1722,7 @@ export default function App() {
                   {!loadedModels.length && <option value="">No loaded models</option>}
                   {loadedModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select>
-                {connection.api_mode === "lm_studio_native" ? (
-                  <span className="chat-integrations-note">
-                    {connection.integrations?.length
-                      ? connection.integrations.length + " LM Studio MCP integration(s) available"
-                      : "No MCP servers registered in LM Studio"}
-                  </span>
-                ) : (
-                  <span className="chat-integrations-note">MCP integrations require LM Studio's native API.</span>
-                )}
+                <span className="chat-integrations-note">Workspace-managed MCP tools are available when approved.</span>
               </div>
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
