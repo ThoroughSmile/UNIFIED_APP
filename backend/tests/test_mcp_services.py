@@ -242,6 +242,22 @@ class MCPServerValidatorTests(unittest.TestCase):
             })
 
 
+    def test_allowed_tool_names_are_validated_and_normalized(self):
+        record = MCPServerValidator.normalize({
+            "name": "Local MCP",
+            "command": "node",
+            "allowed_tools": ["read_file", "search_files"],
+        })
+        self.assertEqual(record["allowed_tools"], ["read_file", "search_files"])
+
+        for invalid in (None, "read_file", [""], [" padded "], ["duplicate", "duplicate"], [42], ["x" * 161]):
+            with self.subTest(invalid=invalid), self.assertRaises(MCPConfigError):
+                MCPServerValidator.normalize({
+                    "name": "Invalid Policy",
+                    "command": "node",
+                    "allowed_tools": invalid,
+                })
+
     def test_disabled_tool_names_are_validated_and_normalized(self):
         record = MCPServerValidator.normalize({
             "name": "Local MCP",
@@ -357,15 +373,19 @@ class MCPConfigServiceTests(unittest.TestCase):
                 "transport": "stdio",
                 "command": "node",
                 "disabled_tools": ["delete_file"],
+                "allowed_tools": ["read_file"],
             })
 
             self.assertEqual(created["disabled_tools"], ["delete_file"])
+            self.assertEqual(created["allowed_tools"], ["read_file"])
             stored = repository.load()["servers"][0]
             self.assertEqual(stored["disabled_tools"], ["delete_file"])
+            self.assertEqual(stored["allowed_tools"], ["read_file"])
 
             updated = service.update_server(created["id"], {"enabled": False})
             self.assertFalse(updated["enabled"])
             self.assertEqual(updated["disabled_tools"], ["delete_file"])
+            self.assertEqual(updated["allowed_tools"], ["read_file"])
 
     def test_crud_preserves_secrets_on_partial_update_and_redacts_api_records(self):
         with tempfile.TemporaryDirectory() as directory:
