@@ -365,6 +365,15 @@ class MCPServerValidator:
         is_loopback = hostname.casefold() in _LOOPBACK_HOSTS or (
             literal_address is not None and literal_address.is_loopback
         )
+        if literal_address is not None and (
+            literal_address.is_multicast
+            or literal_address.is_link_local
+            or literal_address.is_unspecified
+            or literal_address.is_reserved
+        ):
+            raise MCPConfigError(
+                "This IP address is reserved or special-purpose and cannot be used as an MCP endpoint."
+            )
 
         if parsed.scheme == "http" and not is_loopback:
             raise MCPConfigError(
