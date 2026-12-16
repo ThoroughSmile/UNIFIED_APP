@@ -731,15 +731,51 @@ async def desktop_shutdown(
     return {"status": "shutting_down"}
 
 
+def _runtime_lifecycle_provider_conflict(snapshot: dict[str, Any]) -> bool:
+    """True when the connected provider is not the LM Studio lifecycle target."""
+    return bool(
+        snapshot.get("connected")
+        and snapshot.get("api_mode") != "lm_studio_native"
+    )
+
+
+def _external_runtime_lifecycle_status(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Describe a connected compatible runtime without mislabeling it as LM Studio."""
+    return {
+        "provider": snapshot.get("api_mode") or "external",
+        "mode": "external",
+        "base_url": snapshot.get("base_url") or MODEL_SERVER_URL,
+        "running": True,
+        "control_available": False,
+        "managed_by_workspace": False,
+        "can_start": False,
+        "can_stop": False,
+        "daemon_running": None,
+        "message": (
+            "The connected model server is OpenAI-compatible. "
+            "This lifecycle controller currently manages LM Studio only."
+        ),
+    }
+
+
 @app.get("/api/runtime/lifecycle")
-def runtime_lifecycle() -> dict:
-    """Report the configured local runtime and whether Workspace owns its server."""
+async def runtime_lifecycle() -> dict:
+    """Report runtime ownership without assigning LM Studio controls to another provider."""
+    snapshot = await get_runtime_snapshot()
+    if _runtime_lifecycle_provider_conflict(snapshot):
+        return _external_runtime_lifecycle_status(snapshot)
     return runtime_process_controller.status().as_dict()
 
 
 @app.post("/api/runtime/start")
-def start_runtime() -> dict:
-    """Start the configured local runtime server without touching an existing server."""
+async def start_runtime() -> dict:
+    """Start LM Studio only when another compatible provider is not connected."""
+    snapshot = await get_runtime_snapshot()
+    if _runtime_lifecycle_provider_conflict(snapshot):
+        raise HTTPException(
+            status_code=409,
+            detail="The connected model server is OpenAI-compatible; this lifecycle controller manages LM Studio only.",
+        )
     try:
         return runtime_process_controller.start().as_dict()
     except RuntimeControlError as error:
@@ -747,8 +783,14 @@ def start_runtime() -> dict:
 
 
 @app.post("/api/runtime/stop")
-def stop_runtime() -> dict:
-    """Stop only a runtime server started by this Workspace backend instance."""
+async def stop_runtime() -> dict:
+    """Stop only a Workspace-owned LM Studio server."""
+    snapshot = await get_runtime_snapshot()
+    if _runtime_lifecycle_provider_conflict(snapshot):
+        raise HTTPException(
+            status_code=409,
+            detail="The connected model server is OpenAI-compatible; this lifecycle controller manages LM Studio only.",
+        )
     try:
         return runtime_process_controller.stop().as_dict()
     except RuntimeControlError as error:

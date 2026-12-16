@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -1413,6 +1413,16 @@ class RuntimeLifecycleApiTests(unittest.TestCase):
         self.patcher = patch.object(workspace_module, "runtime_process_controller", self.controller)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
+        self.runtime_snapshot = AsyncMock(return_value={
+            "connected": False,
+            "api_mode": "unavailable",
+            "base_url": "http://127.0.0.1:1234",
+        })
+        self.snapshot_patcher = patch.object(
+            workspace_module, "get_runtime_snapshot", self.runtime_snapshot
+        )
+        self.snapshot_patcher.start()
+        self.addCleanup(self.snapshot_patcher.stop)
 
     def test_lifecycle_endpoint_reports_runtime_ownership(self):
         response = self.client.get("/api/runtime/lifecycle")
@@ -1431,6 +1441,39 @@ class RuntimeLifecycleApiTests(unittest.TestCase):
         self.assertEqual(stopped.status_code, 200)
         self.assertFalse(stopped.json()["running"])
         self.assertEqual(self.calls, ["start", "stop"])
+
+    def test_generic_compatible_runtime_is_not_labeled_or_managed_as_lm_studio(self):
+        self.runtime_snapshot.return_value = {
+            "connected": True,
+            "api_mode": "openai_compatible",
+            "base_url": "http://127.0.0.1:9931",
+        }
+
+        response = self.client.get("/api/runtime/lifecycle")
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["provider"], "openai_compatible")
+        self.assertEqual(payload["base_url"], "http://127.0.0.1:9931")
+        self.assertFalse(payload["control_available"])
+        self.assertFalse(payload["can_start"])
+        self.assertFalse(payload["can_stop"])
+        self.assertEqual(self.calls, [])
+
+    def test_generic_compatible_runtime_blocks_lm_studio_start_and_stop(self):
+        self.runtime_snapshot.return_value = {
+            "connected": True,
+            "api_mode": "openai_compatible",
+            "base_url": "http://127.0.0.1:9931",
+        }
+
+        started = self.client.post("/api/runtime/start")
+        stopped = self.client.post("/api/runtime/stop")
+
+        self.assertEqual(started.status_code, 409)
+        self.assertEqual(stopped.status_code, 409)
+        self.assertIn("OpenAI-compatible", started.json()["detail"])
+        self.assertEqual(self.calls, [])
 
     def test_runtime_control_errors_are_reported_as_conflicts(self):
         class FailedController:
