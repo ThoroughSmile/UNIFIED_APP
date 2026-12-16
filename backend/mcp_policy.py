@@ -36,7 +36,7 @@ class MCPToolPolicy:
                     or not name
                     or name != name.strip()
                     or len(name) > MAX_TOOL_NAME_LENGTH
-                    or any(character in name for character in ("\\x00", "\\r", "\\n"))
+                    or any(character in name for character in ("\x00", "\r", "\n"))
                     or name in names
                 ):
                     raise MCPToolPolicyError(f"MCP {field.replace('_', ' ')} policy is invalid; access is denied.")
@@ -64,7 +64,7 @@ class MCPToolPolicy:
                 and name
                 and name == name.strip()
                 and len(name) <= MAX_TOOL_NAME_LENGTH
-                and not any(character in name for character in ("\\x00", "\\r", "\\n"))
+                and not any(character in name for character in ("\x00", "\r", "\n"))
             ):
                 names.add(name)
         return names
@@ -92,7 +92,7 @@ class MCPToolPolicy:
                 and name
                 and name == name.strip()
                 and len(name) <= MAX_TOOL_NAME_LENGTH
-                and not any(character in name for character in ("\\x00", "\\r", "\\n"))
+                and not any(character in name for character in ("\x00", "\r", "\n"))
                 and name not in disabled
             ):
                 visible.append(dict(tool))
@@ -114,7 +114,7 @@ class MCPToolPolicy:
             or not tool_name
             or tool_name != tool_name.strip()
             or len(tool_name) > MAX_TOOL_NAME_LENGTH
-            or any(character in tool_name for character in ("\\x00", "\\r", "\\n"))
+            or any(character in tool_name for character in ("\x00", "\r", "\n"))
         ):
             raise MCPToolPolicyError("The requested MCP tool name is invalid; tool calls are denied.")
         if tool_name in disabled:
