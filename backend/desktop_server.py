@@ -7,7 +7,7 @@ from app import app
 
 
 if __name__ == "__main__":
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host="127.0.0.1",
         port=8000,
@@ -15,3 +15,6 @@ if __name__ == "__main__":
         log_level=None,
         access_log=False,
     )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()

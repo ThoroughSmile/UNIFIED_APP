@@ -1,6 +1,6 @@
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -19,6 +19,7 @@ use tauri_plugin_shell::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn backend_address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8000))
@@ -26,6 +27,45 @@ fn backend_address() -> SocketAddr {
 
 struct BackendState {
     child: Mutex<Option<CommandChild>>,
+    exited: Arc<AtomicBool>,
+    shutdown_token: String,
+}
+
+fn create_shutdown_token() -> io::Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn request_backend_shutdown(token: &str) -> io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(
+        &backend_address(),
+        Duration::from_secs(2),
+    )?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let request = format!(
+        "POST /api/desktop/shutdown HTTP/1.1\\r\\nHost: 127.0.0.1:8000\\r\\nX-Workspace-Desktop-Token: {token}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+
+    let mut response = [0_u8; 512];
+    let read = stream.read(&mut response)?;
+    let status_line = String::from_utf8_lossy(&response[..read])
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if !status_line.contains(" 200 ") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The desktop backend rejected its graceful shutdown request.",
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_api_port_is_available() -> io::Result<()> {
@@ -82,8 +122,9 @@ fn wait_for_backend(exited: &AtomicBool) -> io::Result<()> {
     ))
 }
 
-fn start_backend(app: &mut tauri::App) -> Result<Arc<AtomicBool>, Box<dyn std::error::Error>> {
+fn start_backend(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     ensure_api_port_is_available()?;
+    let shutdown_token = create_shutdown_token()?;
 
     #[cfg(debug_assertions)]
     let command = {
@@ -112,10 +153,13 @@ fn start_backend(app: &mut tauri::App) -> Result<Arc<AtomicBool>, Box<dyn std::e
     #[cfg(not(debug_assertions))]
     let command = app.shell().sidecar("workspace-backend")?;
 
+    let command = command.env("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", shutdown_token.clone());
     let (mut events, child) = command.set_process_group(true).kill_on_drop(true).spawn()?;
     let exited = Arc::new(AtomicBool::new(false));
     app.manage(BackendState {
         child: Mutex::new(Some(child)),
+        exited: Arc::clone(&exited),
+        shutdown_token,
     });
 
     let monitor_exited = Arc::clone(&exited);
@@ -130,7 +174,7 @@ fn start_backend(app: &mut tauri::App) -> Result<Arc<AtomicBool>, Box<dyn std::e
     });
 
     wait_for_backend(&exited)?;
-    Ok(exited)
+    Ok(())
 }
 
 fn stop_backend(app: &tauri::AppHandle) {
@@ -140,9 +184,23 @@ fn stop_backend(app: &tauri::AppHandle) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    if let Some(child) = child_slot.take() {
-        let _ = child.kill();
+    if child_slot.is_none() {
+        return;
     }
+
+    if request_backend_shutdown(&state.shutdown_token).is_ok() {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while !state.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    if !state.exited.load(Ordering::Acquire) {
+        if let Some(child) = child_slot.as_mut() {
+            let _ = child.kill();
+        }
+    }
+    let _ = child_slot.take();
 }
 
 pub fn run() {
