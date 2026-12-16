@@ -658,31 +658,32 @@ class WorkspaceApiTests(unittest.TestCase):
         downloader.assert_called_once_with(url)
 
     def test_mcp_directory_import_builds_a_server_from_selected_folder(self):
-        definition = {
-            "id": "local-server",
-            "name": "Sample MCP",
-            "transport": "stdio",
-            "enabled": True,
-            "command": "python",
-            "args": ["server.py"],
-            "cwd": self.temp_dir.name,
-        }
-        with (
-            patch("app.discover_mcp_server_directory", return_value=definition) as discover,
-            patch.object(
-                workspace_module.mcp_config_service,
-                "create_server",
-                return_value=definition,
-            ) as create,
-        ):
-            response = self.client.post(
-                "/api/mcp/servers/import-directory",
-                json={"path": self.temp_dir.name},
-            )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["server"]["name"], "Sample MCP")
-        discover.assert_called_once_with(self.temp_dir.name)
-        create.assert_called_once_with(definition)
+        with tempfile.TemporaryDirectory(prefix="workspace-mcp-selected-folder-") as selected_folder:
+            definition = {
+                "id": "local-server",
+                "name": "Sample MCP",
+                "transport": "stdio",
+                "enabled": True,
+                "command": "python",
+                "args": ["server.py"],
+                "cwd": selected_folder,
+            }
+            with (
+                patch("app.discover_mcp_server_directory", return_value=definition) as discover,
+                patch.object(
+                    workspace_module.mcp_config_service,
+                    "create_server",
+                    return_value=definition,
+                ) as create,
+            ):
+                response = self.client.post(
+                    "/api/mcp/servers/import-directory",
+                    json={"path": selected_folder},
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["server"]["name"], "Sample MCP")
+            discover.assert_called_once_with(selected_folder)
+            create.assert_called_once_with(definition)
 
     def test_model_import_endpoint_adds_gguf_to_workspace_library(self):
         model = {
