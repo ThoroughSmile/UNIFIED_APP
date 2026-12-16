@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from mcp_services import MCPConfigError
+from mcp_services import CredentialStoreError, MCPConfigError
 
 
 MAX_RETURNED_TOOLS = 5_000
@@ -188,17 +188,25 @@ class MCPDiscoveryService:
 
         try:
             credentials = self.config_service.get_credentials(server_id)
+        except CredentialStoreError:
+            raise
         except Exception as error:
             # Do not return tool schemas if the credential set is no longer resolvable.
             raise MCPDiscoveryError(
                 "The MCP credentials could not be revalidated after discovery."
             ) from error
 
+        current_server = self._load_server(server_id)
+        for field in ("name", "transport", "enabled", "credential_refs", "disabled_tools"):
+            if current_server.get(field) != server.get(field):
+                raise MCPDiscoveryError(
+                    "The MCP definition or credentials changed during discovery; discard this result and retry."
+                )
         tools = sanitize_discovered_tools(discovery.tools, credentials)
         result: dict[str, Any] = {
             "server": {
                 "id": server_id,
-                "name": str(server.get("name", "")),
+                "name": _redact_text(str(current_server.get("name", "")), _secret_values(credentials)),
                 "transport": transport,
             },
             "protocol_version": discovery.protocol_version,
