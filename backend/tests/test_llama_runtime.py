@@ -35,9 +35,11 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         executable.write_bytes(signature + bytes(64))
         with patch("llama_runtime.shutil.which", return_value=str(executable)):
             detected = self.manager.detect_existing_binary()
+            detected_via_property = self.manager.binary_path
+            runtime_status = self.manager.status()
         self.assertEqual(detected, executable.resolve())
-        self.assertEqual(self.manager.binary_path, executable.resolve())
-        self.assertEqual(self.manager.status()["runtime_source"], "existing")
+        self.assertEqual(detected_via_property, executable.resolve())
+        self.assertEqual(runtime_status["runtime_source"], "existing")
 
     def test_huggingface_blob_url_is_normalized_and_other_hosts_are_rejected(self):
         from llama_runtime import normalize_huggingface_model_url
