@@ -22,6 +22,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from typing import Any, BinaryIO
 
 import httpx
@@ -56,6 +57,34 @@ CHUNK_BYTES = 1024 * 1024
 
 class LlamaRuntimeError(RuntimeError):
     """A managed llama.cpp runtime or model operation failed."""
+
+
+def normalize_huggingface_model_url(value: str, *, require_gguf: bool = True) -> str:
+    """Validate Hugging Face URLs and normalize model-page blob links to direct resolve links."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 4_096:
+        raise LlamaRuntimeError("Enter a valid Hugging Face GGUF file link.")
+    try:
+        parsed = urlsplit(value.strip())
+        host = (parsed.hostname or "").casefold()
+        allowed_host = (
+            host == "huggingface.co" or host.endswith(".huggingface.co")
+            or host == "hf.co" or host.endswith(".hf.co")
+        )
+        if (
+            parsed.scheme.casefold() != "https"
+            or not allowed_host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+            or (require_gguf and not parsed.path.casefold().endswith(".gguf"))
+        ):
+            raise LlamaRuntimeError(
+                "Use a public HTTPS link to a .gguf file hosted on Hugging Face."
+            )
+        path = re.sub(r"/blob/", "/resolve/", parsed.path, count=1, flags=re.IGNORECASE)
+        return urlunsplit(("https", host, path, parsed.query, ""))
+    except ValueError as error:
+        raise LlamaRuntimeError("The Hugging Face model link is invalid.") from error
 
 
 def _platform_key() -> tuple[str, str]:
@@ -291,19 +320,70 @@ class LlamaCppRuntimeManager:
         return value if isinstance(value, dict) else None
 
     @property
-    def binary_path(self) -> Path | None:
+    def managed_binary_path(self) -> Path | None:
         manifest = self.runtime_manifest
         if not manifest or manifest.get("release") != RUNTIME_RELEASE:
             return None
         relative = manifest.get("binary")
         if not isinstance(relative, str):
             return None
-        candidate = (self.runtime_directory / RUNTIME_RELEASE / relative).resolve()
-        if not candidate.is_relative_to((self.runtime_directory / RUNTIME_RELEASE).resolve()):
+        release_root = (self.runtime_directory / RUNTIME_RELEASE).resolve()
+        candidate = (release_root / relative).resolve()
+        if not candidate.is_relative_to(release_root):
             return None
         if candidate.is_file() and candidate.name in {"llama-server", "llama-server.exe"}:
             return candidate
         return None
+
+    def detect_existing_binary(self) -> Path | None:
+        """Find a pre-existing llama-server executable without a manual path setting."""
+        filename = "llama-server.exe" if os.name == "nt" else "llama-server"
+        candidates: list[Path] = []
+        for name in ("llama-server.exe", "llama-server"):
+            located = shutil.which(name)
+            if located:
+                candidates.append(Path(located))
+
+        configured = os.environ.get("LLAMA_SERVER_PATH") or os.environ.get("LLAMA_CPP_DIR")
+        if configured:
+            configured_path = Path(configured).expanduser()
+            candidates.extend((
+                configured_path, configured_path / filename,
+                configured_path / "bin" / filename,
+                configured_path / "build" / "bin" / filename,
+            ))
+
+        roots = [Path.home() / "llama.cpp", Path.home() / ".local" / "bin"]
+        for variable in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            value = os.environ.get(variable)
+            if value:
+                base = Path(value)
+                roots.extend((
+                    base / "llama.cpp", base / "Programs" / "llama.cpp",
+                    base / "llama.cpp" / "bin", base / "Programs" / "llama.cpp" / "bin",
+                ))
+        for root in roots:
+            candidates.extend((
+                root / filename, root / "bin" / filename, root / "build" / "bin" / filename,
+            ))
+
+        seen: set[str] = set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.expanduser().resolve(strict=True)
+                key = os.path.normcase(str(resolved))
+                if key in seen or not resolved.is_file():
+                    continue
+                seen.add(key)
+                _validate_server_binary(resolved)
+                return resolved
+            except (OSError, LlamaRuntimeError, RuntimeError, ValueError):
+                continue
+        return None
+
+    @property
+    def binary_path(self) -> Path | None:
+        return self.managed_binary_path or self.detect_existing_binary()
 
     def install_runtime(self) -> dict[str, Any]:
         """Download, checksum-verify, and atomically install the pinned runtime."""
@@ -460,6 +540,75 @@ class LlamaCppRuntimeManager:
                 temporary.unlink(missing_ok=True)
                 raise LlamaRuntimeError(f"Could not import the model: {error}") from error
             return self._model_entry(destination)
+
+    def download_model(self, url: str) -> dict[str, Any]:
+        """Download a public Hugging Face GGUF into Workspace-owned model storage."""
+        current_url = normalize_huggingface_model_url(url)
+        requested_filename = unquote(PurePosixPath(urlsplit(current_url).path).name)
+        safe_name = self._safe_model_name(requested_filename)
+        temporary: Path | None = None
+        timeout = httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0)
+        try:
+            free_bytes = shutil.disk_usage(self.models_directory).free
+            with self.http_client_factory(timeout=timeout, follow_redirects=False) as client:
+                for _ in range(6):
+                    with client.stream("GET", current_url) as response:
+                        if response.status_code in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise LlamaRuntimeError("The model download redirected without a destination.")
+                            current_url = normalize_huggingface_model_url(
+                                urljoin(current_url, location), require_gguf=False
+                            )
+                            continue
+                        response.raise_for_status()
+                        header_size = response.headers.get("content-length")
+                        if header_size:
+                            try:
+                                declared_size = int(header_size)
+                            except ValueError as error:
+                                raise LlamaRuntimeError("The model download returned an invalid file size.") from error
+                            if declared_size > MAX_MODEL_BYTES or declared_size > free_bytes:
+                                raise LlamaRuntimeError("The model is larger than the available storage space.")
+
+                        destination = self.models_directory / safe_name
+                        if destination.exists():
+                            destination = self.models_directory / (
+                                Path(safe_name).stem + "-" + uuid.uuid4().hex[:8] + ".gguf"
+                            )
+                        temporary = destination.with_name(destination.name + f".{uuid.uuid4().hex}.partial")
+                        total = 0
+                        prefix = bytearray()
+                        with temporary.open("xb") as output:
+                            for chunk in response.iter_bytes(CHUNK_BYTES):
+                                if not chunk:
+                                    continue
+                                if len(prefix) < 4:
+                                    prefix.extend(chunk[: 4 - len(prefix)])
+                                    if len(prefix) == 4 and bytes(prefix) != b"GGUF":
+                                        raise LlamaRuntimeError("The downloaded file is not a valid GGUF model.")
+                                total += len(chunk)
+                                if total > MAX_MODEL_BYTES or total > free_bytes:
+                                    raise LlamaRuntimeError("The model exceeds the available storage limit.")
+                                output.write(chunk)
+                            output.flush()
+                            os.fsync(output.fileno())
+                        if bytes(prefix) != b"GGUF" or total < 32:
+                            raise LlamaRuntimeError("The downloaded file is not a complete GGUF model.")
+                        if os.name != "nt":
+                            temporary.chmod(0o600)
+                        os.replace(temporary, destination)
+                        temporary = None
+                        return self._model_entry(destination)
+                raise LlamaRuntimeError("The model download redirected too many times.")
+        except LlamaRuntimeError:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            raise
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            raise LlamaRuntimeError(f"Could not download the model: {error}") from error
 
     def list_models(self) -> list[dict[str, Any]]:
         models = []
@@ -819,9 +968,11 @@ class LlamaCppRuntimeManager:
                 self._base_url = None
                 self._process_state_cleanup()
             manifest = self.runtime_manifest or {}
+            managed_binary = self.managed_binary_path
             return {
                 "provider": "llama.cpp",
-                "runtime_version": manifest.get("release"),
+                "runtime_version": manifest.get("release") if managed_binary else None,
+                "runtime_source": "workspace" if managed_binary else ("existing" if installed else None),
                 "installed": installed,
                 "running": running,
                 "ready": ready,
