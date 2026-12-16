@@ -40,7 +40,7 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
             server.write_text("pass", encoding="utf-8")
             result = discover_mcp_server_directory(str(root))
             self.assertEqual(result["command"], str(python.resolve()))
-            self.assertEqual(result["args"], [str(server)])
+            self.assertEqual(result["args"], [str(server.resolve())])
 
     def test_rejects_folder_without_recognizable_server_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
