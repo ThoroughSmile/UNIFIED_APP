@@ -62,6 +62,8 @@ class RuntimeCapabilityContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(compatible["native_integrations"])
         self.assertTrue(compatible["normalizes_reasoning_events"])
         self.assertFalse(compatible["normalizes_tool_events"])
+        self.assertTrue(compatible["chat_tool_calling"])
+        self.assertFalse(native["chat_tool_calling"])
         self.assertEqual(
             set(compatible["chat_options"]),
             {"temperature", "top_p", "max_output_tokens", "system_prompt"},
@@ -369,6 +371,96 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].data["message"], "answer")
         self.assertEqual(events[-1].data["reasoning"], "internal")
         self.assertEqual(events[-1].data["tool_calls"][0]["output"], "found")
+
+    async def test_openai_stream_normalizes_fragmented_function_tool_calls(self):
+        async def handler(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["tools"][0]["type"], "function")
+            frames = [
+                {"choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call-123",
+                    "type": "function",
+                    "function": {"name": "mcp_ab", "arguments": "{\\"query\\""},
+                }]}}]},
+                {"choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"name": "cd", "arguments": ":\\"sample\\"}"},
+                }]}, "finish_reason": "tool_calls"}]},
+            ]
+            body = "".join("data: " + json.dumps(frame) + "\\n\\n" for frame in frames)
+            return httpx.Response(200, content=body + "data: [DONE]\\n\\n", headers={"content-type": "text/event-stream"})
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({
+            "model": "qwen-test",
+            "messages": [],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "mcp_abcd",
+                    "description": "Test function",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+            }],
+            "tool_choice": "auto",
+        })]
+
+        calls = [event for event in events if event.kind == "tool_call_requested"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].data, {
+            "id": "call-123",
+            "name": "mcp_abcd",
+            "arguments": {"query": "sample"},
+        })
+        self.assertEqual(events[-1], RuntimeEvent("finished", {"tool_calls_requested": 1}))
+
+    async def test_openai_stream_rejects_malformed_tool_call_arguments(self):
+        async def handler(_request):
+            frame = {"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call-bad",
+                "type": "function",
+                "function": {"name": "mcp_bad", "arguments": "{not json"},
+            }]}}]}
+            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
+
+        rejected = [event for event in events if event.kind == "tool_call_rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0].data["id"], "call-bad")
+        self.assertIn("malformed JSON", rejected[0].data["reason"])
+        self.assertEqual(events[-1].kind, "finished")
+
+    async def test_openai_stream_rejects_oversized_tool_call_arguments(self):
+        async def handler(_request):
+            frame = {"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call-large",
+                "type": "function",
+                "function": {"name": "mcp_large", "arguments": "x" * (64 * 1024 + 1)},
+            }]}}]}
+            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+        adapter = OpenAICompatibleAdapter(
+            "http://runtime.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [event async for event in adapter.stream_chat({"model": "qwen-test", "messages": []})]
+
+        rejected = [event for event in events if event.kind == "tool_call_rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("64 KiB", rejected[0].data["reason"])
 
     async def test_openai_stream_maps_usage_reasoning_and_text_to_common_events(self):
         async def handler(_request):
