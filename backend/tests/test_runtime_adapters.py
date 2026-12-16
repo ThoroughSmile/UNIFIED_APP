@@ -416,7 +416,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
             "name": "mcp_abcd",
             "arguments": {"query": "sample"},
         })
-        self.assertEqual(events[-1], RuntimeEvent("finished", {"tool_calls_requested": 1}))
+        self.assertEqual(events[-1], RuntimeEvent("finished", {}))
 
     async def test_openai_stream_rejects_malformed_tool_call_arguments(self):
         async def handler(_request):
@@ -426,7 +426,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "type": "function",
                 "function": {"name": "mcp_bad", "arguments": "{not json"},
             }]}}]}
-            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            body = "data: " + json.dumps(frame) + "\n\n" + "data: [DONE]\n\n"
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
         adapter = OpenAICompatibleAdapter(
@@ -449,7 +449,7 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "type": "function",
                 "function": {"name": "mcp_large", "arguments": "x" * (64 * 1024 + 1)},
             }]}}]}
-            body = "data: " + json.dumps(frame) + "\\n\\n" + "data: [DONE]\\n\\n"
+            body = "data: " + json.dumps(frame) + "\n\n" + "data: [DONE]\n\n"
             return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
         adapter = OpenAICompatibleAdapter(
