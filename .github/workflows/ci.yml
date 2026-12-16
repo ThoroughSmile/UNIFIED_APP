@@ -30,54 +30,37 @@ jobs:
         run: python -m compileall -q backend
       - name: Run backend tests
         run: python -m unittest discover -s backend/tests -v
-      - name: Verify live llama.cpp adapter
+      - name: Download GGUF smoke-test model (Ubuntu)
         if: runner.os == 'Linux'
-        env:
-          LLAMA_CPP_BASE_URL: http://127.0.0.1:9931
         run: |
           set -euo pipefail
-          model_dir="$RUNNER_TEMP/llama-cpp-model"
+          model_dir="$RUNNER_TEMP/workspace-managed-model"
           mkdir -p "$model_dir"
           model_file="$model_dir/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-
           curl --fail --location --retry 3 --retry-delay 2 \
             "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/6dd44a1/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
             --output "$model_file"
           echo "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  $model_file" | sha256sum --check
-
-          image="ghcr.io/ggml-org/llama.cpp:server-b13258@sha256:7b242620b123cbc1e23550cef5479533e33e11b23dd48eeda4c2af892f1f6ddc"
-          docker pull "$image"
-          docker run --detach --name workspace-llama-cpp \
-            --publish 9931:9931 \
-            --volume "$model_dir:/models:ro" \
-            "$image" \
-            --model /models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
-            --ctx-size 2048 \
-            --gpu-layers 0 \
-            --host 0.0.0.0 \
-            --port 9931
-
-          ready=0
-          for attempt in $(seq 1 90); do
-            if curl --silent --fail http://127.0.0.1:9931/v1/models >/dev/null; then
-              ready=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$ready" -ne 1 ]; then
-            docker logs workspace-llama-cpp
-            echo "llama.cpp did not become ready."
-            exit 1
-          fi
-
-          PYTHONPATH=backend python backend/smoke_test_llama_cpp.py
-      - name: Show llama.cpp logs after a failed live test
-        if: failure() && runner.os == 'Linux'
-        run: docker logs workspace-llama-cpp || true
-      - name: Remove llama.cpp test container
-        if: always() && runner.os == 'Linux'
-        run: docker rm --force workspace-llama-cpp || true
+          echo "WORKSPACE_TEST_MODEL_PATH=$model_file" >> "$GITHUB_ENV"
+          echo "WORKSPACE_TEST_DATA_DIR=$RUNNER_TEMP/workspace-managed-runtime" >> "$GITHUB_ENV"
+      - name: Download GGUF smoke-test model (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $modelDirectory = Join-Path $env:RUNNER_TEMP "workspace-managed-model"
+          New-Item -ItemType Directory -Force -Path $modelDirectory | Out-Null
+          $modelFile = Join-Path $modelDirectory "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          $modelUrl = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/6dd44a1/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          Invoke-WebRequest -Uri $modelUrl -OutFile $modelFile
+          $actualHash = (Get-FileHash -Path $modelFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+          if ($actualHash -ne $expectedHash) {
+            throw "The GGUF smoke-test model checksum did not match the pinned file."
+          }
+          "WORKSPACE_TEST_MODEL_PATH=$modelFile" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WORKSPACE_TEST_DATA_DIR=$(Join-Path $env:RUNNER_TEMP 'workspace-managed-runtime')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Verify Workspace-managed llama.cpp install, import, launch, chat and shutdown
+        run: python backend/smoke_test_llama_cpp.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --no-audit --no-fund
