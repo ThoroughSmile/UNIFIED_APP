@@ -516,6 +516,7 @@ class WorkspaceApiTests(unittest.TestCase):
             return {
                 "connected": True,
                 "api_mode": "openai_compatible",
+                "base_url": "http://127.0.0.1:9931",
                 "models": [{
                     "id": "test/model",
                     "name": "Cancellation test model",
