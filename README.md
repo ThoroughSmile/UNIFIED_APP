@@ -1,97 +1,93 @@
-# Local AI Workspace
+# AI Workspace
 
-A local-first AI workspace for model research and everyday use. The Model Lab is the primary development focus: it makes model tests repeatable, records the conditions and performance of each run, and lets you compare results. Chat remains available separately.
+AI Workspace is a local-first desktop application for chatting with your own models and connecting MCP tools. The main areas are **Chat**, **MCP**, and **Settings**.
 
-## Current milestone
+## Chat
 
-### Model Lab
-- Discover downloaded models through LM Studio's native model library API.
-- See model family, architecture, parameter count, quantization, size, context limit, capabilities, and loaded state when supplied by the runtime.
-- Load and unload models from the workspace instead of switching back to LM Studio for routine model management.
-- Load models with a chosen context length.
-- Use a small built-in prompt suite for speed, instruction following, reasoning, coding, and summarization checks.
-- Create, edit, and delete custom test prompts with optional system prompts; built-in prompts remain read-only.
-- Control temperature, top-p, top-k, min-p, repeat penalty, maximum output tokens, and supported reasoning mode for each run.
-- See prompt-processing progress, model reasoning separately from the final answer, and performance metrics.
-- Record model load time and whole-computer RAM before/after loading when a model is loaded from the workspace.
-- Track whole-computer RAM and CPU during each test, including starting RAM, peak RAM, RAM increase, and average/peak CPU. These figures include other running applications and are not model-process-only measurements.
-- Save each run with its exact prompt, generation settings, model metadata, response, reasoning, and metrics.
-- Stopping a streamed test preserves the partial response and captured metrics in history with a `cancelled` status.
-- Add a manual quality rating and notes.
-- Compare up to four saved runs side by side.
+Chat uses a model loaded from Settings. Conversations are stored locally and are restored when Workspace is reopened. Messages can be copied, and conversations can be searched, renamed, exported, and removed.
 
-The starter prompts are practical comparison probes, not a standardized benchmark or an objective quality score. For a fair comparison, use the same prompt and generation settings for each model and run models one at a time.
+## Settings
 
-### Chat and workspace
-- Prefer LM Studio's native stateful chat API, while retaining OpenAI-compatible chat as a fallback for other compatible runtimes.
-- Save conversations in a local SQLite database and automatically reopen the most recently updated conversation at startup. Native response IDs are stored per conversation and model; the local transcript rebuilds context when the model changes or the runtime loses its stored thread.
-- Search conversation titles and message text, rename or delete conversations, and export complete conversation transcripts as JSON. Deleting a conversation also removes its stored messages.
-- Preserve model reasoning separately from the final answer.
-- Use MCP servers already registered in LM Studio, and show tool activity, arguments, results, and failures separately from the assistant's response.
-- Record native token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
-- Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection in the composer.
+Settings keeps setup and model management in one place.
 
-## Runtime support
+### AI engine
 
-LM Studio is the initial runtime.
+Workspace automatically looks for an existing llama.cpp server executable in PATH and common installation locations. When it finds one, it uses that installation. If no compatible installation is found, **Set up engine** downloads and verifies the supported Windows x64 CPU build into Workspace's own data directory.
 
-The backend is bound to loopback and validates request Host and browser Origin headers. Only the local Workspace UI/backend ports are accepted; this provides an additional defense against DNS rebinding to the unauthenticated local API.
+The engine starts when a model is loaded. It does not need to be started separately.
 
-The app prefers LM Studio's native REST API (/api/v1/*). This is required for the full Model Lab experience, including the local model library, load/unload controls, detailed prompt-processing events, native reasoning stream, and richer metrics. LM Studio's native v1 API is documented for LM Studio 0.4.0 and newer.
+### Models
 
-When the native API is unavailable, the app falls back to the OpenAI-compatible API. In fallback mode, chatting and basic prompt tests remain available for already-loaded models, but stateful native threads, LM Studio MCP integrations, native prompt-processing events, and some measurements are unavailable.
+Models can be added in either of two ways:
 
-The runtime connection is separated from the workspace so another inference engine can be added later without rebuilding the product around LM Studio.
+- **Import from computer** copies a local GGUF file into Workspace's model storage. The original file is left untouched.
+- **Download** accepts a direct public Hugging Face GGUF file link. Paste the link to the individual .gguf file, not the model's general landing page. Workspace downloads it into its model storage and checks the GGUF file header.
 
-## Run it on Windows
+A model can be selected and loaded from Settings. Only one model is loaded at a time. Unload it before switching to another model. Models can be removed from Workspace when they are not loaded.
 
-Requirements:
-- Windows 10 or later
-- Python 3.11 or newer
-- Node.js 22.12 or newer
-- LM Studio with its local Model Server enabled
+## MCP
 
-1. Start the Model Server in LM Studio.
-2. Update this repository to the latest main branch.
-3. Run setup.bat to install or update dependencies, then run start.bat. Re-running setup.bat is safe when the requirements change.
-4. Open http://127.0.0.1:5173 if it does not open automatically.
-5. In Model Lab, select a downloaded model. Use Load model if it is not already loaded.
-6. Choose a prompt, confirm the generation settings, and run the test.
-7. Repeat the same test with another model. Select the saved runs in Test History to compare answers and metrics.
+Select **Add server** and choose the folder that contains a local MCP server. Workspace looks for a supported Python or Node.js project and prepares the launch details from the files in that folder. The folder name is used as the server name; users do not enter command lines, transport settings, or environment variables.
 
-The default model load context is 10,240 tokens. It can be changed before loading a model. Loading a large model can take time and may exceed available system memory; only load one model at a time when comparing models on memory-limited hardware.
+Python server folders should contain a recognizable entry file such as mcp_server.py, server.py, or main.py. A local .venv is used when present. Node.js server folders should contain a package.json with a start script or a recognizable entry point. Required language runtimes and project dependencies must be available on the computer.
+
+After adding a server, Workspace starts it and discovers its tools. The user can allow or disable individual tools for chat. Removing a server removes its Workspace entry; it does not delete the selected project folder.
+
+UNIFIED_MCP and UNIFIED_MCP_MANAGER remain separate projects. Workspace manages connections to MCP servers without absorbing either repository.
+
+## Local runtime architecture
+
+Workspace manages the local inference lifecycle:
+
+1. It detects an existing llama-server executable or downloads the supported runtime if none is found.
+2. It stores imported/downloaded GGUF models in its own per-user model directory.
+3. When a model is loaded, it launches its own local inference process bound to loopback and verifies that the process is ready for that model.
+4. Chat sends requests through the Workspace backend to that process.
+5. Workspace tracks and shuts down only the inference process it owns.
+
+LM Studio and an externally launched model server are not required.
 
 ## Local data
 
-Workspace data is stored under data/:
-- workspace.sqlite3 contains saved conversations, test prompts, test results, ratings, and notes.
-- The data/ directory and SQLite database files are excluded from Git.
+Workspace stores its database, model files, runtime, configuration, and logs in the per-user application data directory:
 
-Existing conversation databases are migrated automatically when the backend starts. Existing conversation history is retained. The configured SQLite database directory must be a real directory, and the database plus its SQLite sidecar paths (`-wal`, `-shm`, and `-journal`) must be regular files; symbolic links at those paths are rejected rather than followed. On POSIX, the default Workspace data directory is restricted to mode `0700`, and the database and sidecar files are set to `0600`; Windows uses the inherited ACLs of the current account.
+- Windows: %LOCALAPPDATA%\Local AI Workspace
+- macOS: ~/Library/Application Support/Local AI Workspace
+- Linux: $XDG_DATA_HOME/local-ai-workspace, or ~/.local/share/local-ai-workspace when XDG_DATA_HOME is unset or not absolute.
 
-## Configuration
+The current local runtime package supports Windows x64 CPU and Ubuntu/Linux x64 CPU. The current build is CPU-only; Vulkan/CUDA detection and GPU offload are not included. macOS runtime acquisition and macOS/Linux desktop packaging are not part of this milestone.
 
-The backend defaults to http://127.0.0.1:1234. Optional environment variables:
-- MODEL_SERVER_BASE_URL — base URL for the local model server.
-- MODEL_SERVER_API_KEY — optional API key for servers requiring authentication.
-- WORKSPACE_DB_PATH — optional alternate location for the SQLite database.
-- LMSTUDIO_MCP_CONFIG_PATH — optional alternate path to LM Studio's `.lmstudio/mcp.json` file. By default, Workspace reads the standard file in the current user's home folder and enables the MCP integrations listed there.
+The Windows installer includes the Workspace desktop app and backend. It does not bundle llama.cpp or model weights. Workspace detects or obtains the runtime after installation, and the user imports or downloads models.
+
+## Run from source on Windows
+
+Requirements:
+
+- Windows 10 or later.
+- Python 3.11 or newer.
+- Node.js 22.12 or newer.
+
+1. Run setup.bat to install or update development dependencies.
+2. Run start.bat.
+3. Open http://127.0.0.1:5173 if it does not open automatically.
+4. Open Settings to confirm engine detection, add a GGUF model, and load it.
+5. Use Chat.
+
+For the installed desktop app, use the native folder picker to add local MCP server projects.
 
 ## Development and verification
 
-- backend/ — FastAPI service, runtime adapter, SQLite storage, and backend tests.
-- frontend/ — React/Vite interface.
-- setup.bat — first-time dependency installation.
-- start.bat — launches backend and frontend.
-- .github/workflows/ci.yml — backend tests and frontend production build on GitHub Actions.
+- backend/ — FastAPI service, llama.cpp runtime/model management, MCP folder discovery and process management, SQLite persistence, and tests.
+- frontend/ — React/Vite interface and Tauri 2 desktop host.
+- setup.bat — development dependency setup.
+- start.bat — launches the backend and frontend for development.
+- .github/workflows/ci.yml — Windows and Ubuntu backend/frontend validation, managed-runtime integration tests, and Windows installer/sidecar smoke tests.
 
-Run backend tests from the repository root with:
+Backend tests from the repository root:
 
     backend\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
 
-Build the frontend from the frontend/ directory with:
+Frontend production build from frontend/:
 
     npm install
     npm run build
-
-This remains an early development milestone. The Model Lab currently tests text-generation LLMs; dedicated embedding and multimodal image-input test workflows are not implemented yet. Persistent memory, project workspaces, MCP permission management, multi-model orchestration, and ongoing hardware dashboards are also still planned.

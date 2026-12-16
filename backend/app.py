@@ -1,30 +1,92 @@
 import asyncio
+import hmac
 import json
 import os
 import sqlite3
+import threading
 import stat
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
 import psutil
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from runtime_adapters import (
+    RuntimeCapabilities,
+    RuntimeEvent,
+    RuntimeStreamError,
+    UNAVAILABLE_RUNTIME_CAPABILITIES,
+    create_runtime_adapter,
+)
+from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
+from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
+
+from mcp_services import (
+    CredentialStoreError,
+    MCPConfigConflictError,
+    MCPConfigError,
+    MCPConfigRepository,
+    MCPConfigService,
+)
+
+from mcp_discovery import (
+    MCPDiscoveryDisabledError,
+    MCPDiscoveryError,
+    MCPDiscoveryNotFoundError,
+    MCPDiscoveryService,
+)
+from mcp_http import MCPHTTPProbe, MCPHTTPProbeError
+from mcp_processes import MCPProcessSupervisor
+from mcp_stdio import (
+    MCPStdioProbe,
+    MCPStdioProbeError,
+    MCPStdioServerDisabledError,
+    MCPStdioServerNotFoundError,
+    MCPStdioTransportError,
+)
+from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
+from mcp_policy import MCPToolPolicyError
+from mcp_orchestration import (
+    MCPToolCatalog,
+    MCPToolOrchestrationError,
+    MCPToolOrchestrator,
+)
+from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
+
 APP_NAME = "Local AI Workspace API"
-MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
-MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
-LMSTUDIO_MCP_CONFIG_PATH = Path(
-    os.getenv("LMSTUDIO_MCP_CONFIG_PATH", str(Path.home() / ".lmstudio" / "mcp.json"))
+DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
+DEFAULT_DATA_DIR = resolve_workspace_data_directory()
+llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
+LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+MCP_CONFIG_PATH = Path(
+    os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
 ).expanduser()
-DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
+mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
+mcp_process_supervisor = MCPProcessSupervisor()
+mcp_stdio_probe = MCPStdioProbe(mcp_config_service, mcp_process_supervisor)
+mcp_connection_registry = MCPConnectionRegistry(mcp_config_service, mcp_stdio_probe)
+mcp_discovery_service = MCPDiscoveryService(
+    mcp_config_service,
+    mcp_stdio_probe,
+    MCPHTTPProbe(mcp_config_service),
+)
+mcp_tool_orchestrator = MCPToolOrchestrator(
+    mcp_config_service,
+    mcp_connection_registry,
+    mcp_discovery_service,
+)
+DATABASE_PATH = Path(
+    os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
+).expanduser()
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
 app = FastAPI(title=APP_NAME, version="0.3.0")
@@ -33,6 +95,14 @@ app = FastAPI(title=APP_NAME, version="0.3.0")
 LOCAL_API_HOSTS = {"127.0.0.1", "localhost", "::1"}
 LOCAL_API_PORT = 8000
 LOCAL_FRONTEND_PORT = 5173
+TAURI_APP_ORIGINS = {"tauri://localhost", "http://tauri.localhost"}
+WORKSPACE_CORS_ORIGINS = sorted(
+    TAURI_APP_ORIGINS
+    | {
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    }
+)
 
 
 def is_allowed_local_request(host_header: str | None, origin: str | None = None) -> bool:
@@ -51,6 +121,8 @@ def is_allowed_local_request(host_header: str | None, origin: str | None = None)
             return False
         if not origin:
             return True
+        if origin in TAURI_APP_ORIGINS:
+            return True
         parsed_origin = urlsplit(origin)
         return (
             parsed_origin.scheme == "http"
@@ -65,6 +137,13 @@ def is_allowed_local_request(host_header: str | None, origin: str | None = None)
     except ValueError:
         return False
 
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=WORKSPACE_CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.middleware("http")
 async def enforce_loopback_request_origin(request, call_next):
@@ -284,91 +363,29 @@ def initialize_database() -> None:
 
 @app.on_event("startup")
 def on_startup() -> None:
+    migrate_legacy_workspace_data(
+        LEGACY_DATA_DIR,
+        DEFAULT_DATA_DIR,
+        migrate_database=not bool(os.getenv("WORKSPACE_DB_PATH")),
+        migrate_mcp_config=not bool(os.getenv("WORKSPACE_MCP_CONFIG_PATH")),
+    )
     initialize_database()
 
 
-def model_server_headers() -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    if MODEL_SERVER_API_KEY:
-        headers["Authorization"] = f"Bearer {MODEL_SERVER_API_KEY}"
-    return headers
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    try:
+        llama_runtime_manager.shutdown()
+    finally:
+        try:
+            mcp_connection_registry.disconnect_all()
+        finally:
+            # Also reap any child not retained by the connection registry after an error.
+            mcp_process_supervisor.stop_all()
 
 
 def make_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-
-def list_lmstudio_integrations() -> list[str]:
-    """Return configured LM Studio MCP plugin IDs, without exposing credentials."""
-    try:
-        config = json.loads(LMSTUDIO_MCP_CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    servers = config.get("mcpServers", {}) if isinstance(config, dict) else {}
-    if not isinstance(servers, dict):
-        return []
-    integrations = []
-    for label, definition in servers.items():
-        if not isinstance(definition, dict) or definition.get("enabled") is False:
-            continue
-        key = str(label).strip()
-        if key:
-            integrations.append(key if key.startswith("mcp/") else f"mcp/{key}")
-    return integrations
-
-
-def get_native_chat_state(conversation_id: str | None) -> dict:
-    if not conversation_id:
-        return {"response_id": None, "model_id": None, "message_count": 0}
-    with db_connection() as connection:
-        row = connection.execute(
-            "SELECT native_response_id, native_model_id, native_message_count FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    return {
-        "response_id": row["native_response_id"],
-        "model_id": row["native_model_id"],
-        "message_count": int(row["native_message_count"] or 0),
-    }
-
-
-def save_native_chat_state(
-    conversation_id: str | None, response_id: str, model_id: str, message_count: int
-) -> None:
-    if not conversation_id or not response_id:
-        return
-    with db_connection() as connection:
-        result = connection.execute(
-            """
-            UPDATE conversations
-            SET native_response_id = ?, native_model_id = ?, native_message_count = ?
-            WHERE id = ?
-            """,
-            (response_id, model_id, message_count, conversation_id),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-
-
-def format_native_chat_input(messages: list, start_index: int = 0) -> str:
-    """Convert role-tagged history into native API text when a thread must be rebuilt."""
-    pending = messages[max(0, start_index):]
-    if not pending:
-        pending = messages[-1:]
-    if len(pending) == 1 and pending[0].role == "user":
-        return pending[0].content
-    return "\n\n".join(
-        f"{message.role.capitalize()}:\n{message.content}" for message in pending
-    )
-
-
-def is_stale_native_response_error(status_code: int, detail: str) -> bool:
-    lowered = detail.casefold()
-    return status_code in {400, 404} and "previous_response_id" in lowered and any(
-        marker in lowered for marker in ("not found", "not exist", "invalid", "unknown")
-    )
 
 
 def start_resource_tracking() -> dict:
@@ -426,112 +443,48 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Prefer LM Studio's native model inventory; fall back to OpenAI-compatible listing."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/api/v1/models",
-                headers=model_server_headers(),
-            )
-            if response.is_success:
-                payload = response.json()
-                raw_models = payload.get("models") or payload.get("data") or []
-                models = []
-                for item in raw_models:
-                    if not isinstance(item, dict):
-                        continue
-                    key = item.get("key") or item.get("id")
-                    if not key:
-                        continue
-                    loaded = item.get("loaded_instances") or []
-                    quantization = item.get("quantization") or {}
-                    capabilities = item.get("capabilities") or {}
-                    reasoning = item.get("reasoning") or {}
-                    models.append({
-                        "id": key,
-                        "key": key,
-                        "name": item.get("display_name") or key,
-                        "publisher": item.get("publisher"),
-                        "type": item.get("type", "llm"),
-                        "architecture": item.get("architecture"),
-                        "quantization": quantization if isinstance(quantization, dict) else quantization,
-                        "parameters": item.get("params_string"),
-                        "size_bytes": item.get("size_bytes"),
-                        "max_context_length": item.get("max_context_length"),
-                        "format": item.get("format"),
-                        "capabilities": capabilities,
-                        "reasoning": reasoning,
-                        "loaded_instances": loaded,
-                        "is_loaded": len(loaded) > 0,
-                    })
-                return {
-                    "connected": True,
-                    "api_mode": "lm_studio_native",
-                    "base_url": MODEL_SERVER_URL,
-                    "models": models,
-                    "integrations": list_lmstudio_integrations(),
-                    "message": None,
-                }
-        except (httpx.HTTPError, ValueError):
-            pass
-
-        try:
-            response = await client.get(
-                f"{MODEL_SERVER_URL}/v1/models",
-                headers=model_server_headers(),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            models = [
-                {
-                    "id": item["id"],
-                    "key": item["id"],
-                    "name": item["id"],
-                    "type": "llm",
-                    "is_loaded": True,
-                    "loaded_instances": [{"id": item["id"], "config": {}}],
-                    "capabilities": {},
-                    "reasoning": {},
-                }
-                for item in payload.get("data", [])
-                if isinstance(item, dict) and item.get("id")
-            ]
-            return {
-                "connected": True,
-                "api_mode": "openai_compatible",
-                "base_url": MODEL_SERVER_URL,
-                "models": models,
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": None,
-            }
-        except (httpx.HTTPError, ValueError) as error:
-            return {
-                "connected": False,
-                "api_mode": "unavailable",
-                "base_url": MODEL_SERVER_URL,
-                "models": [],
-                "integrations": [],
-                "system_memory": system_memory_snapshot(),
-                "message": str(error) or "The model server did not return a readable model list.",
-            }
-
-
-async def native_api_request(method: str, endpoint: str, payload: dict | None = None) -> dict:
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        response = await client.request(
-            method,
-            f"{MODEL_SERVER_URL}{endpoint}",
-            headers=model_server_headers(),
-            json=payload if payload is not None else None,
-        )
-        if response.is_error:
-            detail = response.text.strip()
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=detail or f"LM Studio returned HTTP {response.status_code}.",
-            )
-        return response.json() if response.content else {}
+    """Return Workspace-owned llama.cpp state and its GGUF model inventory."""
+    runtime = llama_runtime_manager.status()
+    models = llama_runtime_manager.list_models()
+    connected = bool(runtime.get("ready"))
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        model_load=bool(runtime.get("installed")),
+        model_unload=bool(runtime.get("installed")),
+        normalizes_reasoning_events=True,
+        chat_tool_calling=True,
+        chat_options=frozenset({
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty",
+            "max_output_tokens",
+            "system_prompt",
+        }),
+        model_load_options=frozenset({"context_length", "threads"}),
+    )
+    if not runtime.get("installed"):
+        message = "The AI engine needs setup."
+    elif not models:
+        message = "Add a model to get started."
+    elif not connected:
+        message = "Choose a model and load it to start chatting."
+    else:
+        message = None
+    return {
+        "connected": connected,
+        "api_mode": "openai_compatible" if connected else "unavailable",
+        "supports_model_management": bool(runtime.get("installed")),
+        "runtime_capabilities": capabilities.as_dict(),
+        "base_url": runtime.get("base_url"),
+        "models": models,
+        "integrations": [],
+        "system_memory": system_memory_snapshot(),
+        "runtime": runtime,
+        "message": runtime.get("message") or message,
+    }
 
 
 def decode_json(value, fallback):
@@ -608,13 +561,37 @@ class LabRunRequest(BaseModel):
 class ModelLoadRequest(BaseModel):
     model: str = Field(min_length=1)
     context_length: int | None = Field(default=None, ge=256, le=1048576)
-    eval_batch_size: int | None = Field(default=None, ge=1, le=8192)
-    flash_attention: bool | None = None
-    offload_kv_cache_to_gpu: bool | None = None
+
+
+class ModelDownloadRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4096)
+
+
+class MCPDirectoryImportRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
 
 
 class ModelUnloadRequest(BaseModel):
     instance_id: str = Field(min_length=1)
+
+
+def unsupported_lab_settings(
+    request: LabRunRequest,
+    runtime_capabilities: dict[str, Any],
+) -> list[str]:
+    """Identify non-default Model Lab options absent from the adapter contract."""
+    supported_options = set(runtime_capabilities.get("chat_options", []))
+    return [
+        name
+        for name, is_requested in (
+            ("top_k", request.top_k is not None),
+            ("min_p", request.min_p is not None),
+            ("repeat_penalty", request.repeat_penalty != 1.0),
+            ("reasoning", request.reasoning != "auto"),
+            ("context_length", request.context_length is not None),
+        )
+        if is_requested and name not in supported_options
+    ]
 
 
 class LabFeedbackRequest(BaseModel):
@@ -622,9 +599,69 @@ class LabFeedbackRequest(BaseModel):
     notes: str = Field(default="", max_length=4000)
 
 
+class MCPToolPermissionRequest(BaseModel):
+    enabled: bool
+
+
+class MCPToolCallRequest(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "application": APP_NAME}
+
+
+@app.post("/api/desktop/shutdown")
+async def desktop_shutdown(
+    request: Request,
+    x_workspace_desktop_token: str | None = Header(default=None),
+) -> dict[str, str]:
+    """Gracefully stop the packaged backend after an authenticated local host request."""
+    expected_token = DESKTOP_SHUTDOWN_TOKEN
+    if not expected_token:
+        raise HTTPException(status_code=404, detail="Desktop shutdown is not enabled.")
+    if (
+        not x_workspace_desktop_token
+        or not x_workspace_desktop_token.isascii()
+        or not hmac.compare_digest(x_workspace_desktop_token, expected_token)
+    ):
+        raise HTTPException(status_code=403, detail="The desktop shutdown token is invalid.")
+
+    server = getattr(request.app.state, "uvicorn_server", None)
+    if server is None:
+        raise HTTPException(status_code=503, detail="The desktop backend host is not available.")
+    server.should_exit = True
+    return {"status": "shutting_down"}
+
+
+@app.get("/api/runtime/lifecycle")
+async def runtime_lifecycle() -> dict:
+    return llama_runtime_manager.status()
+
+
+@app.post("/api/runtime/install")
+async def install_runtime() -> dict:
+    try:
+        return await asyncio.to_thread(llama_runtime_manager.install_runtime)
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/runtime/start")
+async def start_runtime() -> dict:
+    status = llama_runtime_manager.status()
+    if not status.get("installed"):
+        raise HTTPException(status_code=409, detail="Set up the AI engine in Settings before loading a model.")
+    raise HTTPException(status_code=409, detail="Choose a model in Settings and select Load to start chatting.")
+
+
+@app.post("/api/runtime/stop")
+async def stop_runtime() -> dict:
+    try:
+        return await asyncio.to_thread(llama_runtime_manager.stop)
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/api/status")
@@ -637,23 +674,50 @@ async def list_models() -> dict:
     return await get_runtime_snapshot()
 
 
+@app.post("/api/models/import")
+async def import_model(file: UploadFile = File(...)) -> dict:
+    filename = file.filename or ""
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.import_model, file.file, filename)
+        return {"success": True, "model": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        await file.close()
+
+
+@app.post("/api/models/download")
+async def download_model(request: ModelDownloadRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.download_model, request.url)
+        return {"success": True, "model": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.delete("/api/models/{model_id}")
+async def delete_model(model_id: str) -> dict:
+    try:
+        await asyncio.to_thread(llama_runtime_manager.remove_model, model_id)
+        return {"success": True, "model_id": model_id}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
-    snapshot = await get_runtime_snapshot()
-    if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
-    if snapshot["api_mode"] != "lm_studio_native":
-        raise HTTPException(
-            status_code=501,
-            detail="Model loading requires LM Studio's native API. The compatible chat API can still be used for loaded models.",
-        )
-    payload = {"model": request.model, "echo_load_config": True}
-    for key in ("context_length", "eval_batch_size", "flash_attention", "offload_kv_cache_to_gpu"):
-        value = getattr(request, key)
-        if value is not None:
-            payload[key] = value
+    runtime = llama_runtime_manager.status()
+    if not runtime.get("installed"):
+        raise HTTPException(status_code=409, detail="Install llama.cpp before loading a model.")
     memory_before = psutil.virtual_memory()
-    result = await native_api_request("POST", "/api/v1/models/load", payload)
+    try:
+        result = await asyncio.to_thread(
+            llama_runtime_manager.start_model,
+            request.model,
+            context_length=request.context_length or 10_240,
+        )
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     memory_after = psutil.virtual_memory()
     gb = 1024 ** 3
     resource_metrics = {
@@ -667,13 +731,15 @@ async def load_model(request: ModelLoadRequest) -> dict:
 
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
-    snapshot = await get_runtime_snapshot()
-    if snapshot["api_mode"] != "lm_studio_native":
-        raise HTTPException(status_code=501, detail="Model unloading requires LM Studio's native API.")
-    result = await native_api_request(
-        "POST", "/api/v1/models/unload", {"instance_id": request.instance_id}
-    )
-    return {"success": True, "result": result}
+    runtime = llama_runtime_manager.status()
+    active_model = runtime.get("active_model")
+    if not runtime.get("running") or request.instance_id != active_model:
+        raise HTTPException(status_code=409, detail="The requested model is not currently loaded by Workspace.")
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.stop)
+        return {"success": True, "result": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/api/conversations")
@@ -939,7 +1005,7 @@ def store_lab_run(request: LabRunRequest, model_name: str, response_text: str,
 async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
+        raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
     model_info = next((item for item in snapshot["models"] if item["id"] == request.model), None)
     if model_info is None:
         raise HTTPException(status_code=404, detail="That model is not available in the connected runtime.")
@@ -950,6 +1016,11 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         )
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
+    runtime_adapter = create_runtime_adapter(
+        "openai_compatible",
+        snapshot["base_url"],
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         started_at = perf_counter()
@@ -965,18 +1036,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         loaded_instances = model_info.get("loaded_instances") or []
         loaded_config = loaded_instances[0].get("config", {}) if loaded_instances else {}
         model_reasoning = model_info.get("reasoning") or {}
-        unsupported_settings = []
-        if snapshot["api_mode"] == "openai_compatible":
-            if request.top_k is not None:
-                unsupported_settings.append("top_k")
-            if request.min_p is not None:
-                unsupported_settings.append("min_p")
-            if request.repeat_penalty != 1.0:
-                unsupported_settings.append("repeat_penalty")
-            if request.reasoning != "auto":
-                unsupported_settings.append("reasoning")
-            if request.context_length is not None:
-                unsupported_settings.append("context_length")
+        runtime_capabilities = snapshot.get("runtime_capabilities", {})
+        unsupported_settings = unsupported_lab_settings(request, runtime_capabilities)
 
         settings = {
             "runtime_api": snapshot["api_mode"],
@@ -1000,173 +1061,74 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
 
         cancelled = False
         try:
-            if snapshot["api_mode"] == "lm_studio_native":
-                body = {
-                    "model": request.model,
-                    "input": request.prompt,
-                    "stream": True,
-                    "store": False,
-                    "temperature": request.temperature,
-                    "top_p": request.top_p,
-                    "repeat_penalty": request.repeat_penalty,
-                    "max_output_tokens": request.max_output_tokens,
-                }
-                if request.top_k is not None:
-                    body["top_k"] = request.top_k
-                if request.min_p is not None:
-                    body["min_p"] = request.min_p
-                if request.system_prompt.strip():
-                    body["system_prompt"] = request.system_prompt
-                if request.reasoning != "auto":
-                    body["reasoning"] = request.reasoning
-                if request.context_length is not None:
-                    body["context_length"] = request.context_length
+            body = {
+                "model": request.model,
+                "messages": (
+                    ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
+                    + [{"role": "user", "content": request.prompt}]
+                ),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": request.temperature,
+                "top_p": request.top_p,
+                "max_tokens": request.max_output_tokens,
+                "repeat_penalty": request.repeat_penalty,
+            }
+            if request.top_k is not None:
+                body["top_k"] = request.top_k
+            if request.min_p is not None:
+                body["min_p"] = request.min_p
 
-                try:
-                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                        async with client.stream(
-                            "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                            headers=model_server_headers(), json=body,
-                        ) as response:
-                            if response.is_error:
-                                detail = (await response.aread()).decode("utf-8", errors="replace")
-                                error_message = detail or f"LM Studio returned HTTP {response.status_code}."
-                                yield make_event({"type": "error", "message": error_message})
-                            else:
-                                async for line in response.aiter_lines():
-                                    if not line.startswith("data:"):
-                                        continue
-                                    raw = line.partition(":")[2].strip()
-                                    if not raw:
-                                        continue
-                                    try:
-                                        event = json.loads(raw)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    sample_resource_tracking(resource_tracking)
-                                    kind = event.get("type", "")
+            try:
+                async for event in runtime_adapter.stream_chat(body):
+                    if isinstance(event, RuntimeStreamError):
+                        error_message = event.message
+                        yield make_event({"type": "error", "message": error_message})
+                        continue
+                    if not isinstance(event, RuntimeEvent):
+                        continue
+                    sample_resource_tracking(resource_tracking)
+                    data = event.data
 
-                                    if kind == "model_load.start":
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 0, "label": "Loading model"})
-                                    elif kind == "model_load.progress":
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": event.get("progress", 0), "label": "Loading model"})
-                                    elif kind == "model_load.end":
-                                        model_load_time = event.get("load_time_seconds")
-                                        yield make_event({"type": "progress", "stage": "model_load", "progress": 1, "label": "Model loaded", "duration_seconds": model_load_time})
-                                    elif kind == "prompt_processing.start":
-                                        prompt_started_at = perf_counter()
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 0, "label": "Processing prompt"})
-                                    elif kind == "prompt_processing.progress":
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": event.get("progress", 0), "label": "Processing prompt"})
-                                    elif kind == "prompt_processing.end":
-                                        prompt_ended_at = perf_counter()
-                                        yield make_event({"type": "progress", "stage": "prompt_processing", "progress": 1, "label": "Prompt processed"})
-                                    elif kind == "reasoning.delta":
-                                        fragment = event.get("content", "")
-                                        if fragment:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += fragment
-                                            yield make_event({"type": "reasoning", "content": fragment})
-                                    elif kind == "message.delta":
-                                        fragment = event.get("content", "")
-                                        if fragment:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += fragment
-                                            yield make_event({"type": "delta", "content": fragment})
-                                    elif kind == "error":
-                                        error = event.get("error") or {}
-                                        error_message = error.get("message") or event.get("message") or "The model reported an error."
-                                        yield make_event({"type": "error", "message": error_message})
-                                    elif kind == "chat.end":
-                                        result = event.get("result") or {}
-                                        stats = result.get("stats") or {}
-                                        # Fill gaps from the final aggregate if a runtime omitted any deltas.
-                                        aggregate_message = "".join(
-                                            output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "message"
-                                        )
-                                        aggregate_reasoning = "".join(
-                                            output.get("content", "")
-                                            for output in result.get("output") or []
-                                            if output.get("type") == "reasoning"
-                                        )
-                                        response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                                        reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                                        if missing_message:
-                                            yield make_event({"type": "delta", "content": missing_message})
-                                        if missing_reasoning:
-                                            yield make_event({"type": "reasoning", "content": missing_reasoning})
-                except httpx.HTTPError as error:
-                    error_message = f"LM Studio request failed: {error}"
-                    yield make_event({"type": "error", "message": error_message})
-            else:
-                body = {
-                    "model": request.model,
-                    "messages": (
-                        ([{"role": "system", "content": request.system_prompt}] if request.system_prompt.strip() else [])
-                        + [{"role": "user", "content": request.prompt}]
-                    ),
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                    "temperature": request.temperature,
-                    "top_p": request.top_p,
-                    "max_tokens": request.max_output_tokens,
-                }
-                try:
-                    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                        async with client.stream(
-                            "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                            headers=model_server_headers(), json=body,
-                        ) as response:
-                            if response.is_error:
-                                detail = (await response.aread()).decode("utf-8", errors="replace")
-                                error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                                yield make_event({"type": "error", "message": error_message})
-                            else:
-                                async for line in response.aiter_lines():
-                                    if not line.startswith("data:"):
-                                        continue
-                                    raw = line.partition(":")[2].strip()
-                                    if raw == "[DONE]":
-                                        break
-                                    if not raw:
-                                        continue
-                                    try:
-                                        chunk = json.loads(raw)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    sample_resource_tracking(resource_tracking)
-                                    if isinstance(chunk.get("usage"), dict):
-                                        usage = chunk["usage"]
-                                        stats = {
-                                            "input_tokens": usage.get("prompt_tokens"),
-                                            "total_output_tokens": usage.get("completion_tokens"),
-                                            "tokens_per_second": None,
-                                            "time_to_first_token_seconds": None,
-                                        }
-                                    choices = chunk.get("choices") or []
-                                    if choices:
-                                        delta = choices[0].get("delta") or {}
-                                        thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                        text_delta = delta.get("content") or ""
-                                        if thought:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            reasoning_text += thought
-                                            yield make_event({"type": "reasoning", "content": thought})
-                                        if text_delta:
-                                            if first_output_at is None:
-                                                first_output_at = perf_counter()
-                                            response_text += text_delta
-                                            yield make_event({"type": "delta", "content": text_delta})
-                except httpx.HTTPError as error:
-                    error_message = f"Runtime request failed: {error}"
-                    yield make_event({"type": "error", "message": error_message})
-
-
+                    if event.kind == "progress":
+                        if data.get("stage") == "model_load" and data.get("progress") == 1:
+                            duration = data.get("duration_seconds")
+                            model_load_time = duration if isinstance(duration, (int, float)) else None
+                        elif data.get("stage") == "prompt_processing":
+                            if data.get("progress") == 0:
+                                prompt_started_at = perf_counter()
+                            elif data.get("progress") == 1:
+                                prompt_ended_at = perf_counter()
+                        yield make_event({"type": "progress", **data})
+                    elif event.kind == "reasoning_delta":
+                        fragment = data.get("content", "")
+                        if isinstance(fragment, str) and fragment:
+                            if first_output_at is None:
+                                first_output_at = perf_counter()
+                            reasoning_text += fragment
+                            yield make_event({"type": "reasoning", "content": fragment})
+                    elif event.kind == "text_delta":
+                        fragment = data.get("content", "")
+                        if isinstance(fragment, str) and fragment:
+                            if first_output_at is None:
+                                first_output_at = perf_counter()
+                            response_text += fragment
+                            yield make_event({"type": "delta", "content": fragment})
+                    elif event.kind == "usage":
+                        usage = data
+                        stats = {
+                            "input_tokens": data.get("prompt_tokens"),
+                            "total_output_tokens": data.get("completion_tokens"),
+                            "reasoning_output_tokens": data.get("reasoning_output_tokens"),
+                            "tokens_per_second": None,
+                            "time_to_first_token_seconds": None,
+                        }
+                    elif event.kind == "error":
+                        error_message = data.get("message") or "The model reported an error."
+                        yield make_event({"type": "error", "message": error_message})
+            except httpx.HTTPError as error:
+                error_message = "Runtime request failed: " + str(error)
+                yield make_event({"type": "error", "message": error_message})
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -1253,292 +1215,385 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
     return {"success": True}
 
 
+MAX_MCP_TOOL_CALLS_PER_TURN = 8
+MAX_MCP_TOOL_ROUNDS = 3
+
+
+async def stream_chat_events_with_mcp_tools(
+    runtime_adapter: Any,
+    body: dict[str, Any],
+    fallback_payload: dict[str, Any] | None,
+    catalog: MCPToolCatalog,
+    orchestrator: MCPToolOrchestrator,
+):
+    """Run bounded model -> approved MCP tool -> model rounds.
+
+    Tool calls are executed sequentially. The registry rechecks the live server
+    configuration and per-tool approval for every invocation.
+    """
+    if runtime_adapter.api_mode != "openai_compatible" or not catalog.definitions:
+        async for event in runtime_adapter.stream_chat(
+            body,
+            fallback_payload=fallback_payload,
+        ):
+            yield event
+        return
+
+    messages = [dict(message) for message in body.get("messages", [])]
+    executed_calls = 0
+
+    for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
+        request_body = dict(body)
+        request_body["messages"] = messages
+        if tool_round < MAX_MCP_TOOL_ROUNDS:
+            request_body["tools"] = catalog.definitions
+            request_body["tool_choice"] = "auto"
+        else:
+            request_body.pop("tools", None)
+            request_body.pop("tool_choice", None)
+
+        requested_calls: list[dict[str, Any]] = []
+        round_text = ""
+        finished_event: RuntimeEvent | None = None
+        async for event in runtime_adapter.stream_chat(request_body):
+            if isinstance(event, RuntimeStreamError):
+                yield event
+                return
+            if not isinstance(event, RuntimeEvent):
+                continue
+            if event.kind == "tool_call_requested":
+                requested_calls.append(event.data)
+                continue
+            if event.kind == "finished":
+                # A provider's terminal event belongs after any requested MCP
+                # calls have completed, not before their tool_started events.
+                finished_event = event
+                continue
+            if event.kind == "tool_call_rejected":
+                data = event.data
+                yield RuntimeEvent("tool_failed", {
+                    "call_id": str(data.get("id") or ""),
+                    "tool": str(data.get("name") or "Unknown MCP tool"),
+                    "reason": str(data.get("reason") or "The model returned an invalid tool call."),
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+                continue
+            if event.kind == "text_delta":
+                fragment = event.data.get("content", "")
+                if isinstance(fragment, str):
+                    round_text += fragment
+            yield event
+
+        if not requested_calls:
+            if finished_event is not None:
+                yield finished_event
+            return
+
+        if tool_round >= MAX_MCP_TOOL_ROUNDS:
+            for index, call in enumerate(requested_calls):
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = f"mcp-call-{tool_round}-{index}"
+                name = call.get("name")
+                yield RuntimeEvent("tool_started", {
+                    "call_id": call_id,
+                    "tool": name if isinstance(name, str) else "Unknown MCP tool",
+                    "arguments": call.get("arguments", {}),
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+                yield RuntimeEvent("tool_failed", {
+                    "call_id": call_id,
+                    "tool": name if isinstance(name, str) else "Unknown MCP tool",
+                    "reason": "The maximum MCP tool-call rounds were reached; this additional call was not executed.",
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+            if finished_event is not None:
+                yield finished_event
+            return
+
+        assistant_tool_calls: list[dict[str, Any]] = []
+        tool_messages: list[dict[str, Any]] = []
+        for index, call in enumerate(requested_calls):
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                call_id = f"mcp-call-{tool_round}-{index}"
+            function_name = call.get("name")
+            if not isinstance(function_name, str) or not function_name:
+                function_name = "unknown_mcp_tool"
+            arguments = call.get("arguments")
+            if not isinstance(arguments, dict):
+                arguments = {}
+
+            target = catalog.targets.get(function_name)
+            display_name = target.display_name if target is not None else function_name
+            call_data = {
+                "call_id": call_id,
+                "tool": display_name,
+                "arguments": arguments,
+                "provider_info": {"source": "workspace_mcp"},
+            }
+            yield RuntimeEvent("tool_started", call_data)
+
+            try:
+                if executed_calls >= MAX_MCP_TOOL_CALLS_PER_TURN:
+                    raise MCPToolOrchestrationError(
+                        f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
+                    )
+                executed_calls += 1
+                cancel_event = threading.Event()
+                tool_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        orchestrator.execute,
+                        catalog,
+                        function_name,
+                        arguments,
+                        cancel_event=cancel_event,
+                    )
+                )
+                try:
+                    result = await asyncio.shield(tool_task)
+                except (asyncio.CancelledError, GeneratorExit):
+                    cancel_event.set()
+                    # The worker owns the blocking transport. Retrieve its
+                    # eventual exception without delaying chat cancellation.
+                    tool_task.add_done_callback(
+                        lambda finished: None if finished.cancelled() else finished.exception()
+                    )
+                    raise
+                tool_content = orchestrator.result_for_model(result)
+                yield RuntimeEvent("tool_succeeded", {
+                    **call_data,
+                    "output": tool_content[:12_000],
+                })
+            except (
+                MCPToolOrchestrationError,
+                MCPToolPolicyError,
+                MCPConnectionRegistryError,
+                MCPStdioProbeError,
+                CredentialStoreError,
+            ) as error:
+                reason = str(error)[:600]
+                tool_content = json.dumps({"error": reason}, ensure_ascii=False)
+                yield RuntimeEvent("tool_failed", {
+                    **call_data,
+                    "reason": reason,
+                })
+            except Exception:
+                reason = "The MCP tool execution failed; its result was discarded."
+                tool_content = json.dumps({"error": reason})
+                yield RuntimeEvent("tool_failed", {
+                    **call_data,
+                    "reason": reason,
+                })
+
+            try:
+                encoded_arguments = json.dumps(
+                    arguments,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                encoded_arguments = "{}"
+            assistant_tool_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "arguments": encoded_arguments,
+                },
+            })
+            tool_messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_content,
+            })
+
+        if not assistant_tool_calls:
+            return
+        messages.append({
+            "role": "assistant",
+            "content": round_text or None,
+            "tool_calls": assistant_tool_calls,
+        })
+        messages.extend(tool_messages)
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
+        raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
+
+    mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+    if (
+        mcp_connection_registry.config_service is mcp_config_service
+        and mcp_discovery_service.config_service is mcp_config_service
+    ):
+        try:
+            mcp_tool_catalog = await asyncio.to_thread(
+                mcp_tool_orchestrator.build_catalog
+            )
+        except MCPToolOrchestrationError:
+            # Chat remains available when MCP configuration is unavailable;
+            # in that case no MCP functions are sent to the model.
+            mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+
+    effective_api_mode = "openai_compatible"
+
+    runtime_adapter = create_runtime_adapter(
+        "openai_compatible",
+        snapshot["base_url"],
+        timeout=HTTP_TIMEOUT,
+    )
 
     async def event_stream():
         request_started = perf_counter()
         first_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
-        usage = {}
+        usage: dict[str, Any] = {}
         response_text = ""
         reasoning_text = ""
-        tool_calls: list[dict] = []
+        tool_calls: list[dict[str, Any]] = []
         error_message = None
-        native_response_id = None
-        integration_ids = snapshot.get("integrations") or []
+        chat_messages = [message.model_dump() for message in request.messages]
+        body = {
+            "model": request.model,
+            "messages": chat_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
 
-        if snapshot["api_mode"] == "lm_studio_native":
-            state = get_native_chat_state(request.conversation_id)
-            continuing = bool(state["response_id"] and state["model_id"] == request.model)
-            start_index = state["message_count"] if continuing else 0
-            native_input = format_native_chat_input(request.messages, start_index)
-            body = {
-                "model": request.model,
-                "input": native_input,
-                "stream": True,
-                "store": True,
-            }
-            if continuing:
-                body["previous_response_id"] = state["response_id"]
-            if integration_ids:
-                body["integrations"] = integration_ids
+        try:
+            async for event in stream_chat_events_with_mcp_tools(
+                runtime_adapter,
+                body,
+                None,
+                mcp_tool_catalog,
+                mcp_tool_orchestrator,
+            ):
+                if isinstance(event, RuntimeStreamError):
+                    error_message = event.message
+                    yield make_event({"type": "error", "message": error_message})
+                    continue
+                if not isinstance(event, RuntimeEvent):
+                    continue
+                data = event.data
 
-            async def native_events(client, payload):
-                # A server restart can invalidate LM Studio's in-memory response IDs.
-                # Retry once with the local transcript when the prior ID is explicitly stale.
-                async with client.stream(
-                    "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                    headers=model_server_headers(), json=payload,
-                ) as response:
-                    if response.is_error:
-                        detail = (await response.aread()).decode("utf-8", errors="replace")
-                        if payload.get("previous_response_id") and is_stale_native_response_error(response.status_code, detail):
-                            rebuilt = dict(payload)
-                            rebuilt.pop("previous_response_id", None)
-                            rebuilt["input"] = format_native_chat_input(request.messages, 0)
-                            async with client.stream(
-                                "POST", f"{MODEL_SERVER_URL}/api/v1/chat",
-                                headers=model_server_headers(), json=rebuilt,
-                            ) as retry:
-                                if retry.is_error:
-                                    retry_detail = (await retry.aread()).decode("utf-8", errors="replace")
-                                    yield {"type": "error", "message": retry_detail or f"LM Studio returned HTTP {retry.status_code}."}
-                                    return
-                                async for line in retry.aiter_lines():
-                                    if line.startswith("data:"):
-                                        raw = line.partition(":")[2].strip()
-                                        if raw:
-                                            try:
-                                                yield json.loads(raw)
-                                            except json.JSONDecodeError:
-                                                continue
-                        else:
-                            yield {"type": "error", "message": detail or f"LM Studio returned HTTP {response.status_code}."}
-                        return
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line.partition(":")[2].strip()
-                        if not raw:
-                            continue
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-
-            try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async for event in native_events(client, body):
-                        kind = event.get("type", "")
-
-                        if kind == "prompt_processing.start":
+                if event.kind == "progress":
+                    if data.get("stage") == "prompt_processing":
+                        if data.get("progress") == 0:
                             prompt_started_at = perf_counter()
-                        elif kind == "prompt_processing.end":
+                        elif data.get("progress") == 1:
                             prompt_ended_at = perf_counter()
-                        elif kind == "reasoning.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                reasoning_text += fragment
-                                yield make_event({"type": "reasoning", "content": fragment})
-                        elif kind == "message.delta":
-                            fragment = event.get("content", "")
-                            if fragment:
-                                if first_generated_at is None:
-                                    first_generated_at = perf_counter()
-                                response_text += fragment
-                                yield make_event({"type": "delta", "content": fragment})
-                        elif kind in {"tool_call.start", "tool_call.arguments", "tool_call.success", "tool_call.failure"}:
-                            if first_generated_at is None:
-                                first_generated_at = perf_counter()
-                            tool_name = event.get("tool") or (event.get("metadata") or {}).get("tool_name") or "Unknown tool"
-                            if kind == "tool_call.start":
-                                call = {
-                                    "call_id": str(len(tool_calls)),
-                                    "tool": tool_name,
-                                    "provider_info": event.get("provider_info") or {},
-                                    "status": "running",
-                                }
-                                tool_calls.append(call)
-                            else:
-                                call = next(
-                                    (item for item in reversed(tool_calls) if item["tool"] == tool_name and item["status"] == "running"),
-                                    None,
-                                )
-                                if call is None:
-                                    call = {
-                                        "call_id": str(len(tool_calls)),
-                                        "tool": tool_name,
-                                        "provider_info": event.get("provider_info") or {},
-                                        "status": "running",
-                                    }
-                                    tool_calls.append(call)
-                            if kind == "tool_call.arguments":
-                                call["arguments"] = event.get("arguments")
-                            elif kind == "tool_call.success":
-                                call["arguments"] = event.get("arguments", call.get("arguments"))
-                                call["output"] = str(event.get("output", ""))[:12000]
-                                call["status"] = "complete"
-                            elif kind == "tool_call.failure":
-                                call["reason"] = event.get("reason") or "The tool call failed."
-                                call["metadata"] = event.get("metadata") or {}
-                                call["status"] = "failed"
-                            yield make_event({"type": "tool_call", "call": call})
-                        elif kind == "error":
-                            error = event.get("error") or {}
-                            error_message = error.get("message") or event.get("message") or "The model reported an error."
-                            yield make_event({"type": "error", "message": error_message})
-                        elif kind == "chat.end":
-                            result = event.get("result") or {}
-                            usage = result.get("stats") or {}
-                            aggregate_message = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "message"
-                            )
-                            aggregate_reasoning = "".join(
-                                output.get("content", "")
-                                for output in result.get("output") or []
-                                if output.get("type") == "reasoning"
-                            )
-                            response_text, missing_message = merge_stream_aggregate(response_text, aggregate_message)
-                            reasoning_text, missing_reasoning = merge_stream_aggregate(reasoning_text, aggregate_reasoning)
-                            if missing_message:
-                                yield make_event({"type": "delta", "content": missing_message})
-                            if missing_reasoning:
-                                yield make_event({"type": "reasoning", "content": missing_reasoning})
-
-                            aggregate_tools = [
-                                {
-                                    "call_id": str(index),
-                                    "tool": item.get("tool") or "Unknown tool",
-                                    "arguments": item.get("arguments"),
-                                    "output": str(item.get("output", ""))[:12000],
-                                    "provider_info": item.get("provider_info") or {},
-                                    "status": "complete",
-                                }
-                                for index, item in enumerate(result.get("output") or [])
-                                if item.get("type") == "tool_call"
-                            ]
-                            if aggregate_tools:
-                                for index, aggregate_call in enumerate(aggregate_tools):
-                                    if index < len(tool_calls):
-                                        streamed_call = tool_calls[index]
-                                        call_id = streamed_call.get("call_id", str(index))
-                                        status = streamed_call.get("status")
-                                        merged_call = {**streamed_call, **aggregate_call, "call_id": call_id}
-                                        if status == "failed":
-                                            merged_call["status"] = "failed"
-                                            if streamed_call.get("reason"):
-                                                merged_call["reason"] = streamed_call["reason"]
-                                        else:
-                                            merged_call["status"] = "complete"
-                                        tool_calls[index] = merged_call
-                                    else:
-                                        tool_calls.append(aggregate_call)
-                                for call in tool_calls:
-                                    if call.get("status") == "running":
-                                        call["status"] = "interrupted"
-                                        call.setdefault("reason", "The chat ended before this tool call returned a result.")
-                                    yield make_event({"type": "tool_call", "call": call})
-
-                            native_response_id = result.get("response_id")
-                            if native_response_id:
-                                save_native_chat_state(
-                                    request.conversation_id,
-                                    native_response_id,
-                                    request.model,
-                                    len(request.messages) + 1,
-                                )
-            except httpx.HTTPError as error:
-                error_message = f"LM Studio request failed: {error}"
-                yield make_event({"type": "error", "message": error_message})
-        else:
-            body = {
-                "model": request.model,
-                "messages": [message.model_dump() for message in request.messages],
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            try:
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                    async with client.stream(
-                        "POST", f"{MODEL_SERVER_URL}/v1/chat/completions",
-                        headers=model_server_headers(), json=body,
-                    ) as response:
-                        if response.is_error:
-                            detail = (await response.aread()).decode("utf-8", errors="replace")
-                            error_message = detail or f"Runtime returned HTTP {response.status_code}."
-                            yield make_event({"type": "error", "message": error_message})
+                elif event.kind == "reasoning_delta":
+                    fragment = data.get("content", "")
+                    if isinstance(fragment, str) and fragment:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        reasoning_text += fragment
+                        yield make_event({"type": "reasoning", "content": fragment})
+                elif event.kind == "text_delta":
+                    fragment = data.get("content", "")
+                    if isinstance(fragment, str) and fragment:
+                        if first_generated_at is None:
+                            first_generated_at = perf_counter()
+                        response_text += fragment
+                        yield make_event({"type": "delta", "content": fragment})
+                elif event.kind == "usage":
+                    for key, value in data.items():
+                        if (
+                            key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                            and isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                        ):
+                            usage[key] = usage.get(key, 0) + value
                         else:
-                            async for line in response.aiter_lines():
-                                if not line.startswith("data:"):
-                                    continue
-                                raw = line.partition(":")[2].strip()
-                                if raw == "[DONE]":
-                                    break
-                                if not raw:
-                                    continue
-                                try:
-                                    chunk = json.loads(raw)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(chunk.get("usage"), dict):
-                                    usage = chunk["usage"]
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                delta = choices[0].get("delta") or {}
-                                thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
-                                if thought:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    reasoning_text += thought
-                                    yield make_event({"type": "reasoning", "content": thought})
-                                text_delta = delta.get("content") or ""
-                                if text_delta:
-                                    if first_generated_at is None:
-                                        first_generated_at = perf_counter()
-                                    response_text += text_delta
-                                    yield make_event({"type": "delta", "content": text_delta})
-            except httpx.HTTPError as error:
-                error_message = f"Runtime request failed: {error}"
-                yield make_event({"type": "error", "message": error_message})
+                            usage[key] = value
+                elif event.kind in {
+                    "tool_started",
+                    "tool_arguments",
+                    "tool_succeeded",
+                    "tool_failed",
+                }:
+                    if first_generated_at is None:
+                        first_generated_at = perf_counter()
+                    tool_name = data.get("tool") or "Unknown tool"
+                    provider_info = data.get("provider_info")
+                    if not isinstance(provider_info, dict):
+                        provider_info = {}
+                    call_id_value = data.get("call_id")
+                    explicit_call_id = (
+                        call_id_value
+                        if isinstance(call_id_value, str) and call_id_value
+                        else None
+                    )
+                    if event.kind == "tool_started":
+                        call = None
+                    elif explicit_call_id is not None:
+                        call = next(
+                            (
+                                item for item in reversed(tool_calls)
+                                if item["call_id"] == explicit_call_id and item["status"] == "running"
+                            ),
+                            None,
+                        )
+                    else:
+                        # Match a call without an explicit ID by its active tool name.
+                        call = next(
+                            (
+                                item for item in reversed(tool_calls)
+                                if item["tool"] == tool_name and item["status"] == "running"
+                            ),
+                            None,
+                        )
+                    if call is None:
+                        call_id = explicit_call_id or str(len(tool_calls))
+                        call = {
+                            "call_id": call_id,
+                            "tool": tool_name,
+                            "provider_info": provider_info,
+                            "status": "running",
+                        }
+                        tool_calls.append(call)
+                    else:
+                        call_id = call["call_id"]
+                    if event.kind == "tool_arguments":
+                        call["arguments"] = data.get("arguments")
+                    elif event.kind == "tool_succeeded":
+                        call["arguments"] = data.get("arguments", call.get("arguments"))
+                        call["output"] = str(data.get("output", ""))[:12_000]
+                        call["status"] = "complete"
+                    elif event.kind == "tool_failed":
+                        call["reason"] = data.get("reason") or "The tool call failed."
+                        metadata = data.get("metadata")
+                        call["metadata"] = metadata if isinstance(metadata, dict) else {}
+                        call["status"] = "failed"
+                    yield make_event({"type": "tool_call", "call": call})
+                elif event.kind == "error":
+                    error_message = data.get("message") or "The model reported an error."
+                    yield make_event({"type": "error", "message": error_message})
+        except httpx.HTTPError as error:
+            error_message = "Runtime request failed: " + str(error)
+            yield make_event({"type": "error", "message": error_message})
 
         finished = perf_counter()
         elapsed = finished - request_started
-        if snapshot["api_mode"] == "lm_studio_native":
-            prompt_tokens = usage.get("input_tokens")
-            completion_tokens = usage.get("total_output_tokens")
-            tokens_per_second = usage.get("tokens_per_second")
-            prompt_ms = (prompt_ended_at - prompt_started_at) * 1000 if prompt_started_at and prompt_ended_at else None
-            time_to_first_ms = (
-                round(float(usage["time_to_first_token_seconds"]) * 1000, 1)
-                if isinstance(usage.get("time_to_first_token_seconds"), (int, float))
-                else (round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None)
-            )
-            generation_ms = (
-                round((completion_tokens / tokens_per_second) * 1000, 1)
-                if isinstance(completion_tokens, (int, float)) and isinstance(tokens_per_second, (int, float)) and tokens_per_second > 0
-                else (round((finished - first_generated_at) * 1000, 1) if first_generated_at else None)
-            )
-        else:
-            completion_tokens = usage.get("completion_tokens") if usage else None
-            prompt_tokens = usage.get("prompt_tokens") if usage else None
-            tokens_per_second = (
-                round(completion_tokens / (finished - first_generated_at), 2)
-                if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
-                else None
-            )
-            prompt_ms = None
-            time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
-            generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
+        completion_tokens = usage.get("completion_tokens") if usage else None
+        prompt_tokens = usage.get("prompt_tokens") if usage else None
+        tokens_per_second = (
+            round(completion_tokens / (finished - first_generated_at), 2)
+            if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
+            else None
+        )
+        prompt_ms = (
+            (prompt_ended_at - prompt_started_at) * 1000
+            if prompt_ended_at is not None and prompt_started_at is not None
+            else None
+        )
+        time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
+        generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
 
         metrics = {
             "input_tokens": prompt_tokens,
@@ -1551,8 +1606,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "total_duration_ms": round(elapsed * 1000, 1),
-            "runtime_api": snapshot["api_mode"],
-            "integrations_available": len(integration_ids) if snapshot["api_mode"] == "lm_studio_native" else 0,
+            "runtime_api": effective_api_mode,
+            "integrations_available": len(mcp_tool_catalog.definitions),
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
         }
@@ -1564,3 +1619,227 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+@app.get("/api/mcp/servers")
+def list_mcp_servers() -> dict:
+    """List configured MCP servers without returning commands, arguments, URLs, or credentials."""
+    try:
+        return {"servers": mcp_config_service.list_servers()}
+    except MCPConfigError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers")
+def create_mcp_server(payload: dict) -> dict:
+    """Save an MCP definition; this endpoint does not launch or probe it."""
+    try:
+        return {"server": mcp_config_service.create_server(payload)}
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/import-directory")
+def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
+    try:
+        definition = discover_mcp_server_directory(request.path)
+        return {"server": mcp_config_service.create_server(definition)}
+    except MCPDirectoryError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.patch("/api/mcp/servers/{server_id}")
+def update_mcp_server(server_id: str, payload: dict) -> dict:
+    """Update an MCP definition while retaining secret fields omitted from the patch."""
+    try:
+        updated = mcp_config_service.update_server(server_id, payload)
+        connection_payload = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection_payload = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {"server": updated, "connection": connection_payload}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/test")
+def test_mcp_server(server_id: str) -> dict:
+    """Run one-shot MCP discovery and return safe tool metadata; never invoke tools."""
+    try:
+        cached_discovery = None
+        if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
+            cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        return mcp_discovery_service.test_server(
+            server_id,
+            cached_discovery=cached_discovery,
+        )
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPDiscoveryDisabledError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/tools/{tool_name}/permission")
+def set_mcp_tool_permission(
+    server_id: str,
+    tool_name: str,
+    payload: MCPToolPermissionRequest,
+) -> dict:
+    """Persist or revoke explicit user approval for one currently discovered tool."""
+    try:
+        cached_discovery = None
+        if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
+            cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        discovery = mcp_discovery_service.test_server(
+            server_id,
+            cached_discovery=cached_discovery,
+        )
+        if not any(item.get("name") == tool_name for item in discovery.get("tools", [])):
+            raise HTTPException(status_code=404, detail="The requested tool is not in the current MCP inventory.")
+
+        config = mcp_config_service.repository.load()
+        servers = config.get("servers") if isinstance(config, dict) else None
+        current = next(
+            (item for item in servers or [] if isinstance(item, dict) and item.get("id") == server_id),
+            None,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        allowed = list(current.get("allowed_tools", []))
+        if payload.enabled and tool_name not in allowed:
+            allowed.append(tool_name)
+        elif not payload.enabled:
+            allowed = [name for name in allowed if name != tool_name]
+
+        updated = mcp_config_service.update_server(server_id, {"allowed_tools": allowed})
+        connection = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {
+            "server": updated,
+            "tool": tool_name,
+            "approved": payload.enabled,
+            "connection": connection,
+        }
+    except HTTPException:
+        raise
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError, KeyError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPDiscoveryDisabledError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (MCPConfigConflictError, MCPConfigError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/tools/{tool_name}/call")
+def call_mcp_tool(
+    server_id: str,
+    tool_name: str,
+    payload: MCPToolCallRequest,
+) -> dict:
+    """Invoke one explicitly approved stdio or request-scoped HTTP MCP tool."""
+    try:
+        config = mcp_config_service.repository.load()
+        servers = config.get("servers") if isinstance(config, dict) else None
+        server = next(
+            (
+                item for item in servers or []
+                if isinstance(item, dict) and item.get("id") == server_id
+            ),
+            None,
+        )
+        if server is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+        if server.get("enabled") is not True:
+            raise HTTPException(status_code=409, detail="This MCP server is disabled.")
+
+        if server.get("transport") == "http":
+            return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
+
+        return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
+    except HTTPException:
+        raise
+    except MCPToolPolicyError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (MCPDiscoveryDisabledError, MCPConnectionRegistryError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (MCPDiscoveryError, MCPHTTPProbeError, MCPStdioProbeError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+def delete_mcp_server(server_id: str) -> dict:
+    """Delete a stored MCP definition without stopping or deleting external software."""
+    try:
+        if mcp_connection_registry.config_service is mcp_config_service:
+            mcp_connection_registry.disconnect(server_id)
+        cleanup_pending = mcp_config_service.delete_server(server_id)
+        return {"deleted": True, "credential_cleanup_pending": cleanup_pending}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+@app.get("/api/mcp/connections")
+def list_mcp_connections() -> dict:
+    """Return safe health metadata for configured MCP connections."""
+    try:
+        return {"connections": mcp_connection_registry.list_status()}
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/connect")
+def connect_mcp_server(server_id: str) -> dict:
+    """Establish or reuse a persistent local stdio MCP session."""
+    try:
+        return {"connection": mcp_connection_registry.connect(server_id).as_dict()}
+    except MCPStdioServerNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (MCPStdioServerDisabledError, MCPStdioTransportError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPStdioProbeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.delete("/api/mcp/connections/{server_id}")
+def disconnect_mcp_server(server_id: str) -> dict:
+    """Stop one persistent local stdio MCP session."""
+    try:
+        return {"connection": mcp_connection_registry.disconnect(server_id).as_dict()}
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error

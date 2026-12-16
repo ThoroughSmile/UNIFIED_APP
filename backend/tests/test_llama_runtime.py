@@ -1,0 +1,287 @@
+import io
+import os
+import platform
+import subprocess
+import tarfile
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from llama_runtime import (
+    LlamaCppRuntimeManager,
+    LlamaRuntimeError,
+    RUNTIME_ASSETS,
+    RUNTIME_RELEASE,
+    _safe_archive_path,
+    _validate_server_binary,
+)
+
+
+class LlamaRuntimePathAndModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="workspace-llama-runtime-")
+        self.addCleanup(self.temp.cleanup)
+        self.manager = LlamaCppRuntimeManager(self.temp.name)
+
+    def test_detect_existing_llama_server_on_path(self):
+        executable = Path(self.temp.name) / ("llama-server.exe" if os.name == "nt" else "llama-server")
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        executable.write_bytes(signature + bytes(64))
+        with patch("llama_runtime.shutil.which", return_value=str(executable)):
+            detected = self.manager.detect_existing_binary()
+            detected_via_property = self.manager.binary_path
+            runtime_status = self.manager.status()
+        self.assertEqual(detected, executable.resolve())
+        self.assertEqual(detected_via_property, executable.resolve())
+        self.assertEqual(runtime_status["runtime_source"], "existing")
+
+    def test_huggingface_blob_url_is_normalized_and_other_hosts_are_rejected(self):
+        from llama_runtime import normalize_huggingface_model_url
+        self.assertEqual(
+            normalize_huggingface_model_url(
+                "https://huggingface.co/org/model/blob/main/model-Q4.gguf"
+            ),
+            "https://huggingface.co/org/model/resolve/main/model-Q4.gguf",
+        )
+        with self.assertRaisesRegex(LlamaRuntimeError, "Hugging Face"):
+            normalize_huggingface_model_url("https://example.com/model.gguf")
+
+    def test_download_model_stores_valid_gguf(self):
+        payload = b"GGUF" + (b"\\x00" * 128)
+
+        class Response:
+            status_code = 200
+            headers = {"content-length": str(len(payload))}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def raise_for_status(self): return None
+            def iter_bytes(self, chunk_size): yield payload
+
+        class Client:
+            def __init__(self, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def stream(self, method, url): return Response()
+
+        self.manager.http_client_factory = Client
+        model = self.manager.download_model(
+            "https://huggingface.co/org/model/resolve/main/Qwen-test-Q4_K_M.gguf"
+        )
+        self.assertEqual(model["id"], "Qwen-test-Q4_K_M.gguf")
+        self.assertEqual(
+            (self.manager.models_directory / model["id"]).read_bytes(),
+            payload,
+        )
+
+    def test_download_model_rejects_non_gguf_payload(self):
+        class Response:
+            status_code = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def raise_for_status(self): return None
+            def iter_bytes(self, chunk_size): yield b"not-a-gguf-model"
+
+        class Client:
+            def __init__(self, **kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def stream(self, method, url): return Response()
+
+        self.manager.http_client_factory = Client
+        with self.assertRaisesRegex(LlamaRuntimeError, "GGUF"):
+            self.manager.download_model(
+                "https://huggingface.co/org/model/resolve/main/model.gguf"
+            )
+
+    def test_archive_path_rejects_traversal_and_absolute_names(self):
+        root = Path(self.temp.name) / "extract"
+        root.mkdir()
+        for name in ("../escape.exe", "/absolute.exe", "folder/../../escape.exe"):
+            with self.subTest(name=name), self.assertRaises(LlamaRuntimeError):
+                _safe_archive_path(root, name)
+
+    def test_tar_extractor_accepts_only_internal_relative_symlinks(self):
+        archive_path = Path(self.temp.name) / "internal-links.tar.gz"
+        root = Path(self.temp.name) / "safe-extract"
+        payload = b"binary payload"
+        with tarfile.open(archive_path, "w:gz") as archive:
+            binary = tarfile.TarInfo("runtime/lib/libggml.so.0")
+            binary.size = len(payload)
+            archive.addfile(binary, io.BytesIO(payload))
+            link = tarfile.TarInfo("runtime/lib/libggml.so")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "libggml.so.0"
+            archive.addfile(link)
+        root.mkdir()
+        from llama_runtime import _safe_extract_tar
+        _safe_extract_tar(archive_path, root)
+        linked = root / "runtime" / "lib" / "libggml.so"
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(linked.read_bytes(), payload)
+
+    def test_tar_extractor_rejects_symlinks_that_escape_the_runtime_root(self):
+        archive_path = Path(self.temp.name) / "escaping-link.tar.gz"
+        root = Path(self.temp.name) / "unsafe-extract"
+        with tarfile.open(archive_path, "w:gz") as archive:
+            link = tarfile.TarInfo("runtime/bin/llama-server")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../../../outside"
+            archive.addfile(link)
+        root.mkdir()
+        from llama_runtime import _safe_extract_tar
+        with self.assertRaisesRegex(LlamaRuntimeError, "unsafe symbolic link"):
+            _safe_extract_tar(archive_path, root)
+
+    def test_model_import_requires_gguf_header(self):
+        with self.assertRaisesRegex(LlamaRuntimeError, "GGUF header"):
+            self.manager.import_model(io.BytesIO(b"not a model file"), "test.gguf")
+
+    def test_model_import_copies_to_workspace_storage_and_lists_metadata(self):
+        payload = b"GGUF" + (b"\x00" * 200)
+        model = self.manager.import_model(io.BytesIO(payload), "Qwen-test-Q4_K_M.gguf")
+
+        self.assertEqual(model["id"], "Qwen-test-Q4_K_M.gguf")
+        self.assertEqual(model["size_bytes"], len(payload))
+        self.assertEqual(model["quantization"], "Q4_K_M")
+        self.assertFalse(model["is_loaded"])
+        self.assertEqual(
+            [item["id"] for item in self.manager.list_models()],
+            ["Qwen-test-Q4_K_M.gguf"],
+        )
+        self.assertEqual(
+            (self.manager.models_directory / model["id"]).read_bytes(),
+            payload,
+        )
+
+    def test_model_import_avoids_overwriting_an_existing_file(self):
+        payload = b"GGUF" + (b"\x01" * 128)
+        first = self.manager.import_model(io.BytesIO(payload), "same.gguf")
+        second = self.manager.import_model(io.BytesIO(payload), "same.gguf")
+
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertTrue((self.manager.models_directory / first["id"]).is_file())
+        self.assertTrue((self.manager.models_directory / second["id"]).is_file())
+
+    def test_model_id_cannot_escape_managed_model_directory(self):
+        for model_id in ("../outside.gguf", "folder/model.gguf", "model.txt"):
+            with self.subTest(model_id=model_id), self.assertRaises(LlamaRuntimeError):
+                self.manager.resolve_model(model_id)
+
+    def test_removing_active_model_is_rejected(self):
+        payload = b"GGUF" + (b"\x02" * 128)
+        model = self.manager.import_model(io.BytesIO(payload), "active.gguf")
+        self.manager._model_id = model["id"]
+        self.manager._base_url = "http://127.0.0.1:9931"
+        self.manager._process = object()
+        self.manager._process_is_psutil = False
+        with patch.object(self.manager, "_is_process_running", return_value=True):
+            with self.assertRaisesRegex(LlamaRuntimeError, "Unload"):
+                self.manager.remove_model(model["id"])
+
+    def test_launch_arguments_are_explicit_and_loopback_only(self):
+        args = self.manager.build_launch_arguments(
+            "C:/Workspace/llama-server.exe",
+            "C:/Workspace/models/test.gguf",
+            23456,
+            context_length=8192,
+            threads=4,
+            gpu_layers=0,
+        )
+        self.assertEqual(args, [
+            "C:/Workspace/llama-server.exe",
+            "--model", "C:/Workspace/models/test.gguf",
+            "--host", "127.0.0.1",
+            "--port", "23456",
+            "--ctx-size", "8192",
+            "--threads", "4",
+            "--n-gpu-layers", "0",
+            "--alias", "test.gguf",
+            "--jinja",
+        ])
+
+    def test_windows_pe_and_linux_elf_binary_signatures_are_recognized(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-runtime-signature-") as folder:
+            root = Path(folder)
+            windows_binary = root / "llama-server.exe"
+            windows_binary.write_bytes(b"MZ" + bytes(64))
+            linux_binary = root / "llama-server"
+            linux_binary.write_bytes(bytes((0x7F, 0x45, 0x4C, 0x46)) + bytes(64))
+
+            _validate_server_binary(windows_binary, system="Windows")
+            _validate_server_binary(linux_binary, system="Linux")
+
+    def test_binary_signature_validation_rejects_invalid_header(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-runtime-signature-") as folder:
+            invalid_binary = Path(folder) / "not-a-server"
+            invalid_binary.write_bytes(b"not executable")
+            with self.assertRaisesRegex(LlamaRuntimeError, "file signature"):
+                _validate_server_binary(invalid_binary, system="Linux")
+            with self.assertRaisesRegex(LlamaRuntimeError, "file signature"):
+                _validate_server_binary(invalid_binary, system="Windows")
+
+    def test_server_binary_search_skips_a_non_binary_launcher_with_the_same_name(self):
+        root = Path(self.temp.name) / "candidate-root"
+        wrapper = root / "llama-server"
+        real_binary = root / "runtime" / "llama-server"
+        real_binary.parent.mkdir(parents=True)
+        root.mkdir(exist_ok=True)
+        wrapper.write_text("#!/bin/sh" + chr(10) + "echo wrapper" + chr(10), encoding="utf-8")
+        real_binary.write_bytes(bytes((0x7F, 0x45, 0x4C, 0x46)) + bytes(128))
+
+        from llama_runtime import _find_server_binary
+        selected = _find_server_binary(root, "llama-server", system="Linux")
+        self.assertEqual(selected, real_binary.resolve())
+
+    def test_server_binary_search_reports_candidate_headers_when_none_are_valid(self):
+        root = Path(self.temp.name) / "invalid-candidates"
+        root.mkdir()
+        candidate = root / "llama-server"
+        candidate.write_bytes(b"#!/b" + bytes(32))
+        from llama_runtime import _find_server_binary
+        with self.assertRaisesRegex(LlamaRuntimeError, "header=23212f62"):
+            _find_server_binary(root, "llama-server", system="Linux")
+
+    def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):
+        self.assertIn(("Windows", "x86_64"), RUNTIME_ASSETS)
+        self.assertIn(("Linux", "x86_64"), RUNTIME_ASSETS)
+        for asset in RUNTIME_ASSETS.values():
+            self.assertEqual(len(asset["sha256"]), 64)
+            self.assertGreater(asset["size"], 1_000_000)
+            self.assertIn(RUNTIME_RELEASE, asset["url"])
+
+
+class LlamaRuntimeOwnershipTests(unittest.TestCase):
+    def test_status_does_not_claim_an_unrelated_external_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            status = manager.status()
+            self.assertFalse(status["installed"])
+            self.assertFalse(status["running"])
+            self.assertFalse(status["managed_by_workspace"])
+            self.assertIsNone(status["base_url"])
+
+    def test_loading_requires_installed_runtime_and_managed_model(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\x00" * 128)), "model.gguf")
+            with self.assertRaisesRegex(LlamaRuntimeError, "not installed"):
+                manager.start_model(model["id"])
+
+    def test_model_removal_is_idempotently_scoped_to_managed_storage(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\x00" * 128)), "model.gguf")
+            manager.remove_model(model["id"])
+            self.assertEqual(manager.list_models(), [])
+            self.assertFalse((manager.models_directory / model["id"]).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

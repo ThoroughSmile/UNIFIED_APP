@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+
+function apiUrl(path) {
+  if (!API_BASE_URL || /^https?:\/\//i.test(path)) return path;
+  return API_BASE_URL + (path.startsWith("/") ? path : "/" + path);
+}
 
 async function apiJson(url, options = {}) {
-  const response = await fetch(url, {
+  const response = await fetch(apiUrl(url), {
     ...options,
     headers: {
       ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -204,40 +212,17 @@ function RunCard({ run, active, comparing, onOpen, onCompare }) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("lab");
+  const [tab, setTab] = useState("chat");
   const [connection, setConnection] = useState({
-    connected: false, api_mode: "unavailable", models: [], message: "Checking model server…",
+    connected: false, api_mode: "unavailable", models: [], message: "Checking Workspace runtime…",
   });
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
+  const [runtimeBusy, setRuntimeBusy] = useState(false);
+  const [modelImportBusy, setModelImportBusy] = useState(false);
+  const [modelDownloadUrl, setModelDownloadUrl] = useState("");
+  const [modelDownloadBusy, setModelDownloadBusy] = useState(false);
   const [loadContext, setLoadContext] = useState("10240");
-  const [lastLoadInfo, setLastLoadInfo] = useState(null);
-  const [tests, setTests] = useState([]);
-  const [runs, setRuns] = useState([]);
-  const [selectedTestId, setSelectedTestId] = useState("");
-  const [testName, setTestName] = useState("");
-  const [testCategory, setTestCategory] = useState("Custom");
-  const [testPrompt, setTestPrompt] = useState("");
-  const [systemPrompt, setSystemPrompt] = useState("");
-  const [temperature, setTemperature] = useState("0.7");
-  const [topP, setTopP] = useState("1");
-  const [topK, setTopK] = useState("");
-  const [minP, setMinP] = useState("");
-  const [repeatPenalty, setRepeatPenalty] = useState("1");
-  const [maxOutputTokens, setMaxOutputTokens] = useState("512");
-  const [reasoning, setReasoning] = useState("auto");
-  const [testSaving, setTestSaving] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [runProgress, setRunProgress] = useState(null);
-  const [liveResponse, setLiveResponse] = useState("");
-  const [liveReasoning, setLiveReasoning] = useState("");
-  const [liveMetrics, setLiveMetrics] = useState(null);
-  const [runError, setRunError] = useState("");
-  const [activeRunId, setActiveRunId] = useState("");
-  const [compareIds, setCompareIds] = useState([]);
-  const [feedbackRating, setFeedbackRating] = useState(null);
-  const [feedbackNotes, setFeedbackNotes] = useState("");
-  const [feedbackSaving, setFeedbackSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
@@ -246,11 +231,15 @@ export default function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [mcpServers, setMcpServers] = useState([]);
+  const [mcpConnections, setMcpConnections] = useState([]);
+  const [mcpTools, setMcpTools] = useState({});
+  const [mcpBusy, setMcpBusy] = useState("");
+  const [mcpError, setMcpError] = useState("");
+  const [mcpMessage, setMcpMessage] = useState("");
   const chatAbortRef = useRef(null);
-  const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
-  const loadedTestIdRef = useRef("");
   const initialConversationRestoreRef = useRef(false);
 
   const refreshConnection = useCallback(async () => {
@@ -271,22 +260,6 @@ export default function App() {
         connected: false, api_mode: "unavailable", models: [], message: error.message,
       });
       return null;
-    }
-  }, []);
-
-  const refreshLabData = useCallback(async () => {
-    try {
-      const [testData, runData] = await Promise.all([
-        apiJson("/api/lab/tests"),
-        apiJson("/api/lab/runs"),
-      ]);
-      setTests(testData.tests || []);
-      setRuns(runData.runs || []);
-      setSelectedTestId((current) => current && (testData.tests || []).some((test) => test.id === current)
-        ? current
-        : (testData.tests?.[0]?.id || ""));
-    } catch (error) {
-      setStatusMessage("Could not load Model Lab data: " + error.message);
     }
   }, []);
 
@@ -317,11 +290,153 @@ export default function App() {
     }
   }, []);
 
+  const refreshMcpData = useCallback(async () => {
+    try {
+      const [serverData, connectionData] = await Promise.all([
+        apiJson("/api/mcp/servers"),
+        apiJson("/api/mcp/connections"),
+      ]);
+      setMcpServers(serverData.servers || []);
+      setMcpConnections(connectionData.connections || []);
+      setMcpError("");
+      return { servers: serverData.servers || [], connections: connectionData.connections || [] };
+    } catch (error) {
+      setMcpError("Could not load MCP configuration: " + error.message);
+      return null;
+    }
+  }, []);
+
+  async function inspectMcpServer(serverId) {
+    setMcpBusy(serverId + ":inspect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const data = await apiJson("/api/mcp/servers/" + encodeURIComponent(serverId) + "/test", { method: "POST" });
+      setMcpTools((current) => ({ ...current, [serverId]: data.tools || [] }));
+      setMcpMessage("Discovered " + (data.visible_tools ?? data.tools?.length ?? 0) + " tool(s).");
+    } catch (error) {
+      setMcpError("Discovery failed: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function addMcpServerFolder() {
+    let selectedPath;
+    try {
+      selectedPath = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose an MCP server folder",
+      });
+    } catch (error) {
+      setMcpError("Could not open the folder picker: " + error.message);
+      return;
+    }
+    if (!selectedPath) return;
+
+    setMcpBusy("add");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const result = await apiJson("/api/mcp/servers/import-directory", {
+        method: "POST",
+        body: JSON.stringify({ path: selectedPath }),
+      });
+      await refreshMcpData();
+      setMcpBusy("");
+      if (result.server) {
+        await connectMcpServer(result.server);
+      }
+      setMcpMessage((result.server?.name || "Server") + " added.");
+    } catch (error) {
+      setMcpError("Could not add this folder: " + error.message);
+      setMcpBusy("");
+    }
+  }
+
+  async function connectMcpServer(server) {
+    if (server.transport !== "stdio" || !server.enabled) return;
+    setMcpBusy(server.id + ":connect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/connect", { method: "POST" });
+      const data = await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/test", { method: "POST" });
+      setMcpTools((current) => ({ ...current, [server.id]: data.tools || [] }));
+      await refreshMcpData();
+      setMcpMessage(server.name + " connected. Approved tools are available to chat.");
+    } catch (error) {
+      setMcpError("Could not connect to " + server.name + ": " + error.message);
+      await refreshMcpData();
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function disconnectMcpServer(server) {
+    setMcpBusy(server.id + ":disconnect");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/connections/" + encodeURIComponent(server.id), { method: "DELETE" });
+      await refreshMcpData();
+      setMcpMessage(server.name + " disconnected.");
+    } catch (error) {
+      setMcpError("Could not disconnect " + server.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function deleteMcpServer(server) {
+    setMcpBusy(server.id + ":delete");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      const result = await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" });
+      setMcpTools((current) => {
+        const next = { ...current };
+        delete next[server.id];
+        return next;
+      });
+      await refreshMcpData();
+      setMcpMessage(result.credential_cleanup_pending
+        ? server.name + " was removed, but one or more saved credentials could not be deleted from the operating-system credential store."
+        : server.name + " removed from Workspace. The external server software was not uninstalled.");
+    } catch (error) {
+      setMcpError("Could not remove " + server.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function setMcpToolApproval(server, tool, enabled) {
+    setMcpBusy(server.id + ":" + tool.name);
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson(
+        "/api/mcp/servers/" + encodeURIComponent(server.id)
+          + "/tools/" + encodeURIComponent(tool.name) + "/permission",
+        { method: "POST", body: JSON.stringify({ enabled }) },
+      );
+      await refreshMcpData();
+      setMcpMessage(
+        tool.name + (enabled ? " is now available to chat." : " is no longer available to chat."),
+      );
+    } catch (error) {
+      setMcpError("Could not update approval for " + tool.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
   useEffect(() => {
     refreshConnection();
-    refreshLabData();
     refreshConversations();
-  }, [refreshConnection, refreshLabData, refreshConversations]);
+    refreshMcpData();
+  }, [refreshConnection, refreshConversations, refreshMcpData]);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -348,26 +463,12 @@ export default function App() {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  useEffect(() => {
-    const test = tests.find((item) => item.id === selectedTestId);
-    if (test && loadedTestIdRef.current !== selectedTestId) {
-      loadedTestIdRef.current = selectedTestId;
-      setTestName(test.name);
-      setTestCategory(test.category || "Custom");
-      setTestPrompt(test.prompt);
-      setSystemPrompt(test.system_prompt || "");
-    }
-  }, [selectedTestId, tests]);
-
   const currentModel = useMemo(
     () => connection.models.find((item) => item.id === selectedModel) || null,
     [connection.models, selectedModel],
   );
   const isLoaded = Boolean(currentModel?.is_loaded);
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
-  const activeRun = runs.find((run) => run.id === activeRunId) || null;
-  const selectedComparisons = runs.filter((run) => compareIds.includes(run.id));
-
   useEffect(() => {
     const maxContext = currentModel?.max_context_length;
     if (maxContext && Number(loadContext) > maxContext) {
@@ -375,12 +476,88 @@ export default function App() {
     }
   }, [currentModel?.id, currentModel?.max_context_length]);
 
-  useEffect(() => {
-    if (activeRun) {
-      setFeedbackRating(activeRun.rating || null);
-      setFeedbackNotes(activeRun.notes || "");
+  async function installRuntime() {
+    if (runtimeBusy) return;
+    setRuntimeBusy(true);
+    setStatusMessage("Setting up the AI engine…");
+    try {
+      await apiJson("/api/runtime/install", { method: "POST" });
+      await refreshConnection();
+      setStatusMessage("The engine is ready. Add a model to continue.");
+    } catch (error) {
+      setStatusMessage("Could not set up the engine: " + error.message);
+    } finally {
+      setRuntimeBusy(false);
     }
-  }, [activeRunId, runs]);
+  }
+
+  async function importModelFile(event) {
+    const file = event.target.files?.[0];
+    if (!file || modelImportBusy) return;
+    setModelImportBusy(true);
+    setStatusMessage("Adding " + file.name + "…");
+    try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await fetch(apiUrl("/api/models/import"), {
+        method: "POST",
+        body: form,
+      });
+      if (!response.ok) {
+        const raw = await response.text();
+        let detail = raw;
+        try { detail = JSON.parse(raw).detail || raw; } catch {}
+        throw new Error(detail || "Model import failed.");
+      }
+      const result = await response.json();
+      await refreshConnection();
+      if (result.model?.id) setSelectedModel(result.model.id);
+      setStatusMessage("Model added.");
+    } catch (error) {
+      setStatusMessage("Could not import model: " + error.message);
+    } finally {
+      event.target.value = "";
+      setModelImportBusy(false);
+    }
+  }
+
+  async function downloadModelFromLink() {
+    const url = modelDownloadUrl.trim();
+    if (!url || modelDownloadBusy) return;
+    setModelDownloadBusy(true);
+    setStatusMessage("Downloading model…");
+    try {
+      const result = await apiJson("/api/models/download", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+      await refreshConnection();
+      if (result.model?.id) setSelectedModel(result.model.id);
+      setModelDownloadUrl("");
+      setStatusMessage("Model added.");
+    } catch (error) {
+      setStatusMessage("Could not download model: " + error.message);
+    } finally {
+      setModelDownloadBusy(false);
+    }
+  }
+
+  async function deleteSelectedModel() {
+    if (!currentModel || isLoaded || modelBusy) return;
+    if (!window.confirm("Remove '" + currentModel.name + "' from Workspace model storage?")) return;
+    setModelBusy(true);
+    setStatusMessage("");
+    try {
+      await apiJson("/api/models/" + encodeURIComponent(currentModel.id), { method: "DELETE" });
+      setSelectedModel("");
+      await refreshConnection();
+      setStatusMessage("Model removed.");
+    } catch (error) {
+      setStatusMessage("Could not remove model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
 
   async function loadSelectedModel() {
     if (!currentModel || modelBusy) return;
@@ -394,14 +571,8 @@ export default function App() {
           context_length: loadContext ? Number(loadContext) : undefined,
         }),
       });
-      setLastLoadInfo({
-        model_id: currentModel.id,
-        load_time_seconds: loadResult.result?.load_time_seconds ?? null,
-        load_config: loadResult.result?.load_config ?? {},
-        resource_metrics: loadResult.resource_metrics ?? null,
-      });
       await refreshConnection();
-      setStatusMessage("Model loaded.");
+      setStatusMessage("Model loaded. You can start chatting.");
     } catch (error) {
       setStatusMessage("Could not load model: " + error.message);
     } finally {
@@ -413,7 +584,7 @@ export default function App() {
     if (!currentModel || modelBusy) return;
     const instance = currentModel.loaded_instances?.[0];
     if (!instance?.id) {
-      setStatusMessage("The runtime did not provide a loaded model instance ID.");
+      setStatusMessage("No model is currently loaded.");
       return;
     }
     setModelBusy(true);
@@ -423,7 +594,6 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ instance_id: instance.id }),
       });
-      setLastLoadInfo((current) => current?.model_id === currentModel.id ? null : current);
       await refreshConnection();
       setStatusMessage("Model unloaded.");
     } catch (error) {
@@ -431,197 +601,6 @@ export default function App() {
     } finally {
       setModelBusy(false);
     }
-  }
-
-  async function deleteSelectedTest() {
-    const selected = tests.find((test) => test.id === selectedTestId);
-    if (!selected || selected.is_builtin) return;
-    if (!window.confirm("Delete the saved test '" + selected.name + "'? Previous test results will be kept.")) return;
-    try {
-      await apiJson("/api/lab/tests/" + encodeURIComponent(selected.id), { method: "DELETE" });
-      loadedTestIdRef.current = "";
-      setSelectedTestId("");
-      await refreshLabData();
-      setStatusMessage("Saved test deleted. Existing test results were kept.");
-    } catch (error) {
-      setStatusMessage("Could not delete test: " + error.message);
-    }
-  }
-
-  async function saveCustomTest() {
-    if (!testName.trim() || !testPrompt.trim() || testSaving) return;
-    setTestSaving(true);
-    try {
-      const selected = tests.find((test) => test.id === selectedTestId);
-      const updating = Boolean(selected && !selected.is_builtin);
-      const url = updating
-        ? "/api/lab/tests/" + encodeURIComponent(selected.id)
-        : "/api/lab/tests";
-      const saved = await apiJson(url, {
-        method: updating ? "PATCH" : "POST",
-        body: JSON.stringify({
-          name: testName.trim(),
-          category: testCategory.trim() || "Custom",
-          prompt: testPrompt,
-          system_prompt: systemPrompt,
-        }),
-      });
-      await refreshLabData();
-      setSelectedTestId(saved.id);
-      setStatusMessage(updating ? "Saved prompt changes." : "Test saved to your prompt library.");
-    } catch (error) {
-      setStatusMessage("Could not save test: " + error.message);
-    } finally {
-      setTestSaving(false);
-    }
-  }
-
-  async function runTest(event) {
-    event?.preventDefault();
-    if (!currentModel || currentModel.type !== "llm" || !isLoaded || running || !testPrompt.trim()) return;
-
-    setRunning(true);
-    setRunError("");
-    setStatusMessage("");
-    setRunProgress({ stage: "starting", progress: 0, label: "Starting test" });
-    setLiveResponse("");
-    setLiveReasoning("");
-    setLiveMetrics(null);
-    setActiveRunId("");
-
-    const controller = new AbortController();
-    runAbortRef.current = controller;
-
-    try {
-      const response = await fetch("/api/lab/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          test_id: selectedTestId || null,
-          test_name: testName.trim() || "Custom test",
-          model: currentModel.id,
-          prompt: testPrompt,
-          system_prompt: systemPrompt,
-          model_load_metrics: lastLoadInfo?.model_id === currentModel.id ? lastLoadInfo : null,
-          temperature: Number(temperature),
-          top_p: Number(topP),
-          top_k: topK.trim() ? Number(topK) : null,
-          min_p: minP.trim() ? Number(minP) : null,
-          repeat_penalty: Number(repeatPenalty),
-          max_output_tokens: Number(maxOutputTokens),
-          reasoning,
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        let detail = await response.text();
-        try { detail = JSON.parse(detail).detail || detail; } catch {}
-        throw new Error(detail || "Test request failed.");
-      }
-      if (!response.body) throw new Error("The model server did not return a response stream.");
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      function processBlock(block) {
-        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
-        if (!line) return;
-        const raw = line.slice(5).trim();
-        if (!raw) return;
-        const event = JSON.parse(raw);
-        if (event.type === "progress") {
-          setRunProgress(event);
-        } else if (event.type === "delta") {
-          setRunProgress((current) => current?.stage === "generating"
-            ? current
-            : { stage: "generating", progress: null, label: "Generating response" });
-          setLiveResponse((current) => current + event.content);
-        } else if (event.type === "reasoning") {
-          setRunProgress((current) => current?.stage === "generating"
-            ? current
-            : { stage: "generating", progress: null, label: "Generating response" });
-          setLiveReasoning((current) => current + event.content);
-        } else if (event.type === "metrics") {
-          setLiveMetrics(event.metrics || null);
-        } else if (event.type === "run_saved") {
-          setActiveRunId(event.run_id);
-        } else if (event.type === "error") {
-          setRunError(event.message || "The model reported an error.");
-        } else if (event.type === "done") {
-          if (event.error) setRunError(event.error);
-          else setRunProgress({ stage: "complete", progress: 1, label: "Test complete" });
-        }
-      }
-
-      while (true) {
-        const { value, done } = await reader.read();
-        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() || "";
-        for (const block of blocks) processBlock(block);
-        if (done) break;
-      }
-      if (buffer.trim()) processBlock(buffer);
-      await refreshLabData();
-    } catch (error) {
-      if (error.name !== "AbortError") setRunError(error.message);
-      else setRunProgress({ stage: "stopped", progress: 0, label: "Test stopped" });
-    } finally {
-      runAbortRef.current = null;
-      setRunning(false);
-      await refreshLabData();
-    }
-  }
-
-  function restoreRunSetup(run) {
-    if (!run) return;
-    setSelectedModel(run.model_key);
-    setTestName(run.test_name || "Restored test");
-    setTestCategory(tests.find((test) => test.id === run.test_id)?.category || "Restored");
-    setTestPrompt(run.prompt || "");
-    setSystemPrompt(run.system_prompt || "");
-    setSelectedTestId(run.test_id || "");
-    loadedTestIdRef.current = run.test_id || "";
-    setTemperature(String(run.settings?.temperature ?? 0.7));
-    setTopP(String(run.settings?.top_p ?? 1));
-    setTopK(run.settings?.top_k == null ? "" : String(run.settings.top_k));
-    setMinP(run.settings?.min_p == null ? "" : String(run.settings.min_p));
-    setRepeatPenalty(String(run.settings?.repeat_penalty ?? 1));
-    setMaxOutputTokens(String(run.settings?.max_output_tokens ?? 512));
-    setReasoning(run.settings?.reasoning_requested || "auto");
-    setLastLoadInfo(run.settings?.model_load_metrics
-      ? { ...run.settings.model_load_metrics, model_id: run.model_key }
-      : null);
-    setActiveRunId("");
-    setLiveResponse("");
-    setLiveReasoning("");
-    setLiveMetrics(null);
-    setRunError("");
-    setStatusMessage("Test setup restored from saved run. Load the selected model if necessary, then run it again.");
-  }
-
-  async function saveFeedback() {
-    if (!activeRun || feedbackSaving) return;
-    setFeedbackSaving(true);
-    try {
-      await apiJson("/api/lab/runs/" + encodeURIComponent(activeRun.id), {
-        method: "PATCH",
-        body: JSON.stringify({ rating: feedbackRating, notes: feedbackNotes }),
-      });
-      await refreshLabData();
-      setStatusMessage("Evaluation saved.");
-    } catch (error) {
-      setStatusMessage("Could not save evaluation: " + error.message);
-    } finally {
-      setFeedbackSaving(false);
-    }
-  }
-
-  function toggleCompare(runId) {
-    setCompareIds((current) => current.includes(runId)
-      ? current.filter((id) => id !== runId)
-      : current.length < 4 ? [...current, runId] : current);
   }
 
   async function openConversation(conversationId) {
@@ -776,7 +755,7 @@ export default function App() {
         body: JSON.stringify({ role: "user", content }),
       });
 
-      const response = await fetch("/api/chat/stream", {
+      const response = await fetch(apiUrl("/api/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -810,7 +789,7 @@ export default function App() {
           metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
         } else if (event.type === "error") {
-          throw new Error(event.message || "Model server error.");
+          throw new Error(event.message || "Model error.");
         }
       }
       while (true) {
@@ -860,10 +839,6 @@ export default function App() {
     setChatDraft("");
   }
 
-  const nativeAvailable = connection.api_mode === "lm_studio_native";
-  const supportedReasoning = currentModel?.reasoning?.allowed_options || [];
-  const runCanStart = Boolean(currentModel && currentModel.type === "llm" && isLoaded && !running && testPrompt.trim());
-
   return (
     <div className="workspace-shell">
       <aside className="workspace-sidebar">
@@ -872,42 +847,24 @@ export default function App() {
           <div><strong>LOCAL AI</strong><span>WORKSPACE</span></div>
         </div>
         <div className="primary-nav">
-          <button className={tab === "lab" ? "active" : ""} type="button" onClick={() => setTab("lab")}>
-            <span>◫</span> Model Lab
-          </button>
           <button className={tab === "chat" ? "active" : ""} type="button" onClick={() => setTab("chat")}>
             <span>▤</span> Chat
+          </button>
+          <button className={tab === "mcp" ? "active" : ""} type="button" onClick={() => { setTab("mcp"); refreshMcpData(); }}>
+            <span>⌘</span> MCP
+          </button>
+          <button className={tab === "settings" ? "active" : ""} type="button" onClick={() => { setTab("settings"); refreshConnection(); }}>
+            <span>⚙</span> Settings
           </button>
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "lab" ? "LOCAL MODEL LIBRARY" : "CONVERSATIONS"}</span>
-          {tab === "lab" && <button type="button" onClick={refreshConnection} title="Refresh models">↻</button>}
+          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : "SETTINGS"}</span>
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
+          {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh servers">↻</button>}
         </div>
 
-        {tab === "lab" ? (
-          <div className="sidebar-model-list">
-            {connection.models.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={"sidebar-model" + (selectedModel === item.id ? " active" : "")}
-                onClick={() => setSelectedModel(item.id)}
-              >
-                <span className="model-dot" />
-                <span className="sidebar-model-text">
-                  <strong>{item.name}</strong>
-                  <small>{item.parameters || item.quantization || item.type}</small>
-                </span>
-                <span className={"mini-state" + (item.is_loaded ? " loaded" : "")} />
-              </button>
-            ))}
-            {!connection.models.length && (
-              <p className="sidebar-empty">{connection.connected ? "No models found." : "Model server unavailable."}</p>
-            )}
-          </div>
-        ) : (
+        {tab === "chat" ? (
           <div className="conversation-history">
             <input
               className="conversation-search"
@@ -938,332 +895,167 @@ export default function App() {
               <p className="sidebar-empty">{conversationSearch.trim() ? "No matching conversations." : "No saved conversations yet."}</p>
             )}
           </div>
-        )}
+        ) : tab === "mcp" ? (
+          <div className="sidebar-model-list">
+            {mcpServers.map((server) => (
+              <button className="sidebar-model" key={server.id} type="button" onClick={() => setTab("mcp")} title={server.name}>
+                <span className="model-dot" />
+                <span className="sidebar-model-text"><strong>{server.name}</strong></span>
+              </button>
+            ))}
+            {!mcpServers.length && <p className="sidebar-empty">No servers added.</p>}
+          </div>
+        ) : null}
 
-        <div className="sidebar-runtime">
-          <div className={"runtime-dot" + (connection.connected ? " online" : "")} />
-          <div><strong>{connection.connected ? "Runtime connected" : "Runtime offline"}</strong><small>{connection.api_mode === "lm_studio_native" ? "LM Studio native API" : connection.api_mode === "openai_compatible" ? "OpenAI-compatible API" : "Not connected"}</small></div>
-        </div>
       </aside>
 
       <main className="workspace-main">
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "lab" ? "Model Lab" : "Chat"}</h1>
+            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : "MCP"}</h1>
           </div>
           <div className="topbar-right">
-            <span className={"connection-pill" + (connection.connected ? " online" : "")}>
-              <i />{connection.connected ? "Connected" : "Disconnected"}
-            </span>
-            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshLabData(); refreshConversations(conversationSearch); }} title="Refresh workspace">↻</button>
+            <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
           </div>
         </header>
 
-        {tab === "lab" ? (
-          <div className="lab-page">
-            {!connection.connected && (
-              <div className="notice error">
-                <strong>LM Studio is not reachable.</strong>
-                <span>Start the Model Server in LM Studio, then refresh the workspace.</span>
-                {connection.message && <small>{connection.message}</small>}
-              </div>
-            )}
-            {connection.connected && !nativeAvailable && (
-              <div className="notice">
-                <strong>Basic compatibility mode.</strong>
-                <span>Chat and simple tests work, but model loading, detailed prompt metrics, and native reasoning streams require LM Studio's native API.</span>
-              </div>
-            )}
-
-            <section className="model-manager panel">
+        {tab === "settings" ? (
+          <div className="settings-page">
+            <section className="panel settings-section">
               <div className="section-heading">
                 <div>
-                  <div className="eyebrow">MODEL MANAGEMENT</div>
-                  <h2>Local models</h2>
-                  <p>Choose a model from your LM Studio library and load it for testing.</p>
+                  <h2>AI engine</h2>
+                  <p>{connection.runtime?.installed
+                    ? (connection.runtime?.runtime_source === "existing"
+                      ? "An existing installation was found and can be used."
+                      : "The engine is ready.")
+                    : "No compatible installation was found. Workspace can set one up for you."}</p>
                 </div>
-                <div className="model-count">{connection.models.length} found</div>
+                <span className={"engine-state" + (connection.runtime?.installed ? " ready" : "")}>
+                  {connection.runtime?.installed ? "Ready" : "Not set up"}
+                </span>
               </div>
-              <div className="model-manager-body">
-                <div className="model-picker-wrap">
-                  <label htmlFor="model-picker">Selected model</label>
-                  <select id="model-picker" value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)}>
-                    <option value="">Choose a model…</option>
-                    {connection.models.map((item) => (
-                      <option key={item.id} value={item.id}>{item.name} {item.is_loaded ? "· Loaded" : ""}</option>
-                    ))}
-                  </select>
-                  {currentModel && (
-                    <div className="selected-model-details">
-                      <ModelMeta model={currentModel} />
-                      <div className="model-detail-line">
-                        <span>{currentModel.publisher || "Local model"}</span>
-                        <span>Max context: {currentModel.max_context_length?.toLocaleString() || "Unknown"}</span>
-                        <ModelStatus loaded={isLoaded} />
-                      </div>
-                      {connection.system_memory && (
-                        <div className="system-memory-summary">
-                          Available RAM: <strong>{connection.system_memory.available_gb} GB</strong>
-                          <span>of {connection.system_memory.total_gb} GB total · {connection.system_memory.used_percent}% used</span>
-                        </div>
-                      )}
-                      {currentModel.size_bytes && (
-                        <p className="model-memory-note">
-                          Model files: {formatBytes(currentModel.size_bytes)}. Actual loading memory can be higher because of runtime overhead and context cache.
-                        </p>
-                      )}
-                      {currentModel.capabilities?.vision && <span className="capability-tag">Vision capable</span>}
-                      {currentModel.capabilities?.trained_for_tool_use && <span className="capability-tag">Tool-use trained</span>}
-                      {currentModel.reasoning?.allowed_options?.length > 0 && (
-                        <span className="capability-tag">Reasoning controls available</span>
-                      )}
-                      {currentModel.type !== "llm" && (
-                        <span className="capability-tag">Not a text-generation model</span>
-                      )}
-                      {lastLoadInfo?.model_id === currentModel.id && lastLoadInfo.load_time_seconds != null && (
-                        <p className="load-result-note">
-                          Last load: {lastLoadInfo.load_time_seconds.toFixed(2)} s
-                          {lastLoadInfo.resource_metrics?.system_ram_increase_gb != null
-                            ? " · RAM change: " + (lastLoadInfo.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + lastLoadInfo.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"
-                            : ""}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div className="model-actions">
-                  {nativeAvailable && (
-                    <div className="load-context">
-                      <label htmlFor="load-context">Context length when loading</label>
-                      <input id="load-context" type="number" min="256" max={currentModel?.max_context_length || 1048576} value={loadContext} onChange={(event) => setLoadContext(event.target.value)} disabled={isLoaded || modelBusy} />
-                      {isLoaded && <small>Unload the model before changing its context length.</small>}
-                    </div>
-                  )}
-                  {isLoaded ? (
-                    <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy || !nativeAvailable}>
-                      {modelBusy ? "Working…" : "Unload model"}
-                    </button>
-                  ) : (
-                    <button className="button primary" type="button" onClick={loadSelectedModel} disabled={!currentModel || modelBusy || !nativeAvailable}>
-                      {modelBusy ? "Loading…" : "Load model"}
-                    </button>
-                  )}
-                </div>
+              <div className="settings-actions">
+                {!connection.runtime?.installed && (
+                  <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
+                    {runtimeBusy ? "Setting up…" : "Set up engine"}
+                  </button>
+                )}
+                <button className="button secondary" type="button" onClick={refreshConnection} disabled={runtimeBusy || modelBusy}>
+                  Check again
+                </button>
               </div>
-              {currentModel?.loaded_instances?.length > 0 && (
-                <div className="loaded-config">
-                  {currentModel.loaded_instances.map((instance) => (
-                    <span key={instance.id}>Instance {instance.id} · Context {instance.config?.context_length?.toLocaleString() || "unspecified"}</span>
+              {runtimeBusy && <p className="inline-hint">Setting up the engine. Keep Workspace open.</p>}
+            </section>
+
+            <section className="panel settings-section">
+              <div className="section-heading">
+                <div>
+                  <h2>Models</h2>
+                  <p>Add a model to Workspace. You can load it after it has been added.</p>
+                </div>
+                <span className="model-count">{connection.models.length} saved</span>
+              </div>
+
+              <div className="model-add-actions">
+                <label className="button secondary" htmlFor="workspace-model-file">
+                  {modelImportBusy ? "Adding…" : "Import from computer"}
+                </label>
+                <input
+                  id="workspace-model-file"
+                  type="file"
+                  accept=".gguf,application/octet-stream"
+                  onChange={importModelFile}
+                  disabled={modelImportBusy}
+                  hidden
+                />
+              </div>
+
+              <form className="model-download-form" onSubmit={(event) => { event.preventDefault(); downloadModelFromLink(); }}>
+                <label htmlFor="model-download-url">Or paste a Hugging Face model link</label>
+                <div className="model-download-row">
+                  <input
+                    id="model-download-url"
+                    type="url"
+                    value={modelDownloadUrl}
+                    onChange={(event) => setModelDownloadUrl(event.target.value)}
+                    placeholder="https://huggingface.co/…/model.gguf"
+                    maxLength={4096}
+                    disabled={modelDownloadBusy}
+                  />
+                  <button className="button primary" type="submit" disabled={!modelDownloadUrl.trim() || modelDownloadBusy}>
+                    {modelDownloadBusy ? "Downloading…" : "Download"}
+                  </button>
+                </div>
+              </form>
+
+              {connection.models.length ? (
+                <div className="settings-model-list">
+                  {connection.models.map((model) => (
+                    <button
+                      type="button"
+                      key={model.id}
+                      className={"settings-model-item" + (selectedModel === model.id ? " selected" : "")}
+                      onClick={() => setSelectedModel(model.id)}
+                    >
+                      <span className="settings-model-name">{model.name}</span>
+                      <span className="settings-model-size">{formatBytes(model.size_bytes)}</span>
+                      <span className={"model-state" + (model.is_loaded ? " loaded" : "")}>
+                        {model.is_loaded ? "Loaded" : "Not loaded"}
+                      </span>
+                    </button>
                   ))}
                 </div>
+              ) : (
+                <div className="empty-state settings-empty">No models added yet.</div>
               )}
-            </section>
 
-            <div className="lab-grid">
-              <section className="test-setup panel">
-                <div className="section-heading">
+              {currentModel && (
+                <div className="settings-selected-model">
                   <div>
-                    <div className="eyebrow">REPEATABLE TESTS</div>
-                    <h2>Test setup</h2>
-                    <p>Use the same prompt and settings across models for a fair comparison.</p>
+                    <strong>{currentModel.name}</strong>
+                    <ModelMeta model={currentModel} />
                   </div>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-picker">Prompt library</label>
-                  <div className="test-picker-row">
-                    <select id="test-picker" value={selectedTestId} onChange={(event) => setSelectedTestId(event.target.value)}>
-                      {tests.map((test) => <option key={test.id} value={test.id}>{test.category} · {test.name}</option>)}
-                    </select>
-                    <button className="button secondary" type="button" onClick={deleteSelectedTest} disabled={!selectedTestId || tests.find((test) => test.id === selectedTestId)?.is_builtin}>
-                      Delete
+                  <div className="settings-model-controls">
+                    <label className="load-context">
+                      Context length
+                      <input
+                        type="number"
+                        min="256"
+                        max={currentModel.max_context_length || 1048576}
+                        value={loadContext}
+                        onChange={(event) => setLoadContext(event.target.value)}
+                        disabled={isLoaded || modelBusy}
+                      />
+                    </label>
+                    {isLoaded ? (
+                      <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
+                        {modelBusy ? "Working…" : "Unload"}
+                      </button>
+                    ) : (
+                      <button
+                        className="button primary"
+                        type="button"
+                        onClick={loadSelectedModel}
+                        disabled={!connection.runtime?.installed || modelBusy}
+                      >
+                        {modelBusy ? "Loading…" : "Load"}
+                      </button>
+                    )}
+                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy}>
+                      Remove
                     </button>
-                  </div>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-name">Test name</label>
-                  <input id="test-name" value={testName} onChange={(event) => setTestName(event.target.value)} maxLength={80} />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="test-prompt">User prompt</label>
-                  <textarea id="test-prompt" value={testPrompt} onChange={(event) => setTestPrompt(event.target.value)} rows={6} />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="system-prompt">System prompt <span className="optional">Optional</span></label>
-                  <textarea id="system-prompt" value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} rows={3} placeholder="No system prompt" />
-                </div>
-
-                <div className="settings-heading">GENERATION SETTINGS</div>
-                <div className="settings-grid">
-                  <div className="form-field">
-                    <label htmlFor="temperature">Temperature</label>
-                    <input id="temperature" type="number" min="0" max="1" step="0.05" value={temperature} onChange={(event) => setTemperature(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="top-p">Top-p</label>
-                    <input id="top-p" type="number" min="0" max="1" step="0.05" value={topP} onChange={(event) => setTopP(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="top-k">Top-k <span className="optional">Optional</span></label>
-                    <input id="top-k" type="number" min="1" max="1000" step="1" value={topK} onChange={(event) => setTopK(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="min-p">Min-p <span className="optional">Optional</span></label>
-                    <input id="min-p" type="number" min="0" max="1" step="0.01" value={minP} onChange={(event) => setMinP(event.target.value)} placeholder="Runtime default" disabled={!nativeAvailable} />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="repeat-penalty">Repeat penalty</label>
-                    <input id="repeat-penalty" type="number" min="0.5" max="2" step="0.05" value={repeatPenalty} onChange={(event) => setRepeatPenalty(event.target.value)} disabled={!nativeAvailable} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="max-output">Maximum output tokens</label>
-                    <input id="max-output" type="number" min="1" max="32768" value={maxOutputTokens} onChange={(event) => setMaxOutputTokens(event.target.value)} required />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="reasoning-mode">Reasoning mode</label>
-                    <select id="reasoning-mode" value={reasoning} onChange={(event) => setReasoning(event.target.value)} disabled={!nativeAvailable}>
-                      <option value="auto">Automatic</option>
-                      {supportedReasoning.map((option) => (
-                        <option value={option} key={option}>{option[0].toUpperCase() + option.slice(1)}</option>
-                      ))}
-                    </select>
-                    {!nativeAvailable && <small>Requires native LM Studio API.</small>}
-                  </div>
-                </div>
-                {!nativeAvailable && <p className="inline-hint">Top-k, min-p and repeat penalty are only sent through the native LM Studio API.</p>}
-
-                <div className="test-actions">
-                  <div className="save-test-controls">
-                    <input value={testCategory} onChange={(event) => setTestCategory(event.target.value)} maxLength={40} aria-label="Test category" placeholder="Category" />
-                    <button className="button secondary" type="button" onClick={saveCustomTest} disabled={!testName.trim() || !testPrompt.trim() || testSaving}>
-                      {testSaving ? "Saving…" : tests.some((test) => test.id === selectedTestId && !test.is_builtin) ? "Save changes" : "Save as test"}
-                    </button>
-                  </div>
-                  <button className="button primary run-button" type="button" onClick={runTest} disabled={!runCanStart}>
-                    {running ? "Running test…" : "Run test"}
-                  </button>
-                </div>
-                {!currentModel && <p className="inline-hint">Select a local model to begin.</p>}
-                {currentModel && currentModel.type !== "llm" && <p className="inline-hint">This model type cannot be tested with text prompts. Choose an LLM instead.</p>}
-                {currentModel && currentModel.type === "llm" && !isLoaded && <p className="inline-hint">Load this model before running a test.</p>}
-                {statusMessage && <p className="status-message">{statusMessage}</p>}
-              </section>
-
-              <section className="test-result panel">
-                <div className="section-heading">
-                  <div>
-                    <div className="eyebrow">LIVE OUTPUT</div>
-                    <h2>Test result</h2>
-                    <p>{currentModel?.name || "No model selected"} · {testName || "No test selected"}</p>
-                  </div>
-                  {(liveResponse || activeRun?.response_text) && (
-                    <div className="result-actions">
-                      <button className="copy-button" type="button" onClick={() => copyText(liveResponse || activeRun?.response_text || "")}>Copy response</button>
-                      {activeRun && <button className="button secondary" type="button" onClick={() => restoreRunSetup(activeRun)}>Restore setup</button>}
-                    </div>
-                  )}
-                  {running && <span className="running-indicator"><i /> Running</span>}
-                </div>
-                {runProgress && (
-                  <div className="progress-block">
-                    <div className="progress-label"><span>{runProgress.label}</span>{runProgress.progress != null ? <span>{Math.round(runProgress.progress * 100)}%</span> : null}</div>
-                    {runProgress.progress != null && <div className="progress-track"><div style={{ width: Math.max(0, Math.min(100, runProgress.progress * 100)) + "%" }} /></div>}
-                  </div>
-                )}
-                {runError && <div className="notice error">{runError}</div>}
-                <div className="result-text">
-                  {liveResponse || (running && !liveReasoning ? "Waiting for the model…" : "") || (activeRun?.response_text || "")}
-                  {!liveResponse && !running && !activeRun && !runError && <span className="placeholder-text">Run a test to see the model's answer here.</span>}
-                </div>
-                {(liveReasoning || activeRun?.reasoning_text) && (
-                  <ReasoningPanel text={liveReasoning || activeRun?.reasoning_text} />
-                )}
-                {liveMetrics && <ResponseMetrics metrics={liveMetrics} />}
-                {activeRun && !liveMetrics && <ResponseMetrics metrics={activeRun.metrics} />}
-                {running && (
-                  <button className="button stop-button" type="button" onClick={() => runAbortRef.current?.abort()}>
-                    Stop test
-                  </button>
-                )}
-                {activeRun && (
-                  <div className="evaluation-box">
-                    <div className="settings-heading">YOUR QUALITY EVALUATION</div>
-                    <div className="rating-row">
-                      <span>Quality</span>
-                      {[1, 2, 3, 4, 5].map((value) => (
-                        <button key={value} type="button" className={feedbackRating === value ? "rating active" : "rating"} onClick={() => setFeedbackRating(value)}>{value}</button>
-                      ))}
-                      <span className="rating-caption">1 = poor · 5 = excellent</span>
-                    </div>
-                    <textarea value={feedbackNotes} onChange={(event) => setFeedbackNotes(event.target.value)} rows={2} placeholder="Notes: accuracy, instruction following, style, mistakes…" />
-                    <button className="button secondary" type="button" onClick={saveFeedback} disabled={feedbackSaving}>
-                      {feedbackSaving ? "Saving…" : "Save evaluation"}
-                    </button>
-                  </div>
-                )}
-              </section>
-            </div>
-
-            <section className="run-history panel">
-              <div className="section-heading">
-                <div>
-                  <div className="eyebrow">SAVED RESULTS</div>
-                  <h2>Test history</h2>
-                  <p>Each run preserves its prompt, model, settings, reasoning, response, and metrics.</p>
-                </div>
-                <div className="history-actions">
-                  <span>{runs.length} runs saved</span>
-                  {compareIds.length > 0 && <button className="button secondary" type="button" onClick={() => setCompareIds([])}>Clear comparison</button>}
-                </div>
-              </div>
-              {compareIds.length > 1 && (
-                <div className="comparison-section">
-                  <div className="comparison-title">Side-by-side comparison ({compareIds.length})</div>
-                  <div className="comparison-grid">
-                    {selectedComparisons.map((run) => (
-                      <article className="comparison-card" key={run.id}>
-                        <strong>{run.model_name}</strong>
-                        <span>{run.test_name} · {run.rating ? run.rating + "/5" : "Not rated"}</span>
-                        <div className="comparison-prompt"><strong>Prompt</strong>{run.prompt}</div>
-                        <div className="comparison-settings">
-                          {run.settings?.model_parameters || "—"} · {formatQuantization(run.settings?.model_quantization)} · Context {run.settings?.context_length?.toLocaleString?.() || "—"}<br />
-                          Temp {run.settings?.temperature ?? "—"} · Top-p {run.settings?.top_p ?? "—"} · Top-k {run.settings?.top_k ?? "Default"} · Min-p {run.settings?.min_p ?? "Default"} · Repeat {run.settings?.repeat_penalty ?? "—"} · Max {run.settings?.max_output_tokens ?? "—"} · Reasoning {run.settings?.reasoning_requested || run.settings?.reasoning_default || "Automatic"}<br />
-                          Model load: {run.settings?.model_load_metrics?.load_time_seconds == null
-                            ? "Not measured in workspace"
-                            : run.settings.model_load_metrics.load_time_seconds.toFixed(2) + " s"} · RAM change: {run.settings?.model_load_metrics?.resource_metrics?.system_ram_increase_gb == null
-                            ? "—"
-                            : (run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb >= 0 ? "+" : "") + run.settings.model_load_metrics.resource_metrics.system_ram_increase_gb.toFixed(2) + " GB"}
-                        </div>
-                        <p>{run.response_text || "(No response text)"}</p>
-                        <ReasoningPanel text={run.reasoning_text} />
-                        <ResponseMetrics metrics={run.metrics} compact />
-                      </article>
-                    ))}
                   </div>
                 </div>
               )}
-              <div className="run-list">
-                {runs.map((run) => (
-                  <RunCard
-                    key={run.id}
-                    run={run}
-                    active={run.id === activeRunId}
-                    comparing={compareIds.includes(run.id)}
-                    onOpen={() => {
-                      setActiveRunId(run.id);
-                      setLiveResponse("");
-                      setLiveReasoning("");
-                      setLiveMetrics(null);
-                    }}
-                    onCompare={() => toggleCompare(run.id)}
-                  />
-                ))}
-                {!runs.length && <div className="empty-state">No test runs saved yet. Run your first prompt above.</div>}
-              </div>
-              <p className="comparison-hint">Select Compare on two or more runs to compare their answers and measurements. Runs are performed one at a time to avoid competing for your system memory.</p>
+              {statusMessage && <p className="status-message">{statusMessage}</p>}
+              {!connection.runtime?.installed && connection.models.length > 0 && (
+                <p className="inline-hint">Set up the engine above to load a model.</p>
+              )}
             </section>
           </div>
-        ) : (
+        ) : tab === "chat" ? (
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
@@ -1277,16 +1069,11 @@ export default function App() {
                   {!loadedModels.length && <option value="">No loaded models</option>}
                   {loadedModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select>
-                {connection.api_mode === "lm_studio_native" ? (
-                  <span className="chat-integrations-note">
-                    {connection.integrations?.length
-                      ? connection.integrations.length + " LM Studio MCP integration(s) available"
-                      : "No MCP servers registered in LM Studio"}
-                  </span>
-                ) : (
-                  <span className="chat-integrations-note">MCP integrations require LM Studio's native API.</span>
-                )}
+                <span className="chat-integrations-note">Workspace-managed MCP tools are available when approved.</span>
               </div>
+              {!loadedModels.length && (
+                <button className="button primary" type="button" onClick={() => setTab("settings")}>Add or load a model</button>
+              )}
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
             <section className="chat-area">
@@ -1294,7 +1081,7 @@ export default function App() {
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
                   <h2>Chat with your model</h2>
-                  <p>Use the Model Lab for repeatable tests and saved comparisons.</p>
+                  <p>{loadedModels.length ? "Your conversations stay on this computer." : "Add and load a model in Settings to start chatting."}</p>
                 </div>
               ) : (
                 <div className="chat-message-list">
@@ -1330,7 +1117,7 @@ export default function App() {
                   }
                 }}
                 rows={3}
-                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Model Lab first…"}
+                placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Settings first…"}
                 disabled={chatSending || !loadedModels.length}
               />
               <div className="composer-bottom">
@@ -1345,7 +1132,92 @@ export default function App() {
               </div>
             </form>
           </div>
+        ) : (
+          <div className="mcp-page">
+            <section className="panel mcp-overview">
+              <div className="section-heading">
+                <div>
+                  <h2>MCP servers</h2>
+                  <p>Select the folder that contains a local server.</p>
+                </div>
+                <button className="button primary" type="button" onClick={addMcpServerFolder} disabled={Boolean(mcpBusy)}>
+                  {mcpBusy === "add" ? "Adding…" : "Add server"}
+                </button>
+              </div>
+              {mcpError && <p className="status-message error">{mcpError}</p>}
+              {mcpMessage && <p className="mcp-status-message">{mcpMessage}</p>}
+              {!mcpServers.length ? (
+                <div className="empty-state mcp-empty">No servers added yet.</div>
+              ) : (
+                <div className="mcp-server-list">
+                  {mcpServers.map((server) => {
+                    const connectionState = mcpConnections.find((item) => item.server_id === server.id);
+                    const connected = connectionState?.connected === true;
+                    const tools = mcpTools[server.id] || [];
+                    const busy = mcpBusy.startsWith(server.id + ":");
+                    return (
+                      <article className="mcp-server-card" key={server.id}>
+                        <div className="mcp-server-heading">
+                          <div>
+                            <h3>{server.name}</h3>
+                            <div className="mcp-server-meta">
+                              {connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
+                            </div>
+                          </div>
+                          <span className={"mcp-state-pill" + (connected ? " connected" : "")}>
+                            {connected ? "Ready" : server.enabled ? "Stopped" : "Disabled"}
+                          </span>
+                        </div>
+                        <div className="mcp-server-actions">
+                          {connected ? (
+                            <button className="button secondary" type="button" onClick={() => disconnectMcpServer(server)} disabled={busy || Boolean(mcpBusy)}>
+                              {mcpBusy === server.id + ":disconnect" ? "Stopping…" : "Stop"}
+                            </button>
+                          ) : (
+                            <button className="button primary" type="button" onClick={() => connectMcpServer(server)} disabled={!server.enabled || busy || Boolean(mcpBusy)}>
+                              {mcpBusy === server.id + ":connect" ? "Starting…" : "Start"}
+                            </button>
+                          )}
+                          <button className="button secondary" type="button" onClick={() => {
+                            if (window.confirm("Remove " + server.name + "?")) deleteMcpServer(server);
+                          }} disabled={Boolean(mcpBusy)}>
+                            Remove
+                          </button>
+                        </div>
+                        {tools.length > 0 && (
+                          <div className="mcp-tools">
+                            <div className="mcp-tools-heading">Available tools</div>
+                            {tools.map((tool) => {
+                              const approved = (server.allowed_tools || []).includes(tool.name);
+                              return (
+                                <div className="mcp-tool-row" key={tool.name}>
+                                  <div className="mcp-tool-main">
+                                    <strong>{tool.name}</strong>
+                                    {tool.description && <p>{tool.description}</p>}
+                                  </div>
+                                  <label className="mcp-approval">
+                                    <input
+                                      type="checkbox"
+                                      checked={approved}
+                                      disabled={!server.enabled || Boolean(mcpBusy)}
+                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                    />
+                                    <span>{approved ? "Allow" : "Off"}</span>
+                                  </label>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
         )}
+
       </main>
     </div>
   );
