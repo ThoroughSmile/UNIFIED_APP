@@ -35,6 +35,16 @@ from mcp_services import (
     MCPConfigService,
 )
 
+from mcp_discovery import (
+    MCPDiscoveryDisabledError,
+    MCPDiscoveryError,
+    MCPDiscoveryNotFoundError,
+    MCPDiscoveryService,
+)
+from mcp_http import MCPHTTPProbe, MCPHTTPProbeError
+from mcp_processes import MCPProcessSupervisor
+from mcp_stdio import MCPStdioProbe, MCPStdioProbeError
+
 APP_NAME = "Local AI Workspace API"
 MODEL_SERVER_URL = os.getenv("MODEL_SERVER_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
 MODEL_SERVER_API_KEY = os.getenv("MODEL_SERVER_API_KEY", "").strip()
@@ -46,6 +56,12 @@ MCP_CONFIG_PATH = Path(
     os.getenv("WORKSPACE_MCP_CONFIG_PATH", str(DEFAULT_DATA_DIR / "mcp_servers.json"))
 ).expanduser()
 mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
+mcp_process_supervisor = MCPProcessSupervisor()
+mcp_discovery_service = MCPDiscoveryService(
+    mcp_config_service,
+    MCPStdioProbe(mcp_config_service, mcp_process_supervisor),
+    MCPHTTPProbe(mcp_config_service),
+)
 DATABASE_PATH = Path(os.getenv("WORKSPACE_DB_PATH", str(DEFAULT_DATA_DIR / "workspace.sqlite3")))
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
@@ -1462,6 +1478,23 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except MCPConfigError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/test")
+def test_mcp_server(server_id: str) -> dict:
+    """Run one-shot MCP discovery and return safe tool metadata; never invoke tools."""
+    try:
+        return mcp_discovery_service.test_server(server_id)
+    except MCPDiscoveryNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPDiscoveryDisabledError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 @app.delete("/api/mcp/servers/{server_id}")
