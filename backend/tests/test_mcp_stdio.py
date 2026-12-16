@@ -29,10 +29,41 @@ def make_server_script(*, repeat_cursor=False, malformed_json=False):
         return """import json, sys
 for raw in sys.stdin:
     request = json.loads(raw)
-    if request.get('method') == 'initialize':
+    if request.get('method') == 'server/discover':
         print('this is not JSON-RPC', flush=True)
         break
 """
+def make_modern_server_script():
+    return """import json, sys
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'server/discover':
+        result = {
+            'resultType': 'complete',
+            'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {'listChanged': False}},
+            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'modern-fixture', 'version': '1'}},
+            'ttlMs': 60000,
+            'cacheScope': 'public',
+        }
+    elif method == 'tools/list':
+        metadata = request.get('params', {}).get('_meta', {})
+        if metadata.get('io.modelcontextprotocol/protocolVersion') != '2026-07-28':
+            raise SystemExit(3)
+        result = {
+            'resultType': 'complete',
+            'tools': [{'name': 'modern_read', 'description': 'modern protocol tool'}],
+        }
+    elif method == 'initialize':
+        raise SystemExit(4)
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
+"""
+
+
     cursor_result = (
         '{"tools":[{"name":"second_tool","description":"second"}],"nextCursor":"next"}'
         if repeat_cursor
@@ -43,6 +74,13 @@ for raw in sys.stdin:
     request = json.loads(raw)
     method = request.get('method')
     request_id = request.get('id')
+    if method == 'server/discover':
+        print(json.dumps({{
+            'jsonrpc': '2.0',
+            'id': request_id,
+            'error': {{'code': -32601, 'message': 'Method not found'}},
+        }}), flush=True)
+        continue
     if method == 'initialize':
         result = {{
             'protocolVersion': '2025-11-25',
@@ -102,6 +140,18 @@ class MCPStdioProbeTests(unittest.TestCase):
             [tool["name"] for tool in result.tools],
             ["read_file", "second_tool"],
         )
+        self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_modern_server_discover_negotiates_per_request_metadata(self):
+        _, supervisor, probe, server = self._fixture(make_modern_server_script())
+
+        result = probe.discover_tools(server["id"])
+
+        self.assertEqual(result.protocol_era, "modern")
+        self.assertEqual(result.protocol_version, "2026-07-28")
+        self.assertEqual(result.total_tools, 1)
+        self.assertEqual(result.page_count, 1)
+        self.assertEqual([tool["name"] for tool in result.tools], ["modern_read"])
         self.assertIsNone(supervisor.get(server["id"]))
 
     def test_repeated_cursor_is_rejected_and_process_is_stopped(self):
