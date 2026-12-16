@@ -100,16 +100,28 @@ def _safe_extract_zip(archive: Path, destination: Path) -> None:
                 shutil.copyfileobj(source, output, CHUNK_BYTES)
 
 
+def _safe_tar_symlink_target(root: Path, link_path: Path, link_name: str) -> Path:
+    """Resolve a relative tar symlink target and keep it inside the extraction root."""
+    raw = str(link_name or "")
+    relative = PurePosixPath(raw.replace("\\", "/"))
+    if not raw or relative.is_absolute() or "\x00" in raw or (relative.parts and ":" in relative.parts[0]):
+        raise LlamaRuntimeError("The llama.cpp runtime archive contains an unsafe symbolic link.")
+    resolved = (link_path.parent / Path(*relative.parts)).resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise LlamaRuntimeError("The llama.cpp runtime archive contains an unsafe symbolic link.")
+    return resolved
+
+
 def _safe_extract_tar(archive: Path, destination: Path) -> None:
     expanded = 0
+    pending_hardlinks: list[tuple[tarfile.TarInfo, Path]] = []
+    root = destination.resolve()
     with tarfile.open(archive, "r:gz") as bundle:
         entries = bundle.getmembers()
         if len(entries) > MAX_RUNTIME_ARCHIVE_ENTRIES:
             raise LlamaRuntimeError("The llama.cpp runtime archive contains too many files.")
         for entry in entries:
             target = _safe_archive_path(destination, entry.name)
-            if entry.issym() or entry.islnk() or not (entry.isdir() or entry.isfile()):
-                raise LlamaRuntimeError("The llama.cpp runtime archive contains an unsupported file type.")
             expanded += entry.size
             if expanded > MAX_RUNTIME_EXPANDED_BYTES:
                 raise LlamaRuntimeError("The llama.cpp runtime archive expands beyond the safety limit.")
@@ -117,13 +129,60 @@ def _safe_extract_tar(archive: Path, destination: Path) -> None:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
+            if entry.issym():
+                _safe_tar_symlink_target(root, target, entry.linkname)
+                if target.exists() or target.is_symlink():
+                    raise LlamaRuntimeError("The llama.cpp runtime archive contains duplicate paths.")
+                try:
+                    target.symlink_to(entry.linkname)
+                except (OSError, NotImplementedError) as error:
+                    raise LlamaRuntimeError(
+                        f"Could not create an internal llama.cpp runtime link '{entry.name}': {error}"
+                    ) from error
+                continue
+            if entry.islnk():
+                pending_hardlinks.append((entry, target))
+                continue
+            if not entry.isfile():
+                raise LlamaRuntimeError(
+                    f"The llama.cpp runtime archive contains an unsupported file type at '{entry.name}'."
+                )
             source = bundle.extractfile(entry)
             if source is None:
-                raise LlamaRuntimeError("A file in the llama.cpp runtime archive could not be read.")
+                raise LlamaRuntimeError(
+                    f"A file in the llama.cpp runtime archive could not be read: '{entry.name}'."
+                )
             with source, target.open("xb") as output:
                 shutil.copyfileobj(source, output, CHUNK_BYTES)
             if os.name != "nt":
                 target.chmod(entry.mode & 0o755)
+
+    # Resolve hardlinks after ordinary files so archive member ordering is irrelevant.
+    unresolved = pending_hardlinks
+    while unresolved:
+        remaining: list[tuple[tarfile.TarInfo, Path]] = []
+        created = 0
+        for entry, target in unresolved:
+            link_target = _safe_archive_path(destination, entry.linkname)
+            if link_target.is_symlink():
+                raise LlamaRuntimeError("The llama.cpp runtime archive contains an unsafe hard link.")
+            if link_target.is_file():
+                if target.exists() or target.is_symlink():
+                    raise LlamaRuntimeError("The llama.cpp runtime archive contains duplicate paths.")
+                try:
+                    os.link(link_target, target)
+                except OSError as error:
+                    raise LlamaRuntimeError(
+                        f"Could not create an internal llama.cpp runtime hard link '{entry.name}': {error}"
+                    ) from error
+                created += 1
+            else:
+                remaining.append((entry, target))
+        if not remaining:
+            break
+        if not created:
+            raise LlamaRuntimeError("The llama.cpp runtime archive contains an unresolved hard link.")
+        unresolved = remaining
 
 
 class LlamaCppRuntimeManager:
@@ -245,8 +304,15 @@ class LlamaCppRuntimeManager:
                 if not binaries:
                     raise LlamaRuntimeError("The downloaded archive does not contain llama-server.")
                 binary = sorted(binaries, key=lambda item: (len(item.parts), str(item)))[0]
-                if binary.stat().st_size < 1_000_000:
-                    raise LlamaRuntimeError("The downloaded llama-server executable is unexpectedly small.")
+                if not binary.is_file() or binary.is_symlink():
+                    raise LlamaRuntimeError("The downloaded llama-server path is not a regular executable file.")
+                with binary.open("rb") as executable_file:
+                    signature = executable_file.read(4)
+                expected_signature = b"MZ" if os.name == "nt" else b"\\x7fELF"
+                if not signature.startswith(expected_signature):
+                    raise LlamaRuntimeError(
+                        "The downloaded llama-server executable has an unexpected file signature."
+                    )
                 if os.name != "nt":
                     binary.chmod(binary.stat().st_mode | 0o100)
 

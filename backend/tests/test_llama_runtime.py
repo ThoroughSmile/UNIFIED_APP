@@ -2,6 +2,7 @@ import io
 import os
 import platform
 import subprocess
+import tarfile
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,38 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         for name in ("../escape.exe", "/absolute.exe", "folder/../../escape.exe"):
             with self.subTest(name=name), self.assertRaises(LlamaRuntimeError):
                 _safe_archive_path(root, name)
+
+    def test_tar_extractor_accepts_only_internal_relative_symlinks(self):
+        archive_path = Path(self.temp.name) / "internal-links.tar.gz"
+        root = Path(self.temp.name) / "safe-extract"
+        payload = b"binary payload"
+        with tarfile.open(archive_path, "w:gz") as archive:
+            binary = tarfile.TarInfo("runtime/lib/libggml.so.0")
+            binary.size = len(payload)
+            archive.addfile(binary, io.BytesIO(payload))
+            link = tarfile.TarInfo("runtime/lib/libggml.so")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "libggml.so.0"
+            archive.addfile(link)
+        root.mkdir()
+        from llama_runtime import _safe_extract_tar
+        _safe_extract_tar(archive_path, root)
+        linked = root / "runtime" / "lib" / "libggml.so"
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(linked.read_bytes(), payload)
+
+    def test_tar_extractor_rejects_symlinks_that_escape_the_runtime_root(self):
+        archive_path = Path(self.temp.name) / "escaping-link.tar.gz"
+        root = Path(self.temp.name) / "unsafe-extract"
+        with tarfile.open(archive_path, "w:gz") as archive:
+            link = tarfile.TarInfo("runtime/bin/llama-server")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../../../outside"
+            archive.addfile(link)
+        root.mkdir()
+        from llama_runtime import _safe_extract_tar
+        with self.assertRaisesRegex(LlamaRuntimeError, "unsafe symbolic link"):
+            _safe_extract_tar(archive_path, root)
 
     def test_model_import_requires_gguf_header(self):
         with self.assertRaisesRegex(LlamaRuntimeError, "GGUF header"):
