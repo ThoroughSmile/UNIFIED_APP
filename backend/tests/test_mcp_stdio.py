@@ -33,37 +33,6 @@ for raw in sys.stdin:
         print('this is not JSON-RPC', flush=True)
         break
 """
-def make_modern_server_script():
-    return """import json, sys
-for raw in sys.stdin:
-    request = json.loads(raw)
-    method = request.get('method')
-    request_id = request.get('id')
-    if method == 'server/discover':
-        result = {
-            'resultType': 'complete',
-            'supportedVersions': ['2026-07-28'],
-            'capabilities': {'tools': {'listChanged': False}},
-            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'modern-fixture', 'version': '1'}},
-            'ttlMs': 60000,
-            'cacheScope': 'public',
-        }
-    elif method == 'tools/list':
-        metadata = request.get('params', {}).get('_meta', {})
-        if metadata.get('io.modelcontextprotocol/protocolVersion') != '2026-07-28':
-            raise SystemExit(3)
-        result = {
-            'resultType': 'complete',
-            'tools': [{'name': 'modern_read', 'description': 'modern protocol tool'}],
-        }
-    elif method == 'initialize':
-        raise SystemExit(4)
-    else:
-        continue
-    print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
-"""
-
-
     cursor_result = (
         '{"tools":[{"name":"second_tool","description":"second"}],"nextCursor":"next"}'
         if repeat_cursor
@@ -102,6 +71,37 @@ for raw in sys.stdin:
     else:
         continue
     print(json.dumps({{'jsonrpc': '2.0', 'id': request_id, 'result': result}}), flush=True)
+"""
+
+
+def make_modern_server_script():
+    return """import json, sys
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'server/discover':
+        result = {
+            'resultType': 'complete',
+            'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {'listChanged': False}},
+            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'modern-fixture', 'version': '1'}},
+            'ttlMs': 60000,
+            'cacheScope': 'public',
+        }
+    elif method == 'tools/list':
+        metadata = request.get('params', {}).get('_meta', {})
+        if metadata.get('io.modelcontextprotocol/protocolVersion') != '2026-07-28':
+            raise SystemExit(3)
+        result = {
+            'resultType': 'complete',
+            'tools': [{'name': 'modern_read', 'description': 'modern protocol tool'}],
+        }
+    elif method == 'initialize':
+        raise SystemExit(4)
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
 """
 
 
