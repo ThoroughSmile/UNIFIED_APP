@@ -1,15 +1,20 @@
+import io
 import json
+import queue
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from mcp_services import MCPConfigRepository, MCPConfigService
-from mcp_stdio import MCPStdioProbe, MCPStdioProbeError
+from mcp_stdio import MCPRequestTimeout, MCPStdioProbe, MCPStdioProbeError
 from mcp_processes import MCPProcessSupervisor
 
 
@@ -141,6 +146,83 @@ class MCPStdioProbeTests(unittest.TestCase):
             ["read_file", "second_tool"],
         )
         self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_timed_out_stdio_request_sends_cancellation_notification(self):
+        probe = MCPStdioProbe(
+            config_service=object(),
+            request_timeout=0.01,
+            total_timeout=1.0,
+        )
+        stdin = io.StringIO()
+        managed = SimpleNamespace(
+            server_id="timeout-fixture",
+            process=SimpleNamespace(
+                poll=lambda: None,
+                stdin=stdin,
+            ),
+            is_running=True,
+            diagnostics=lambda: [],
+        )
+        reader = SimpleNamespace(
+            events=queue.Queue(),
+            expect=Mock(),
+        )
+
+        with self.assertRaises(MCPRequestTimeout):
+            probe._request(
+                managed,
+                reader,
+                17,
+                "tools/list",
+                {},
+                time.monotonic() + 1.0,
+            )
+
+        messages = [
+            json.loads(line)
+            for line in stdin.getvalue().splitlines()
+        ]
+        self.assertEqual(messages[0]["method"], "tools/list")
+        self.assertEqual(messages[1]["method"], "notifications/cancelled")
+        self.assertEqual(messages[1]["params"]["requestId"], 17)
+
+    def test_legacy_initialize_timeout_does_not_send_cancellation_notification(self):
+        probe = MCPStdioProbe(
+            config_service=object(),
+            request_timeout=0.01,
+            total_timeout=1.0,
+        )
+        stdin = io.StringIO()
+        managed = SimpleNamespace(
+            server_id="initialize-timeout-fixture",
+            process=SimpleNamespace(
+                poll=lambda: None,
+                stdin=stdin,
+            ),
+            is_running=True,
+            diagnostics=lambda: [],
+        )
+        reader = SimpleNamespace(
+            events=queue.Queue(),
+            expect=Mock(),
+        )
+
+        with self.assertRaises(MCPRequestTimeout):
+            probe._request(
+                managed,
+                reader,
+                2,
+                "initialize",
+                {},
+                time.monotonic() + 1.0,
+                cancellable=False,
+            )
+
+        messages = [
+            json.loads(line)
+            for line in stdin.getvalue().splitlines()
+        ]
+        self.assertEqual([message["method"] for message in messages], ["initialize"])
 
     def test_modern_server_discover_negotiates_per_request_metadata(self):
         _, supervisor, probe, server = self._fixture(make_modern_server_script())
