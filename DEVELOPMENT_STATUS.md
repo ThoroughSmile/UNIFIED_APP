@@ -1,119 +1,144 @@
-# AI Workspace — Development Status & Windows Test Checkpoint
+# AI Workspace — Development Checkpoint
 
-**Updated:** December 16, 2026 — verified current PR head and rebuilt installer  
+**Updated:** December 16, 2026 — simplified interface and setup iteration  
 **Repository:** `ThoroughSmile/UNIFIED_APP`  
 **Branch:** `architecture/normalized-runtime-events`  
 **PR:** [#8 — Complete shared runtime, MCP and Windows desktop foundation](https://github.com/ThoroughSmile/UNIFIED_APP/pull/8)  
-**Verified branch/source head:** `6627b41b62ef040ba4687d4782ebd60a463d017c`  
-**PR state:** Open, unmerged. Do not merge without explicit user instruction.
+**Application source under verification:** `48b7a97e1d1861bcedf1c1bf6fc29cb872332177`  
+**PR state:** Open and unmerged. Do not merge without explicit user instruction.
 
 ## Current status
 
-**The application is a candidate for the first installed Windows hands-on test.** The app-managed llama.cpp runtime path has implementation and live CI coverage on Windows and Ubuntu. The exact current PR head also has a successful Windows installer build and packaged-backend smoke test.
+The requested interface and setup changes have been implemented in the branch. Backend tests and frontend production builds have passed on Windows and Ubuntu in CI run [49929344386](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49929344386).
 
-This is not the same as completed user acceptance. The installed GUI, first-run download on the user's machine, import of the user's own GGUF, local inference performance, conversation relaunch, and MCP acceptance have not yet been manually verified on the user's Windows installation.
+**The Windows installer build is still in progress in that run.** The application is not being marked ready for another Windows installation until the Tauri installer build, packaged-backend smoke test, and artifact verification complete successfully. No installer from this iteration is approved for download yet.
 
-## What the program is
+## User-facing application structure
 
-AI Workspace is a local-first desktop AI application. It combines a React/Vite interface, a FastAPI backend, a Tauri 2 Windows desktop host, local conversation storage, a model testing area, and app-managed MCP coordination.
+The main navigation is now limited to three areas:
 
-For local inference, **Workspace manages llama.cpp itself**. LM Studio is not required and is not used in the active local inference path. The user controls runtime setup, GGUF import, model loading, Chat, and Model Lab from Workspace rather than operating a separate model-management program.
+- **Chat** — conversations and model interaction.
+- **MCP** — add a local MCP server by selecting its folder; manage its connection and available tools.
+- **Settings** — engine detection/setup and model management.
 
-### How local inference works
+**Model Lab has been removed from the user-facing application.** It is not a navigation item or a page. Runtime and model controls previously exposed there now live in Settings.
 
-1. The Windows installer installs the Tauri desktop application and its bundled Python/FastAPI backend sidecar.
-2. On first use, the user selects **Install runtime** in Model Lab. Workspace downloads its pinned llama.cpp b13382 Windows x64 CPU package, verifies its SHA-256 digest, safely extracts it, and stores it under the current user's Workspace data directory.
-3. The user selects **Choose GGUF file**. Workspace copies the selected local `.gguf` file into its own model library and validates the GGUF header. The original file is not moved or modified.
-4. The user selects the imported model, chooses a context length, and selects **Load model**.
-5. The backend starts its own `llama-server` process on loopback using a dynamically selected local port. Workspace checks server health and confirms that the server advertises the model it intended to load.
-6. Chat and Model Lab send requests through the Workspace backend to that private managed server. Responses stream back into the UI.
-7. Workspace tracks the process it started, stops only that owned process, and shuts it down when the app closes. It also revalidates process identity when recovering state after a backend restart.
+The interface no longer shows the conflicting top-right Connected/Disconnected indicator and bottom-left runtime-ready indicator. The confusing MCP security paragraph and the setup forms for manual display name, transport, command, arguments, and environment variables have been removed from the MCP page.
 
-There is no external model-server URL to configure, no LM Studio process to start, and no separate inference service for the user to operate.
+## Runtime and model setup
 
-### What the application currently includes
+### Existing llama.cpp installation detection
 
-**Model Lab**
-- Install the managed llama.cpp runtime.
-- Import, list, load, unload, and remove local GGUF models.
-- One active model at a time.
-- Built-in test prompts for speed, instruction following, reasoning, coding, and summarization, plus custom prompts.
-- Sampling controls, output-token and context-length controls, streamed output, and cancellation.
-- Saved test runs, response ratings, notes, comparisons, and available runtime/model metadata.
-- CPU and RAM observations. These are whole-system observations, not per-process metrics.
+When Workspace starts or refreshes its status, the runtime manager checks for a compatible `llama-server` executable. It checks PATH, configured environment overrides, and common Windows/Linux installation locations, including common `llama.cpp` build directories.
 
-**Chat and local data**
-- Chat uses the same Workspace-managed model runtime as Model Lab.
-- Conversations are stored in a local SQLite database and restored after app restart.
-- Conversation search, rename, delete, JSON export, and message copy.
-- MCP tool activity is displayed separately from assistant responses.
+- If found, Workspace reports that an existing installation is available and uses that executable when a model is loaded.
+- If no compatible executable is found, Settings offers **Set up engine**. This downloads and verifies the pinned Workspace-managed llama.cpp runtime.
+- The engine process starts automatically when the user loads a model. It does not need to be manually started as a separate action.
 
-**MCP coordination**
-- Workspace can define and manage local stdio and remote Streamable HTTP MCP servers.
-- Credentials are stored through the operating-system credential store.
-- Tools are discovered and individually approved or revoked.
-- Approved tools can be called by the model through Workspace's tool lifecycle and bounded argument-schema validation.
-- MCP servers remain independent processes/services; the separate `UNIFIED_MCP` and `UNIFIED_MCP_MANAGER` repositories are not absorbed into this project.
+Detection is based on finding a compatible `llama-server` binary; it is not a recursive scan of every drive or arbitrary application folder. If an installation is in a non-standard location and not on PATH, it may not be found automatically.
 
-## First-run Windows procedure
+### Adding models
 
-Use the installed Tauri application, not a browser-only development session. Do not start LM Studio or another model server.
+Model import is independent of whether the inference process is running. A user can add models first and load one later.
 
-1. Download the installer and verify that Windows can open it.
-2. Install and launch Local AI Workspace. Confirm the application window opens and the bundled backend becomes ready.
-3. Open Model Lab and select **Install runtime**. Wait for the in-app download, checksum verification, and extraction to complete; confirm runtime status reports installed.
-4. Select **Choose GGUF file** and import a small local GGUF model. Confirm it appears in the Workspace model list.
-5. Select the model and context length, then select **Load model**. Confirm Workspace reports it loaded.
-6. Run one short prompt in Model Lab and confirm streamed output.
-7. Send one short prompt in Chat and confirm streamed output and conversation persistence.
-8. Close and reopen Workspace. Confirm the conversation remains and that the runtime lifecycle is clean.
-9. After core inference works, test MCP using a trusted local test server only. Approve one harmless tool, invoke it, revoke approval, and confirm the model can no longer invoke it.
+Settings supports:
 
-**Failure isolation rule:** Stop at the first failed numbered step. Record the step number and exact visible error. Do not continue to later steps or treat downstream symptoms as independent defects until the first failure is understood.
+- **Import from computer** — copies a local GGUF into Workspace model storage. The original file remains untouched.
+- **Download** — accepts a direct public Hugging Face link to an individual GGUF file. Workspace streams the file into its managed model directory, checks storage limits and the GGUF header, and removes partial files on download failure.
 
-## What CI verifies
+The direct-download flow currently requires an individual GGUF file link. There is not yet a searchable model catalogue or a browse-by-repository/file picker.
 
-Exact PR head `6627b41b62ef040ba4687d4782ebd60a463d017c` passed [GitHub Actions run 49922573816](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49922573816). All three jobs completed successfully:
+After a model has been added, the user selects it and chooses **Load**. Workspace starts the selected engine and routes Chat through that managed process. Only one model is loaded at a time.
 
-- **Windows backend/runtime/frontend:** backend compile and unit tests; Windows test GGUF download; Workspace-managed runtime install and verification; model import; owned llama.cpp launch; streamed inference; shutdown; frontend production build.
-- **Ubuntu backend/runtime/frontend:** backend compile and unit tests; Ubuntu test GGUF download; the same Workspace-managed runtime lifecycle and inference test; frontend production build.
-- **Windows desktop installer:** Tauri/NSIS installer build; packaged-backend startup, health, and authenticated graceful-shutdown smoke test; installer-output verification; artifact upload.
+## MCP folder workflow
 
-These automated checks prove the tested application/runtime paths on clean hosted runners. They do **not** prove installation and first-run download will work on the user's particular Windows machine, nor do they establish the performance of the user's selected model. Local network/proxy filtering, antivirus interference, installer prompts, filesystem permissions, model compatibility, and actual-machine resource limits still require hands-on testing.
+The **Add server** button opens the native folder picker. The user selects the directory containing the MCP server project.
 
-## Exact current Windows installer
+Workspace inspects that folder and prepares the launch details automatically:
 
-Built by the successful workflow above from the exact verified head `6627b41b62ef040ba4687d4782ebd60a463d017c`.
+- Node.js projects: reads `package.json`, preferring its `start` script or a recognized entry file.
+- Python projects: checks for common server entry files and uses a project-local `.venv` interpreter when present, otherwise a system Python on PATH.
 
-- Workflow run: [49922573816](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49922573816)
-- Artifact ID: `17055582786`
-- Artifact name: `local-ai-workspace-windows-installer`
-- Artifact ZIP size: 20,264,194 bytes
-- Artifact ZIP SHA-256: `dbdc5504dffe68f1b3654be35f7c4b3d449c07f3e07ba83c902d21acc03ff6a9`
-- Installer filename: `Local AI Workspace_0.1.0_x64-setup.exe`
-- Extracted installer size: 20,277,143 bytes
-- Extracted installer SHA-256: `dab40832cf75ef20599936900f6e545907404ca1d337f51b5c4e4ea70405da1f`
+The selected folder name becomes the server name. The user does not enter command paths, arguments, transport types, or environment variables. After adding, Workspace attempts to start the server and discover its tools. The user can allow or turn off individual tools.
 
-The artifact was downloaded, its ZIP digest checked against GitHub's artifact digest, inspected, extracted, and the executable's exact size and SHA-256 were verified in the working session.
+Current folder discovery supports common Python and Node.js project layouts. The project must have its required language runtime and dependencies available. It does not install arbitrary project dependencies automatically. This iteration's folder-picker UI is for local project folders; the underlying backend's existing remote-server functionality has not been removed from the core service.
 
-## Known limitations — do not mistake these for completed features
+## How the application works
 
-- **CPU-only inference:** the current runtime launches with zero GPU layers. Vulkan/CUDA package selection, GPU detection, GPU offload controls, and hardware profiling are not implemented. Performance is not yet representative of a future accelerated build.
-- **Models:** local GGUF import is supported; a model catalogue and direct Hugging Face download workflow are not implemented. The user supplies the model file.
-- **Runtime:** pinned llama.cpp b13382 packages currently cover Windows x64 CPU and Ubuntu/Linux x64 CPU. macOS runtime acquisition is not implemented.
-- **Concurrency:** one model can be loaded at a time.
-- **Installer:** the installer contains the Workspace desktop app and backend, not llama.cpp or model weights. The runtime is installed by Workspace after setup. This is an unsigned CI test installer, not a signed public release.
-- **MCP security boundary:** approval is persistent per tool, not a separate confirmation for each call. Local MCP child processes run with the user's OS permissions and are not OS-sandboxed.
-- **Not in this milestone:** macOS/Linux desktop packaging, mobile hosts, signed release/update distribution, and additional product features.
+1. The Windows installer installs the Tauri desktop application and its bundled FastAPI/Python backend.
+2. Workspace checks for an existing compatible llama.cpp server executable.
+3. The user imports a local GGUF or downloads one using a Hugging Face GGUF file link.
+4. The user selects a model in Settings and chooses Load.
+5. Workspace starts the selected `llama-server` on loopback, checks that it is healthy and serving the expected model, and connects Chat to it.
+6. Workspace supervises and shuts down only the inference process it owns.
 
-## Immediate next action
+The installer does not bundle model weights or a copy of the inference runtime. Workspace reuses a detected compatible installation or obtains its pinned runtime through Settings. LM Studio and an externally configured model server are not required.
 
-Start with installer launch, then proceed through the numbered first-run steps. Do not begin GPU/runtime optimization or unrelated feature work until the first installed-app test has identified and resolved any Windows-specific blockers.
+Conversations remain stored in the local SQLite database and are restored after application restart.
+
+## Changes in this iteration
+
+- Replaced the Model Lab-first navigation with Chat, MCP, and Settings.
+- Removed Model Lab UI and its unused frontend test/run state and handlers.
+- Moved runtime and model management into Settings.
+- Added existing `llama-server` detection across PATH and common installation locations.
+- Made model import available before any engine process is running.
+- Added direct Hugging Face GGUF file downloads into Workspace-managed model storage.
+- Replaced the manual MCP server configuration form with native folder selection and Python/Node.js project detection.
+- Removed duplicate connection indicators and the confusing MCP technical warning.
+- Added tests for engine detection, GGUF download validation, MCP directory discovery, and the corresponding API routes.
+- Replaced the Tauri dialog plugin version that caused a GTK dependency conflict with dialog plugin 2.9.0, matching its JavaScript package, and pinned the desktop build to Rust 1.94.0.
+
+## Verification
+
+### Current application source
+
+CI run [49929344386](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49929344386) is running on application source head `48b7a97e1d1861bcedf1c1bf6fc29cb872332177`.
+
+At the time of this checkpoint:
+
+- Windows backend compilation and all backend unit tests: **passed**.
+- Windows frontend production build: **passed**.
+- Ubuntu backend compilation and all backend unit tests: **passed**.
+- Ubuntu frontend production build: **passed**.
+- Windows Tauri installer build: **in progress**.
+- Packaged-backend startup/health/shutdown test: **not yet run**.
+- Installer artifact verification/upload: **not yet run**.
+
+### Previous failure and correction
+
+The prior CI run [49928876063](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/49928876063) exposed Windows path-canonicalization test failures and a Tauri dialog dependency conflict. The path assertions were corrected to compare resolved paths. The dialog plugin was updated from 2.8.0 to 2.9.0 because 2.9.0 updates `rfd` to the GTK binding compatible with Tauri 2.13. The desktop build's Rust toolchain was correspondingly pinned to 1.94.0. The current CI run is verifying those corrections.
+
+CI does not replace hands-on validation on the user's Windows machine. It cannot verify the user's actual llama installation location, local model files, local network/download behavior, antivirus interference, or inference performance on that computer.
+
+## Known limitations
+
+- Current llama.cpp runtime packages are CPU-only. Vulkan/CUDA selection, GPU detection, GPU offload controls, and hardware profiling are not included.
+- Runtime detection requires a compatible `llama-server` executable in PATH or one of the locations currently searched. It does not discover every possible custom installation.
+- Model download currently accepts direct public Hugging Face GGUF file links; no model catalogue or search browser is implemented.
+- MCP folder detection supports common Python and Node.js project layouts. Required runtimes and project dependencies must already be available.
+- One model is loaded at a time.
+- Windows installer is an unsigned CI test build, not a signed public release.
+- macOS runtime acquisition, macOS/Linux desktop packaging, mobile hosts, and signed update distribution remain outside this Windows-first iteration.
+
+## First Windows acceptance sequence
+
+Only use the installer produced by a successful current-head workflow.
+
+1. Install and launch Workspace. Confirm the desktop window and bundled backend start.
+2. Open Settings. Confirm it reports an existing engine installation when one is detected; otherwise use **Set up engine**.
+3. Add a small GGUF model using **Import from computer** or **Download**. This should work before a model is loaded.
+4. Confirm the model appears in the list. Select it and choose **Load**.
+5. Confirm Workspace starts the engine automatically and reports the model loaded.
+6. Open Chat and send a short prompt. Confirm streamed output.
+7. Close and reopen Workspace. Confirm conversations persist and the owned engine process is shut down/recovered cleanly.
+8. In MCP, select a trusted local server project folder. Confirm Workspace adds it and discovers tools. Allow one harmless tool and test it from Chat.
+
+**Failure isolation:** Stop at the first failed step. Record the step number and exact visible message. Do not continue to later steps until the first failure is understood.
 
 ## Working boundaries
 
 - Keep PR #8 open and unmerged unless the user explicitly authorizes a merge.
 - Do not modify `UNIFIED_MCP`, `UNIFIED_MCP_MANAGER`, or AdventureBot.
-- No unrelated development, cosmetic refactors, random version bumps, or scope expansion.
-- Tie each code change to a defined runtime requirement or a demonstrated failure.
-- Maintain small implementation/test blocks and refresh this report after each substantial milestone.
+- No unrelated features, cosmetic refactors, random version bumps, or scope expansion.
+- Keep status reports in this document. Update the exact source SHA, CI run, installer artifact/hash, remaining blockers, and next step at each substantial milestone.
