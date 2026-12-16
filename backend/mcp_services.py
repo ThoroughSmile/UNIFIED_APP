@@ -287,7 +287,7 @@ class MCPServerValidator:
         }
 
         if transport == "stdio":
-            if "allow_private_network" in merged:
+            if "allow_private_network" in payload:
                 raise MCPConfigError("Private-network access is only applicable to remote HTTP MCP servers.")
             command = cls._string(merged.get("command", ""), "Command", 500, required=True)
             raw_args = merged.get("args", [])
@@ -342,6 +342,12 @@ class MCPServerValidator:
             _SENSITIVE_QUERY_PATTERN.search(key)
             for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
         )
+        if sensitive_query:
+            raise MCPConfigError(
+                "Token-like query parameters cannot be stored in MCP endpoint URLs. "
+                "Use an HTTP header so the credential can be kept in the operating-system credential store."
+            )
+
         allow_private_network = merged.get("allow_private_network", False)
         if not isinstance(allow_private_network, bool):
             raise MCPConfigError("Allow private network must be a boolean.")
@@ -366,12 +372,6 @@ class MCPServerValidator:
                 raise MCPConfigError(
                     "This IP address is not globally routable. Enable private-network access only for a trusted LAN MCP server."
                 )
-        if sensitive_query:
-            raise MCPConfigError(
-                "Token-like query parameters cannot be stored in MCP endpoint URLs. "
-                "Use an HTTP header so the credential can be kept in the operating-system credential store."
-            )
-
         record["url"] = url
         if "headers" in merged:
             headers = cls._string_map(
