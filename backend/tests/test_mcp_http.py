@@ -347,7 +347,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
             observed.append((request.url.host, request.headers["host"], request.extensions.get("sni_hostname")))
             payload = json.loads(request.content)
             return httpx.Response(200, json={
-                "jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}
+                "jsonrpc": "2.0", "id": payload["id"], "result": {"resultType": "complete", "tools": []}
             })
         _, probe, server = self._fixture(
             "https://localhost:8443/mcp",
