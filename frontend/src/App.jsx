@@ -1059,7 +1059,7 @@ export default function App() {
               )}
             </section>
           </div>
-        ) : tab === "chat" ? (        ) : tab === "chat" ? (
+        ) : tab === "chat" ? (
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
