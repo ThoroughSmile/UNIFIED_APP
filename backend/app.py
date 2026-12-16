@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import sqlite3
+import threading
 import stat
 import uuid
 from contextlib import contextmanager
@@ -1471,12 +1472,26 @@ async def stream_chat_events_with_mcp_tools(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
                 executed_calls += 1
-                result = await asyncio.to_thread(
-                    orchestrator.execute,
-                    catalog,
-                    function_name,
-                    arguments,
+                cancel_event = threading.Event()
+                tool_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        orchestrator.execute,
+                        catalog,
+                        function_name,
+                        arguments,
+                        cancel_event=cancel_event,
+                    )
                 )
+                try:
+                    result = await asyncio.shield(tool_task)
+                except (asyncio.CancelledError, GeneratorExit):
+                    cancel_event.set()
+                    # The worker owns the blocking transport. Retrieve its
+                    # eventual exception without delaying chat cancellation.
+                    tool_task.add_done_callback(
+                        lambda finished: None if finished.cancelled() else finished.exception()
+                    )
+                    raise
                 tool_content = orchestrator.result_for_model(result)
                 yield RuntimeEvent("tool_succeeded", {
                     **call_data,

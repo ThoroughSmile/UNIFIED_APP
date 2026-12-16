@@ -3,6 +3,7 @@ import json
 import queue
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from mcp_services import MCPConfigRepository, MCPConfigService
-from mcp_stdio import MCPRequestTimeout, MCPStdioProbe, MCPStdioProbeError
+from mcp_stdio import MCPRequestCancelled, MCPRequestTimeout, MCPStdioProbe, MCPStdioProbeError
 from mcp_processes import MCPProcessSupervisor
 
 
@@ -213,6 +214,52 @@ class MCPStdioProbeTests(unittest.TestCase):
         self.assertEqual(messages[0]["method"], "tools/list")
         self.assertEqual(messages[1]["method"], "notifications/cancelled")
         self.assertEqual(messages[1]["params"]["requestId"], 17)
+
+    def test_cancelled_stdio_request_sends_cancellation_notification(self):
+        probe = MCPStdioProbe(
+            config_service=object(),
+            request_timeout=2.0,
+            total_timeout=3.0,
+        )
+        stdin = io.StringIO()
+        managed = SimpleNamespace(
+            server_id="cancel-fixture",
+            process=SimpleNamespace(
+                poll=lambda: None,
+                stdin=stdin,
+            ),
+            is_running=True,
+            diagnostics=lambda: [],
+        )
+        reader = SimpleNamespace(events=queue.Queue(), expect=Mock())
+        cancel_event = threading.Event()
+
+        def cancel_after_dispatch():
+            deadline = time.monotonic() + 1.0
+            while not stdin.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            cancel_event.set()
+
+        canceller = threading.Thread(target=cancel_after_dispatch)
+        canceller.start()
+        try:
+            with self.assertRaises(MCPRequestCancelled):
+                probe._request(
+                    managed,
+                    reader,
+                    23,
+                    "tools/call",
+                    {"name": "slow_tool"},
+                    time.monotonic() + 2.0,
+                    cancel_event=cancel_event,
+                )
+        finally:
+            canceller.join(timeout=1)
+
+        messages = [json.loads(line) for line in stdin.getvalue().splitlines()]
+        self.assertEqual(messages[0]["method"], "tools/call")
+        self.assertEqual(messages[1]["method"], "notifications/cancelled")
+        self.assertEqual(messages[1]["params"]["requestId"], 23)
 
     def test_legacy_initialize_timeout_does_not_send_cancellation_notification(self):
         probe = MCPStdioProbe(

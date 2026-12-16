@@ -274,6 +274,8 @@ class MCPConnectionRegistry:
         server_id: str,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Invoke one explicitly approved tool on a healthy retained stdio session."""
         if not isinstance(arguments, dict):
@@ -327,10 +329,13 @@ class MCPConnectionRegistry:
                 )
             except MCPToolSchemaError as error:
                 raise MCPConnectionRegistryError(str(error)) from error
+            if cancel_event is not None and cancel_event.is_set():
+                raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
             credentials = self.config_service.get_credentials(server_id)
             result = entry.connection.request(
                 "tools/call",
                 {"name": tool_name, "arguments": arguments},
+                cancel_event=cancel_event,
             )
             latest_server = self._load_server(server_id)
             if latest_server != current_server or not entry.connection.is_running:

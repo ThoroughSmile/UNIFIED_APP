@@ -1279,6 +1279,61 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         self.assertIsNotNone(orchestrator.worker_thread)
         self.assertNotEqual(orchestrator.worker_thread, caller_thread)
 
+    def test_cancelled_chat_signals_inflight_stdio_tool_worker(self):
+        class FakeOrchestrator:
+            started = threading.Event()
+            cancellation_observed = threading.Event()
+
+            def execute(inner_self, _catalog, _function_name, _arguments, *, cancel_event=None):
+                inner_self.started.set()
+                if cancel_event is None or not cancel_event.wait(timeout=2):
+                    raise RuntimeError("The cancellation signal was not delivered.")
+                inner_self.cancellation_observed.set()
+                return {"cancelled": True}
+
+            @staticmethod
+            def result_for_model(result):
+                return json.dumps(result)
+
+        class FakeAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, _payload):
+                yield RuntimeEvent("tool_call_requested", {
+                    "id": "call-cancel-1",
+                    "name": "mcp_fixture_tool",
+                    "arguments": {},
+                })
+                yield RuntimeEvent("finished", {})
+
+        orchestrator = FakeOrchestrator()
+        catalog = MCPToolCatalog(definitions=[{"type": "function"}], targets={})
+        adapter = FakeAdapter()
+
+        async def exercise_cancellation():
+            events = workspace_module.stream_chat_events_with_mcp_tools(
+                adapter,
+                {"messages": []},
+                None,
+                catalog,
+                orchestrator,
+            )
+            started_event = await anext(events)
+            self.assertEqual(started_event.kind, "tool_started")
+
+            pending = asyncio.create_task(anext(events))
+            started = await asyncio.to_thread(orchestrator.started.wait, 1)
+            self.assertTrue(started)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+            observed = await asyncio.to_thread(orchestrator.cancellation_observed.wait, 1)
+            self.assertTrue(observed)
+            await events.aclose()
+
+        asyncio.run(exercise_cancellation())
+
     def test_approved_mcp_tool_runs_and_result_returns_to_model(self):
         alias = "mcp_project_read_file_0123456789ab"
         catalog = MCPToolCatalog(
@@ -1306,7 +1361,7 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             def build_catalog(self):
                 return catalog
 
-            def execute(self, _catalog, function_name, arguments):
+            def execute(self, _catalog, function_name, arguments, *, cancel_event=None):
                 self.executed.append((function_name, arguments))
                 return {"content": "README contents"}
 

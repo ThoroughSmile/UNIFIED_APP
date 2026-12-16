@@ -61,6 +61,10 @@ class MCPRequestTimeout(MCPStdioProbeError):
     """An MCP request did not complete before its bounded timeout."""
 
 
+class MCPRequestCancelled(MCPStdioProbeError):
+    """An in-flight MCP request observed cooperative caller cancellation."""
+
+
 @dataclass(frozen=True)
 class MCPDiscoveryResult:
     server_id: str
@@ -250,7 +254,11 @@ class MCPStdioProbe:
         *,
         timeout: float | None = None,
         cancellable: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MCPRequestCancelled(f"The MCP request for {method} was cancelled before dispatch.")
+
         request: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -264,6 +272,24 @@ class MCPStdioProbe:
 
         request_deadline = min(deadline, time.monotonic() + (timeout or self.request_timeout))
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                if cancellable:
+                    try:
+                        self._send(
+                            managed,
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/cancelled",
+                                "params": {
+                                    "requestId": request_id,
+                                    "reason": f"The caller cancelled {method}.",
+                                },
+                            },
+                        )
+                    except MCPStdioProbeError:
+                        pass
+                raise MCPRequestCancelled(f"The MCP request for {method} was cancelled.")
+
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
                 if cancellable:
@@ -668,6 +694,7 @@ class MCPStdioConnection:
         params: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Send one bounded JSON-RPC request over this negotiated connection."""
         if (
@@ -707,6 +734,7 @@ class MCPStdioConnection:
                 request_params,
                 time.monotonic() + (timeout or self.probe.request_timeout),
                 timeout=timeout,
+                cancel_event=cancel_event,
             )
 
     def close(self) -> None:

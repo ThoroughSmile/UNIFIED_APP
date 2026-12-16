@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -212,6 +213,8 @@ class MCPToolOrchestrator:
         catalog: MCPToolCatalog,
         function_name: str,
         arguments: dict[str, Any],
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Route a model function name to the registry's re-authorized tool call."""
         if not isinstance(catalog, MCPToolCatalog):
@@ -225,6 +228,8 @@ class MCPToolOrchestrator:
             validate_tool_arguments(target.input_schema, arguments)
         except MCPToolSchemaError as error:
             raise MCPToolOrchestrationError(str(error)) from error
+        if cancel_event is not None and cancel_event.is_set():
+            raise MCPToolOrchestrationError("The MCP tool call was cancelled before dispatch.")
         try:
             if target.transport == "http":
                 return self.discovery_service.call_tool(
@@ -236,6 +241,7 @@ class MCPToolOrchestrator:
                 target.server_id,
                 target.tool_name,
                 arguments,
+                cancel_event=cancel_event,
             )
         except Exception:
             # Let the caller present a generic failure; do not pass transport or
