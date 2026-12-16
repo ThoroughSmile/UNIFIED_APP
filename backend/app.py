@@ -28,6 +28,7 @@ from runtime_adapters import (
     create_runtime_adapter,
 )
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
+from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
 
 from mcp_services import (
     CredentialStoreError,
@@ -465,11 +466,11 @@ async def get_runtime_snapshot() -> dict:
         model_load_options=frozenset({"context_length", "threads"}),
     )
     if not runtime.get("installed"):
-        message = "llama.cpp has not been installed by Workspace yet."
+        message = "The AI engine needs setup."
     elif not models:
-        message = "Import a GGUF model into Workspace to get started."
+        message = "Add a model to get started."
     elif not connected:
-        message = "Select a Workspace model and load it to start llama.cpp."
+        message = "Choose a model and load it to start chatting."
     else:
         message = None
     return {
@@ -560,6 +561,14 @@ class LabRunRequest(BaseModel):
 class ModelLoadRequest(BaseModel):
     model: str = Field(min_length=1)
     context_length: int | None = Field(default=None, ge=256, le=1048576)
+
+
+class ModelDownloadRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4096)
+
+
+class MCPDirectoryImportRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
 
 
 class ModelUnloadRequest(BaseModel):
@@ -675,6 +684,15 @@ async def import_model(file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
     finally:
         await file.close()
+
+
+@app.post("/api/models/download")
+async def download_model(request: ModelDownloadRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.download_model, request.url)
+        return {"success": True, "model": result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.delete("/api/models/{model_id}")
@@ -987,7 +1005,7 @@ def store_lab_run(request: LabRunRequest, model_name: str, response_text: str,
 async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
     if not snapshot["connected"]:
-        raise HTTPException(status_code=503, detail="The model server is not connected.")
+        raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
     model_info = next((item for item in snapshot["models"] if item["id"] == request.model), None)
     if model_info is None:
         raise HTTPException(status_code=404, detail="That model is not available in the connected runtime.")
@@ -1616,6 +1634,21 @@ def create_mcp_server(payload: dict) -> dict:
     """Save an MCP definition; this endpoint does not launch or probe it."""
     try:
         return {"server": mcp_config_service.create_server(payload)}
+    except MCPConfigConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/import-directory")
+def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
+    try:
+        definition = discover_mcp_server_directory(request.path)
+        return {"server": mcp_config_service.create_server(definition)}
+    except MCPDirectoryError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except MCPConfigConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except CredentialStoreError as error:
