@@ -343,6 +343,14 @@ class MCPConnectionRegistry:
         # registry-wide lock is used only for short map/config access and is
         # never held while waiting for a child request or process shutdown.
         with self._server_operation_lock(server_id):
+            transport_server = self._load_server(server_id)
+            if transport_server.get("transport") != "stdio":
+                raise MCPStdioTransportError(
+                    "Tool invocation currently supports connected local stdio MCP servers only."
+                )
+            if transport_server.get("enabled") is not True:
+                raise MCPStdioServerDisabledError("The MCP server is disabled.")
+
             status = self.status(server_id)
             if not status.connected:
                 raise MCPConnectionRegistryError(
