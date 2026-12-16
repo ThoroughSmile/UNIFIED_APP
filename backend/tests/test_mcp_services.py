@@ -1,0 +1,468 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+TEST_BACKEND = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TEST_BACKEND))
+
+from fastapi.testclient import TestClient
+import app as workspace_module
+from mcp_services import (  # noqa: E402
+    MCPConfigConflictError,
+    MCPConfigError,
+    MCPConfigRepository,
+    MCPConfigService,
+    MCPServerValidator,
+    OSKeyringCredentialStore,
+    CredentialStoreError,
+)
+
+
+
+
+class UnavailableCredentialStore:
+    def set_secret(self, reference, value):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+    def get_secret(self, reference):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+    def delete_secret(self, reference):
+        raise CredentialStoreError("Secure credential storage is unavailable.")
+
+
+class MemoryCredentialStore:
+    def __init__(self):
+        self.items = {}
+
+    def set_secret(self, reference, value):
+        self.items[reference] = value
+
+    def get_secret(self, reference):
+        return self.items.get(reference)
+
+    def delete_secret(self, reference):
+        self.items.pop(reference, None)
+
+
+class NativeKeyringSelectionTests(unittest.TestCase):
+    def test_rejects_untrusted_or_null_keyring_backends(self):
+        fake_backend_type = type("Keyring", (), {"__module__": "keyring.backends.null", "priority": 1})
+        module = type("FakeKeyring", (), {"get_keyring": staticmethod(lambda: fake_backend_type())})()
+        store = OSKeyringCredentialStore(keyring_module=module, platform="win32")
+
+        with self.assertRaisesRegex(CredentialStoreError, "Insecure or third-party"):
+            store.set_secret("ref", "value")
+
+    def test_accepts_native_windows_credential_manager_backend(self):
+        backend_type = type(
+            "WinVaultKeyring",
+            (),
+            {
+                "__module__": "keyring.backends.Windows",
+                "priority": 1,
+            },
+        )
+        values = {}
+        module = type(
+            "FakeKeyring",
+            (),
+            {
+                "get_keyring": staticmethod(lambda: backend_type()),
+                "set_password": staticmethod(lambda service, username, value: values.__setitem__(username, value)),
+                "get_password": staticmethod(lambda service, username: values.get(username)),
+                "delete_password": staticmethod(lambda service, username: values.pop(username, None)),
+            },
+        )()
+        store = OSKeyringCredentialStore(keyring_module=module, platform="win32")
+
+        store.set_secret("ref", "credential")
+        self.assertEqual(store.get_secret("ref"), "credential")
+        store.delete_secret("ref")
+        self.assertIsNone(store.get_secret("ref"))
+
+
+class MCPServerValidatorTests(unittest.TestCase):
+    def test_normalizes_stdio_definition_and_keeps_secrets_private(self):
+        record = MCPServerValidator.normalize({
+            "id": "Local Filesystem",
+            "name": " Local Filesystem ",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs"],
+            "cwd": "C:/mcp/filesystem",
+            "env": {"FILESYSTEM_TOKEN": "private-value"},
+        })
+
+        self.assertEqual(record["id"], "local-filesystem")
+        self.assertEqual(record["name"], "Local Filesystem")
+        self.assertEqual(record["args"], ["server.mjs"])
+        self.assertEqual(record["_secret_env"]["FILESYSTEM_TOKEN"], "private-value")
+
+    def test_normalizes_loopback_http_endpoint(self):
+        record = MCPServerValidator.normalize({
+            "name": "Local MCP",
+            "transport": "http",
+            "url": "http://localhost:8080/mcp",
+        })
+        self.assertEqual(record["transport"], "http")
+        self.assertEqual(record["url"], "http://localhost:8080/mcp")
+        self.assertNotIn("headers", record)
+
+    def test_rejects_missing_stdio_command(self):
+        with self.assertRaisesRegex(MCPConfigError, "Command is required"):
+            MCPServerValidator.normalize({"name": "Missing command"})
+
+    def test_rejects_credentials_embedded_in_endpoint_url(self):
+        with self.assertRaisesRegex(MCPConfigError, "Do not put credentials"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "https://user:password@example.com/mcp",
+            })
+
+    def test_rejects_remote_http_credentials(self):
+        with self.assertRaisesRegex(MCPConfigError, "require HTTPS"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "http://example.com/mcp",
+                "headers": {"Authorization": "Bearer secret"},
+            })
+
+    def test_rejects_remote_http_token_query_parameter(self):
+        with self.assertRaisesRegex(MCPConfigError, "Token-like query parameters cannot be stored"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "http://example.com/mcp?api_key=secret",
+            })
+
+    def test_rejects_invalid_header_names_and_line_breaks(self):
+        for headers in (
+            {"Bad Header": "value"},
+            {"Authorization": "Bearer secret\r\nX-Injected: yes"},
+        ):
+            with self.subTest(headers=headers), self.assertRaises(MCPConfigError):
+                MCPServerValidator.normalize({
+                    "name": "Remote MCP",
+                    "transport": "http",
+                    "url": "https://example.com/mcp",
+                    "headers": headers,
+                })
+
+
+    def test_rejects_secret_flags_in_stdio_arguments(self):
+        for args in (["server.mjs", "--api-key", "secret"], ["--token=secret"]):
+            with self.subTest(args=args), self.assertRaisesRegex(MCPConfigError, "Credential-like command arguments"):
+                MCPServerValidator.normalize({
+                    "name": "MCP",
+                    "transport": "stdio",
+                    "command": "node",
+                    "args": args,
+                })
+
+    def test_rejects_token_like_query_parameters_even_over_https(self):
+        with self.assertRaisesRegex(MCPConfigError, "Token-like query parameters cannot be stored"):
+            MCPServerValidator.normalize({
+                "name": "Remote MCP",
+                "transport": "http",
+                "url": "https://example.com/mcp?access_token=secret",
+            })
+
+    def test_rejects_non_boolean_enabled_flag(self):
+        with self.assertRaisesRegex(MCPConfigError, "Enabled must be a boolean"):
+            MCPServerValidator.normalize({
+                "name": "MCP",
+                "command": "node",
+                "enabled": "false",
+            })
+
+
+class MCPConfigRepositoryTests(unittest.TestCase):
+    def test_load_missing_file_returns_empty_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = MCPConfigRepository(Path(directory) / "missing" / "servers.json")
+            self.assertEqual(repository.load(), {"schema_version": 1, "servers": []})
+
+    def test_round_trip_and_private_file_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "servers.json"
+            repository = MCPConfigRepository(path)
+            data = {
+                "schema_version": 99,
+                "servers": [{
+                    "id": "local",
+                    "name": "Local",
+                    "transport": "stdio",
+                    "enabled": True,
+                    "command": "node",
+                    "args": [],
+                    "credential_refs": {"env": {"ACCESS_TOKEN": "opaque-reference"}},
+                }],
+            }
+
+            repository.save(data)
+            loaded = repository.load()
+            self.assertEqual(loaded["schema_version"], 1)
+            self.assertNotIn("env", loaded["servers"][0])
+            self.assertEqual(loaded["servers"][0]["credential_refs"]["env"]["ACCESS_TOKEN"], "opaque-reference")
+            self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_rejects_corrupt_configuration_without_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "servers.json"
+            path.write_text("{ invalid", encoding="utf-8")
+            repository = MCPConfigRepository(path)
+
+            with self.assertRaisesRegex(MCPConfigError, "Could not read"):
+                repository.load()
+            self.assertEqual(path.read_text(encoding="utf-8"), "{ invalid")
+
+    def test_rejects_non_object_server_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "servers.json"
+            path.write_text('{"servers":["not-an-object"]}', encoding="utf-8")
+            with self.assertRaisesRegex(MCPConfigError, "list of server objects"):
+                MCPConfigRepository(path).load()
+
+
+    def test_rejects_plaintext_credentials_when_reading_or_saving_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "servers.json"
+            repository = MCPConfigRepository(path)
+            path.write_text(
+                '{"servers":[{"id":"local","env":{"API_TOKEN":"plaintext"}}]}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(MCPConfigError, "Plaintext MCP credentials"):
+                repository.load()
+            with self.assertRaisesRegex(MCPConfigError, "Plaintext MCP credentials"):
+                repository.save({"servers": [{"id": "local", "headers": {"Authorization": "secret"}}]})
+
+    def test_rejects_symlinked_configuration_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target.json"
+            target.write_text('{"servers":[]}', encoding="utf-8")
+            link = root / "servers.json"
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+
+            with self.assertRaisesRegex(MCPConfigError, "regular file"):
+                MCPConfigRepository(link).load()
+
+
+class MCPConfigServiceTests(unittest.TestCase):
+    def test_crud_preserves_secrets_on_partial_update_and_redacts_api_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"), MemoryCredentialStore())
+            created = service.create_server({
+                "name": "Local Tools",
+                "transport": "stdio",
+                "command": "node",
+                "args": ["server.mjs", "--mode", "private-arg"],
+                "env": {"API_TOKEN": "private-env"},
+            })
+
+            self.assertEqual(created["name"], "Local Tools")
+            self.assertTrue(created["has_env"])
+            self.assertNotIn("command", created)
+            self.assertNotIn("args", created)
+            self.assertNotIn("env", created)
+            self.assertNotIn("private-arg", repr(created))
+            self.assertNotIn("private-env", repr(created))
+
+            updated = service.update_server(created["id"], {"enabled": False})
+            self.assertFalse(updated["enabled"])
+            stored = service.repository.load()["servers"][0]
+            self.assertNotIn("env", stored)
+            self.assertNotIn("private-env", repr(stored))
+            self.assertEqual(service.get_credentials(created["id"])["env"]["API_TOKEN"], "private-env")
+            self.assertEqual(stored["args"][-1], "private-arg")
+
+            self.assertEqual(service.list_servers(), [updated])
+            service.delete_server(created["id"])
+            self.assertEqual(service.list_servers(), [])
+
+
+    def test_http_headers_are_stored_outside_the_json_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = MCPConfigRepository(Path(directory) / "servers.json")
+            credentials = MemoryCredentialStore()
+            service = MCPConfigService(repository, credentials)
+            created = service.create_server({
+                "name": "Remote Service",
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": {"Authorization": "Bearer secret-header"},
+            })
+
+            self.assertTrue(created["has_headers"])
+            persisted = (Path(directory) / "servers.json").read_text(encoding="utf-8")
+            self.assertNotIn("secret-header", persisted)
+            self.assertEqual(
+                service.get_credentials(created["id"])["headers"]["Authorization"],
+                "Bearer secret-header",
+            )
+
+    def test_replacing_or_clearing_credentials_removes_old_keyring_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            credentials = MemoryCredentialStore()
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"), credentials)
+            created = service.create_server({
+                "name": "Local Tools",
+                "transport": "stdio",
+                "command": "node",
+                "env": {"API_TOKEN": "old-secret"},
+            })
+            old_reference = service.repository.load()["servers"][0]["credential_refs"]["env"]["API_TOKEN"]
+
+            service.update_server(created["id"], {"env": {"API_TOKEN": "new-secret"}})
+            self.assertNotIn(old_reference, credentials.items)
+            self.assertEqual(service.get_credentials(created["id"])["env"]["API_TOKEN"], "new-secret")
+
+            new_reference = service.repository.load()["servers"][0]["credential_refs"]["env"]["API_TOKEN"]
+            service.update_server(created["id"], {"env": {}})
+            self.assertNotIn(new_reference, credentials.items)
+            self.assertEqual(service.get_credentials(created["id"])["env"], {})
+
+    def test_duplicate_ids_and_id_changes_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"))
+            created = service.create_server({
+                "id": "same",
+                "name": "First",
+                "transport": "stdio",
+                "command": "node",
+            })
+            with self.assertRaises(MCPConfigConflictError):
+                service.create_server({
+                    "id": "same",
+                    "name": "Second",
+                    "transport": "stdio",
+                    "command": "node",
+                })
+            with self.assertRaises(MCPConfigConflictError):
+                service.update_server(created["id"], {"id": "changed", "name": "Changed"})
+
+    def test_missing_server_update_and_delete_raise_key_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = MCPConfigService(MCPConfigRepository(Path(directory) / "servers.json"))
+            with self.assertRaises(KeyError):
+                service.update_server("missing", {"name": "Missing"})
+            with self.assertRaises(KeyError):
+                service.delete_server("missing")
+
+
+class MCPApiRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-api-")
+        self.original_service = workspace_module.mcp_config_service
+        workspace_module.mcp_config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"), MemoryCredentialStore()
+        )
+        self.client_context = TestClient(workspace_module.app, base_url="http://127.0.0.1:8000")
+        self.client = self.client_context.__enter__()
+
+    def tearDown(self):
+        self.client_context.__exit__(None, None, None)
+        workspace_module.mcp_config_service = self.original_service
+        self.temp_dir.cleanup()
+
+    def test_routes_create_list_patch_and_delete_without_returning_secrets(self):
+        created = self.client.post("/api/mcp/servers", json={
+            "name": "Local Tools",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs", "--mode", "private-argument"],
+            "env": {"API_TOKEN": "private-environment-value"},
+        })
+        self.assertEqual(created.status_code, 200)
+        server = created.json()["server"]
+        self.assertTrue(server["has_env"])
+        self.assertNotIn("command", server)
+        self.assertNotIn("args", server)
+        self.assertNotIn("env", server)
+        self.assertNotIn("private-argument", created.text)
+        self.assertNotIn("private-environment-value", created.text)
+
+        listed = self.client.get("/api/mcp/servers")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["servers"], [server])
+        self.assertNotIn("private-environment-value", listed.text)
+
+        updated = self.client.patch(f"/api/mcp/servers/{server['id']}", json={"enabled": False})
+        self.assertEqual(updated.status_code, 200)
+        self.assertFalse(updated.json()["server"]["enabled"])
+        stored = workspace_module.mcp_config_service.repository.load()["servers"][0]
+        self.assertNotIn("env", stored)
+        self.assertNotIn("private-environment-value", repr(stored))
+        self.assertIn("credential_refs", stored)
+        self.assertEqual(
+            workspace_module.mcp_config_service.get_credentials(server["id"])["env"]["API_TOKEN"],
+            "private-environment-value",
+        )
+
+        deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json()["deleted"])
+        self.assertEqual(self.client.get("/api/mcp/servers").json()["servers"], [])
+
+    def test_secret_writes_fail_closed_when_os_credential_store_is_unavailable(self):
+        workspace_module.mcp_config_service = MCPConfigService(
+            MCPConfigRepository(Path(self.temp_dir.name) / "unavailable.json"),
+            UnavailableCredentialStore(),
+        )
+        response = self.client.post("/api/mcp/servers", json={
+            "name": "Protected MCP",
+            "transport": "stdio",
+            "command": "node",
+            "env": {"API_TOKEN": "must-not-hit-disk"},
+        })
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            workspace_module.mcp_config_service.repository.load()["servers"],
+            [],
+        )
+        config_path = Path(self.temp_dir.name) / "unavailable.json"
+        self.assertFalse(config_path.exists())
+
+    def test_routes_return_conflict_for_duplicate_ids(self):
+        payload = {
+            "id": "same-id",
+            "name": "First MCP",
+            "transport": "stdio",
+            "command": "node",
+        }
+        self.assertEqual(self.client.post("/api/mcp/servers", json=payload).status_code, 200)
+        duplicate = dict(payload, name="Second MCP")
+        response = self.client.post("/api/mcp/servers", json=duplicate)
+        self.assertEqual(response.status_code, 409)
+
+    def test_routes_reject_insecure_remote_credentials(self):
+        response = self.client.post("/api/mcp/servers", json={
+            "name": "Remote MCP",
+            "transport": "http",
+            "url": "http://example.com/mcp",
+            "headers": {"Authorization": "Bearer secret"},
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("require HTTPS", response.json()["detail"])
+
+    def test_routes_return_not_found_for_missing_server(self):
+        response = self.client.delete("/api/mcp/servers/missing")
+        self.assertEqual(response.status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
