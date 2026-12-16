@@ -159,6 +159,32 @@ for line in sys.stdin:
         self.assertEqual(results, {"first": 0})
         self.assertEqual(supervisor.stop_all(), {})
 
+    def test_individual_stop_failure_keeps_child_available_for_retry(self):
+        supervisor = MCPProcessSupervisor()
+
+        class FakeManagedProcess:
+            def __init__(self):
+                self.fail = True
+                self.calls = 0
+
+            def stop(self, **_kwargs):
+                self.calls += 1
+                if self.fail:
+                    raise MCPProcessError("simulated process-stop failure")
+                return 0
+
+        managed = FakeManagedProcess()
+        supervisor._processes["retryable"] = managed
+
+        with self.assertRaisesRegex(MCPProcessError, "simulated process-stop failure"):
+            supervisor.stop("retryable")
+
+        self.assertIs(supervisor.get("retryable"), managed)
+        managed.fail = False
+        self.assertEqual(supervisor.stop("retryable"), 0)
+        self.assertEqual(managed.calls, 2)
+        self.assertIsNone(supervisor.get("retryable"))
+
     def test_windows_batch_files_use_cmd_wrapper_without_shell_true(self):
         result = build_process_args(
             [r"C:\Program Files\MCP\server.cmd", "--mode", "safe"],
