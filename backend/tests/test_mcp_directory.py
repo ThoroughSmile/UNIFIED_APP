@@ -27,7 +27,7 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["name"], "sample-mcp")
             self.assertEqual(result["command"], "/usr/bin/npm")
             self.assertEqual(result["args"], ["run", "start"])
-            self.assertEqual(result["cwd"], str(root))
+            self.assertEqual(result["cwd"], str(root.resolve()))
 
     def test_detects_python_server_and_uses_local_virtual_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -39,7 +39,7 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
             server = root / "server.py"
             server.write_text("pass", encoding="utf-8")
             result = discover_mcp_server_directory(str(root))
-            self.assertEqual(result["command"], str(python))
+            self.assertEqual(result["command"], str(python.resolve()))
             self.assertEqual(result["args"], [str(server)])
 
     def test_rejects_folder_without_recognizable_server_entry(self):
