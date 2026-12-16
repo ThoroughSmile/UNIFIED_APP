@@ -2,6 +2,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
+const DEFAULT_MODEL_SETTINGS = Object.freeze({
+  contextLength: "10240",
+  reasoningBudget: "-1",
+  maxOutputTokens: "2048",
+  thinkingMode: "auto",
+  temperature: "0.7",
+  topP: "0.95",
+  topK: "40",
+  minP: "0.05",
+  repeatPenalty: "1.0",
+});
+
+function readSavedModelSettings() {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(MODEL_SETTINGS_STORAGE_KEY) || "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+}
 
 function apiUrl(path) {
   if (!API_BASE_URL || /^https?:\/\//i.test(path)) return path;
@@ -220,9 +241,7 @@ export default function App() {
   const [modelBusy, setModelBusy] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [modelImportBusy, setModelImportBusy] = useState(false);
-  const [modelDownloadUrl, setModelDownloadUrl] = useState("");
-  const [modelDownloadBusy, setModelDownloadBusy] = useState(false);
-  const [loadContext, setLoadContext] = useState("10240");
+  const [modelSettingsById, setModelSettingsById] = useState(readSavedModelSettings);
   const [statusMessage, setStatusMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
@@ -323,6 +342,15 @@ export default function App() {
 
   async function addMcpServerFolder() {
     let selectedPath;
+    if (
+      !window.__TAURI_INTERNALS__
+      || typeof window.__TAURI_INTERNALS__.invoke !== "function"
+    ) {
+      setMcpError(
+        "Folder selection requires the installed desktop app. Launch Local AI Workspace from the Start menu or run start.bat from the source folder; the browser preview cannot access local folders."
+      );
+      return;
+    }
     try {
       selectedPath = await open({
         directory: true,
@@ -467,14 +495,37 @@ export default function App() {
     () => connection.models.find((item) => item.id === selectedModel) || null,
     [connection.models, selectedModel],
   );
+  const currentModelSettings = useMemo(
+    () => ({ ...DEFAULT_MODEL_SETTINGS, ...(modelSettingsById[selectedModel] || {}) }),
+    [modelSettingsById, selectedModel],
+  );
   const isLoaded = Boolean(currentModel?.is_loaded);
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
+  const llmModels = connection.models.filter((item) => item.type === "llm");
+  const activeChatModel = loadedModels[0] || null;
+
+  function updateModelSettings(changes, modelId = selectedModel) {
+    if (!modelId) return;
+    setModelSettingsById((current) => {
+      const next = {
+        ...current,
+        [modelId]: { ...DEFAULT_MODEL_SETTINGS, ...(current[modelId] || {}), ...changes },
+      };
+      try {
+        window.localStorage.setItem(MODEL_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Keep the current session usable if browser storage is unavailable.
+      }
+      return next;
+    });
+  }
+
   useEffect(() => {
     const maxContext = currentModel?.max_context_length;
-    if (maxContext && Number(loadContext) > maxContext) {
-      setLoadContext(String(maxContext));
+    if (maxContext && Number(currentModelSettings.contextLength) > maxContext) {
+      updateModelSettings({ contextLength: String(maxContext) }, currentModel.id);
     }
-  }, [currentModel?.id, currentModel?.max_context_length]);
+  }, [currentModel?.id, currentModel?.max_context_length, currentModelSettings.contextLength]);
 
   async function installRuntime() {
     if (runtimeBusy) return;
@@ -521,27 +572,6 @@ export default function App() {
     }
   }
 
-  async function downloadModelFromLink() {
-    const url = modelDownloadUrl.trim();
-    if (!url || modelDownloadBusy) return;
-    setModelDownloadBusy(true);
-    setStatusMessage("Downloading model…");
-    try {
-      const result = await apiJson("/api/models/download", {
-        method: "POST",
-        body: JSON.stringify({ url }),
-      });
-      await refreshConnection();
-      if (result.model?.id) setSelectedModel(result.model.id);
-      setModelDownloadUrl("");
-      setStatusMessage("Model added.");
-    } catch (error) {
-      setStatusMessage("Could not download model: " + error.message);
-    } finally {
-      setModelDownloadBusy(false);
-    }
-  }
-
   async function deleteSelectedModel() {
     if (!currentModel || isLoaded || modelBusy) return;
     if (!window.confirm("Remove '" + currentModel.name + "' from Workspace model storage?")) return;
@@ -559,22 +589,87 @@ export default function App() {
     }
   }
 
+  async function loadModelWithSwap(modelId, settings) {
+    const activeModel = loadedModels.find((item) => item.id !== modelId);
+    if (activeModel) {
+      const activeInstanceId = activeModel.loaded_instances?.[0]?.id;
+      if (!activeInstanceId) {
+        throw new Error("Workspace could not identify the currently loaded model instance.");
+      }
+      await apiJson("/api/models/unload", {
+        method: "POST",
+        body: JSON.stringify({ instance_id: activeInstanceId }),
+      });
+    }
+    return apiJson("/api/models/load", {
+      method: "POST",
+      body: JSON.stringify({
+        model: modelId,
+        context_length: settings.contextLength ? Number(settings.contextLength) : undefined,
+        reasoning_budget: Number(settings.reasoningBudget ?? -1),
+      }),
+    });
+  }
+
   async function loadSelectedModel() {
     if (!currentModel || modelBusy) return;
     setModelBusy(true);
     setStatusMessage("");
     try {
-      const loadResult = await apiJson("/api/models/load", {
-        method: "POST",
-        body: JSON.stringify({
-          model: currentModel.id,
-          context_length: loadContext ? Number(loadContext) : undefined,
-        }),
-      });
+      await loadModelWithSwap(currentModel.id, currentModelSettings);
       await refreshConnection();
       setStatusMessage("Model loaded. You can start chatting.");
     } catch (error) {
       setStatusMessage("Could not load model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
+  async function switchChatModel(modelId) {
+    if (!modelId || modelBusy || chatSending) return;
+    const target = llmModels.find((item) => item.id === modelId);
+    if (!target) return;
+    if (activeChatModel?.id === modelId) {
+      setSelectedModel(modelId);
+      return;
+    }
+    setModelBusy(true);
+    setStatusMessage("");
+    try {
+      const settings = {
+        ...DEFAULT_MODEL_SETTINGS,
+        ...(modelSettingsById[modelId] || {}),
+      };
+      await loadModelWithSwap(modelId, settings);
+      setSelectedModel(modelId);
+      await refreshConnection();
+      setStatusMessage(target.name + " loaded.");
+    } catch (error) {
+      setChatError("Could not switch model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
+  async function unloadChatModel() {
+    if (!activeChatModel || modelBusy || chatSending) return;
+    const instanceId = activeChatModel.loaded_instances?.[0]?.id;
+    if (!instanceId) {
+      setChatError("Workspace could not identify the loaded model instance.");
+      return;
+    }
+    setModelBusy(true);
+    try {
+      await apiJson("/api/models/unload", {
+        method: "POST",
+        body: JSON.stringify({ instance_id: instanceId }),
+      });
+      await refreshConnection();
+      setSelectedModel(activeChatModel.id);
+      setStatusMessage("Model unloaded.");
+    } catch (error) {
+      setChatError("Could not unload model: " + error.message);
     } finally {
       setModelBusy(false);
     }
@@ -762,6 +857,13 @@ export default function App() {
           model: chatModel,
           conversation_id: targetConversationId,
           messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
+          max_output_tokens: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).maxOutputTokens),
+          thinking_mode: (modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).thinkingMode,
+          temperature: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).temperature),
+          top_p: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).topP),
+          top_k: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).topK) || 0,
+          min_p: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).minP),
+          repeat_penalty: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).repeatPenalty),
         }),
         signal: controller.signal,
       });
@@ -972,24 +1074,6 @@ export default function App() {
                 />
               </div>
 
-              <form className="model-download-form" onSubmit={(event) => { event.preventDefault(); downloadModelFromLink(); }}>
-                <label htmlFor="model-download-url">Or paste a Hugging Face model link</label>
-                <div className="model-download-row">
-                  <input
-                    id="model-download-url"
-                    type="url"
-                    value={modelDownloadUrl}
-                    onChange={(event) => setModelDownloadUrl(event.target.value)}
-                    placeholder="https://huggingface.co/…/model.gguf"
-                    maxLength={4096}
-                    disabled={modelDownloadBusy}
-                  />
-                  <button className="button primary" type="submit" disabled={!modelDownloadUrl.trim() || modelDownloadBusy}>
-                    {modelDownloadBusy ? "Downloading…" : "Download"}
-                  </button>
-                </div>
-              </form>
-
               {connection.models.length ? (
                 <div className="settings-model-list">
                   {connection.models.map((model) => (
@@ -1024,10 +1108,22 @@ export default function App() {
                         type="number"
                         min="256"
                         max={currentModel.max_context_length || 1048576}
-                        value={loadContext}
-                        onChange={(event) => setLoadContext(event.target.value)}
+                        value={currentModelSettings.contextLength}
+                        onChange={(event) => updateModelSettings({ contextLength: event.target.value })}
                         disabled={isLoaded || modelBusy}
                       />
+                    </label>
+                    <label className="load-context">
+                      Reasoning token budget
+                      <input
+                        type="number"
+                        min="-1"
+                        max="32768"
+                        value={currentModelSettings.reasoningBudget}
+                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
+                        disabled={isLoaded || modelBusy}
+                      />
+                      <small>-1 = unlimited; applies when loaded.</small>
                     </label>
                     {isLoaded ? (
                       <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
@@ -1049,6 +1145,62 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {currentModel && (
+                <div className="generation-settings">
+                  <div className="generation-settings-heading">
+                    <h3>Generation settings</h3>
+                    <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
+                  </div>
+                  <div className="generation-grid">
+                    <label>
+                      Maximum response tokens
+                      <input
+                        type="number"
+                        min="1"
+                        max="32768"
+                        value={currentModelSettings.maxOutputTokens}
+                        onChange={(event) => updateModelSettings({ maxOutputTokens: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Thinking
+                      <select
+                        value={currentModelSettings.thinkingMode}
+                        onChange={(event) => updateModelSettings({ thinkingMode: event.target.value })}
+                      >
+                        <option value="auto">Model default</option>
+                        <option value="on">On</option>
+                        <option value="off">Off</option>
+                      </select>
+                    </label>
+                    <label>
+                      Temperature
+                      <input type="number" min="0" max="2" step="0.05" value={currentModelSettings.temperature}
+                        onChange={(event) => updateModelSettings({ temperature: event.target.value })} />
+                    </label>
+                    <label>
+                      Top P
+                      <input type="number" min="0" max="1" step="0.05" value={currentModelSettings.topP}
+                        onChange={(event) => updateModelSettings({ topP: event.target.value })} />
+                    </label>
+                    <label>
+                      Top K (0 = off)
+                      <input type="number" min="0" max="1000" step="1" value={currentModelSettings.topK}
+                        onChange={(event) => updateModelSettings({ topK: event.target.value })} />
+                    </label>
+                    <label>
+                      Min P
+                      <input type="number" min="0" max="1" step="0.01" value={currentModelSettings.minP}
+                        onChange={(event) => updateModelSettings({ minP: event.target.value })} />
+                    </label>
+                    <label>
+                      Repeat penalty
+                      <input type="number" min="0.5" max="2" step="0.05" value={currentModelSettings.repeatPenalty}
+                        onChange={(event) => updateModelSettings({ repeatPenalty: event.target.value })} />
+                    </label>
+                  </div>
+                </div>
+              )}
               {statusMessage && <p className="status-message">{statusMessage}</p>}
               {!connection.runtime?.installed && connection.models.length > 0 && (
                 <p className="inline-hint">Set up the engine above to load a model.</p>
@@ -1059,20 +1211,31 @@ export default function App() {
           <div className="chat-page">
             <div className="chat-top-controls">
               <div className="chat-model-select">
-                <label htmlFor="chat-model">Loaded model</label>
+                <label htmlFor="chat-model">Model</label>
                 <select
                   id="chat-model"
-                  value={loadedModels.some((item) => item.id === selectedModel) ? selectedModel : (loadedModels[0]?.id || "")}
-                  onChange={(event) => setSelectedModel(event.target.value)}
-                  disabled={!loadedModels.length || chatSending}
+                  value={activeChatModel?.id || ""}
+                  onChange={(event) => switchChatModel(event.target.value)}
+                  disabled={!connection.runtime?.installed || modelBusy || chatSending || !llmModels.length}
                 >
-                  {!loadedModels.length && <option value="">No loaded models</option>}
-                  {loadedModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
+                  {!activeChatModel && <option value="">Select a model to load</option>}
+                  {llmModels.map((item) => (
+                    <option value={item.id} key={item.id}>
+                      {item.name}{item.is_loaded ? " · Loaded" : ""}
+                    </option>
+                  ))}
                 </select>
-                <span className="chat-integrations-note">Workspace-managed MCP tools are available when approved.</span>
+                {activeChatModel && (
+                  <button className="button secondary" type="button" onClick={unloadChatModel}
+                    disabled={modelBusy || chatSending}>Unload</button>
+                )}
+                <span className="chat-integrations-note">Changing the selection loads that model and unloads the previous one.</span>
               </div>
-              {!loadedModels.length && (
-                <button className="button primary" type="button" onClick={() => setTab("settings")}>Add or load a model</button>
+              {!llmModels.length && (
+                <button className="button primary" type="button" onClick={() => setTab("settings")}>Add a model</button>
+              )}
+              {llmModels.length > 0 && !connection.runtime?.installed && (
+                <button className="button primary" type="button" onClick={() => setTab("settings")}>Set up engine</button>
               )}
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
@@ -1081,7 +1244,7 @@ export default function App() {
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
                   <h2>Chat with your model</h2>
-                  <p>{loadedModels.length ? "Your conversations stay on this computer." : "Add and load a model in Settings to start chatting."}</p>
+                  <p>{activeChatModel ? "Your conversations stay on this computer." : "Choose a model from the selector above to load it and start chatting."}</p>
                 </div>
               ) : (
                 <div className="chat-message-list">
