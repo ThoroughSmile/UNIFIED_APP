@@ -269,6 +269,7 @@ export default function App() {
   const [mcpNewHeaders, setMcpNewHeaders] = useState("");
   const [mcpNewPrivateNetwork, setMcpNewPrivateNetwork] = useState(false);
   const [mcpEdit, setMcpEdit] = useState(null);
+  const [mcpDeleteConfirmId, setMcpDeleteConfirmId] = useState(null);
   const chatAbortRef = useRef(null);
   const runAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
@@ -568,6 +569,28 @@ export default function App() {
     }
   }
 
+  async function deleteMcpServer(server) {
+    setMcpBusy(server.id + ":delete");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" });
+      setMcpDeleteConfirmId(null);
+      setMcpEdit((current) => current?.id === server.id ? null : current);
+      setMcpTools((current) => {
+        const next = { ...current };
+        delete next[server.id];
+        return next;
+      });
+      await refreshMcpData();
+      setMcpMessage(server.name + " removed from Workspace. The external server software was not uninstalled.");
+    } catch (error) {
+      setMcpError("Could not remove " + server.name + ": " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
   async function setMcpServerEnabled(server, enabled) {
     setMcpBusy(server.id + ":enable");
     setMcpError("");
@@ -599,7 +622,9 @@ export default function App() {
       await refreshMcpData();
       setMcpMessage(
         tool.name + (enabled
-          ? " approved. Reconnect the server to make it available to chat."
+          ? (server.transport === "stdio"
+              ? " approved. Reconnect the server to make it available to chat."
+              : " approved for request-scoped remote calls.")
           : " approval revoked."),
       );
     } catch (error) {
@@ -1760,8 +1785,8 @@ export default function App() {
                               <span>{server.enabled ? "Enabled" : "Disabled"}</span>
                             </div>
                           </div>
-                          <span className={"mcp-state-pill" + (connected ? " connected" : server.enabled ? "" : " disabled")}>
-                            {connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
+                          <span className={"mcp-state-pill" + (server.transport === "http" && server.enabled ? " request-scoped" : connected ? " connected" : server.enabled ? "" : " disabled")}>
+                            {server.transport === "http" ? (server.enabled ? "Request-scoped" : "Disabled") : connected ? "Connected" : server.enabled ? "Not connected" : "Disabled"}
                           </span>
                         </div>
                         <div className="mcp-server-actions">
@@ -1800,6 +1825,17 @@ export default function App() {
                           >
                             {editing ? "Cancel edit" : "Edit definition"}
                           </button>
+                          <button
+                            className="button secondary"
+                            type="button"
+                            onClick={() => mcpDeleteConfirmId === server.id ? deleteMcpServer(server) : setMcpDeleteConfirmId(server.id)}
+                            disabled={Boolean(mcpBusy)}
+                          >
+                            {mcpBusy === server.id + ":delete" ? "Removing…" : mcpDeleteConfirmId === server.id ? "Confirm remove" : "Remove server"}
+                          </button>
+                          {mcpDeleteConfirmId === server.id && (
+                            <button className="button secondary" type="button" onClick={() => setMcpDeleteConfirmId(null)} disabled={Boolean(mcpBusy)}>Cancel removal</button>
+                          )}
                         </div>
                         {editing && (
                           <form className="mcp-edit-form" onSubmit={(event) => saveMcpServerEdit(event, server)}>
@@ -1900,8 +1936,10 @@ export default function App() {
                             })}
                           </div>
                         )}
-                        {server.transport === "stdio" && !tools.length && (
-                          <p className="mcp-limitation">Discover tools to review and approve them. Local stdio tools are available while connected; remote HTTP tools are invoked request-by-request.</p>
+                        {!tools.length && (
+                          <p className="mcp-limitation">{server.transport === "stdio"
+                            ? "Discover tools to review and approve them. Local stdio tools are available while connected."
+                            : "Discover remote tools, then explicitly approve each tool before it can be invoked during chat."}</p>
                         )}
                       </article>
                     );
