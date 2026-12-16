@@ -49,7 +49,7 @@ class _StdoutReader:
 
     def __init__(self, managed_process: ManagedMCPProcess):
         self.managed_process = managed_process
-        self.events: queue.Queue[dict[str, Any] | _ReaderFailure | None] = queue.Queue()
+        self.events: queue.Queue[dict[str, Any] | _ReaderFailure | None] = queue.Queue(maxsize=8)
         self._expected_id: int | None = None
         self._expected_lock = threading.Lock()
         self.thread = threading.Thread(
@@ -98,10 +98,13 @@ class _StdoutReader:
                     self._emit_failure("The MCP server sent a non-object JSON-RPC message.")
                     return
 
-                message_id = message.get("id")
-                if message_id is None:
+                if "id" not in message:
                     # Notifications are valid, but are not responses to our request.
                     continue
+                message_id = message.get("id")
+                if isinstance(message_id, bool) or not isinstance(message_id, (str, int)):
+                    self._emit_failure("The MCP server sent an invalid JSON-RPC response ID.")
+                    return
                 with self._expected_lock:
                     expected_id = self._expected_id
                 if message_id == expected_id:
@@ -227,7 +230,11 @@ class MCPStdioProbe:
             if isinstance(event, _ReaderFailure):
                 raise MCPStdioProbeError(event.message)
 
-            if event.get("jsonrpc") != "2.0" or event.get("id") != request_id:
+            if (
+                event.get("jsonrpc") != "2.0"
+                or type(event.get("id")) is not int
+                or event.get("id") != request_id
+            ):
                 raise MCPStdioProbeError(
                     f"The MCP returned an invalid JSON-RPC response to {method}."
                 )
@@ -357,6 +364,17 @@ class MCPStdioProbe:
             )
         finally:
             try:
+                if managed.is_running:
+                    try:
+                        self._send(
+                            managed,
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/exit",
+                            },
+                        )
+                    except MCPStdioProbeError:
+                        pass
                 self.supervisor.stop(server_id)
             finally:
                 reader.join(timeout=1.0)
