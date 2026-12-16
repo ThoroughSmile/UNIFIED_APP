@@ -417,6 +417,47 @@ class MCPHTTPProbeTests(unittest.TestCase):
         self.assertEqual(call_request.headers["Mcp-Name"], "lookup")
         self.assertEqual(call_request.headers["Mcp-Param-Region"], "us-west1")
 
+    def test_modern_tool_call_discards_result_when_approval_is_revoked_in_flight(self):
+        invoked = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            method = payload.get("method")
+            if method == "tools/list":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                    },
+                })
+            if method == "tools/call":
+                invoked.append(payload)
+                # The remote operation is already dispatched; revoke approval
+                # before the response is returned to Workspace.
+                service.update_server(server["id"], {"allowed_tools": []})
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "content": [{"type": "text", "text": "must not reach the model"}],
+                    },
+                })
+            return httpx.Response(404)
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["lookup"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            with self.assertRaisesRegex(MCPHTTPProbeError, "tool permissions changed"):
+                probe.call_tool(server["id"], "lookup", {})
+
+        # Revocation cannot roll back a request already accepted by the remote
+        # server, but its now-stale result must not be returned to the model.
+        self.assertEqual(len(invoked), 1)
+        self.assertEqual(service.list_servers()[0]["allowed_tools"], [])
+
     def test_modern_tool_call_rejects_arguments_outside_the_declared_schema(self):
         invoked = []
 
