@@ -1,7 +1,6 @@
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -10,21 +9,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(debug_assertions)]
+use std::path::PathBuf;
+
 use tauri::{Manager, RunEvent};
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
 
-const BACKEND_ADDRESS: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 8000));
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn backend_address() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8000))
+}
 
 struct BackendState {
     child: Mutex<Option<CommandChild>>,
 }
 
 fn ensure_api_port_is_available() -> io::Result<()> {
-    if TcpStream::connect_timeout(&BACKEND_ADDRESS, Duration::from_millis(150)).is_ok() {
+    if TcpStream::connect_timeout(&backend_address(), Duration::from_millis(150)).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "Local AI Workspace could not start because port 8000 is already in use.",
@@ -35,7 +40,7 @@ fn ensure_api_port_is_available() -> io::Result<()> {
 
 fn backend_health_check() -> bool {
     let Ok(mut stream) =
-        TcpStream::connect_timeout(&BACKEND_ADDRESS, Duration::from_millis(250))
+        TcpStream::connect_timeout(&backend_address(), Duration::from_millis(250))
     else {
         return false;
     };
@@ -135,7 +140,7 @@ fn stop_backend(app: &tauri::AppHandle) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    if let Some(mut child) = child_slot.take() {
+    if let Some(child) = child_slot.take() {
         let _ = child.kill();
     }
 }
