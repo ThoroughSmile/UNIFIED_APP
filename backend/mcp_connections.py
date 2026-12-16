@@ -131,33 +131,33 @@ class MCPConnectionRegistry:
                 self._disconnect_locked(server_id, reason="stale_connection")
 
             connection = self.stdio_probe.open_connection(server_id)
-            latest = self._load_server(server_id)
-            if latest != current or latest.get("enabled") is not True:
+            try:
+                latest = self._load_server(server_id)
+                if latest != current or latest.get("enabled") is not True:
+                    raise MCPConnectionRegistryError(
+                        "The MCP server configuration changed during connection setup; retry the connection."
+                    )
+                if not connection.is_running:
+                    raise MCPConnectionRegistryError(
+                        "The MCP process exited during connection setup."
+                    )
+            except Exception:
                 connection.close()
-                raise MCPConnectionRegistryError(
-                    "The MCP server configuration changed during connection setup; retry the connection."
-                )
-            if not connection.is_running:
-                connection.close()
-                raise MCPConnectionRegistryError(
-                    "The MCP process exited during connection setup."
-                )
+                raise
             self._connections[server_id] = _ConnectionEntry(connection=connection)
             return self._status(server_id, connection)
 
     def _disconnect_locked(self, server_id: str, *, reason: str | None = None) -> MCPConnectionStatus:
-        entry = self._connections.pop(server_id, None)
+        entry = self._connections.get(server_id)
         if entry is None:
             return self._status(server_id, None, reason=reason)
-        error: Exception | None = None
         try:
             entry.connection.close()
-        except Exception as caught:
-            error = caught
-        if error is not None:
+        except Exception as error:
             raise MCPConnectionRegistryError(
                 "The MCP process could not be cleanly stopped; inspect the local process state."
             ) from error
+        self._connections.pop(server_id, None)
         return self._status(server_id, None, reason=reason)
 
     def disconnect(self, server_id: str) -> MCPConnectionStatus:
@@ -189,6 +189,9 @@ class MCPConnectionRegistry:
                 current = self._load_server(server_id)
             except MCPStdioServerNotFoundError:
                 self._disconnect_locked(server_id, reason="server_removed")
+                raise
+            except MCPConnectionRegistryError:
+                self._disconnect_locked(server_id, reason="configuration_unavailable")
                 raise
             if current.get("enabled") is not True:
                 return self._disconnect_locked(server_id, reason="server_disabled")
