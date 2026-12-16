@@ -675,7 +675,7 @@ class MCPStdioConnection:
             or not method
             or len(method) > 160
             or method != method.strip()
-            or any(character in method for character in ("\\x00", "\\r", "\\n"))
+            or any(character in method for character in ("\x00", "\r", "\n"))
         ):
             raise MCPStdioProbeError("The MCP request method is invalid.")
         if timeout is not None and (isinstance(timeout, bool) or timeout <= 0):
