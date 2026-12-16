@@ -31,6 +31,14 @@ The starter prompts are practical comparison probes, not a standardized benchmar
 - Record native token counts, prompt-processing time, time to first token, generation speed, and total duration when the runtime provides them.
 - Copy individual messages and the composer draft, and paste clipboard text at the current cursor or selection in the composer.
 
+### App-managed MCP servers
+- Add, edit, enable/disable, and remove local stdio or remote Streamable HTTP server definitions inside Workspace.
+- Store stdio environment variables and HTTP header credentials in the operating-system credential store. The MCP JSON file retains opaque credential references; server listings do not return commands, URLs, or secret values.
+- Discover tools, inspect their input schemas, and explicitly approve or revoke each tool. Unknown, disabled, and unapproved tools are denied.
+- During chat, approved tools can be invoked by the model through the existing chat tool lifecycle. Local stdio uses a retained connection; remote HTTP calls create a bounded request-scoped transport and recheck the current definition, inventory, credentials, and approval.
+- Tool arguments are checked against a bounded supported JSON Schema subset. Per-tool approval is persistent, not a per-call confirmation: after approval, an eligible model turn can invoke the tool automatically within the configured turn limits.
+- Local MCP processes run with the current user's operating-system permissions and are not sandboxed. Remote endpoints require HTTPS except loopback, and private-network access must be explicitly enabled per trusted endpoint.
+
 ## Runtime support
 
 LM Studio is the initial runtime.
@@ -49,23 +57,37 @@ Workspace now exposes local runtime lifecycle endpoints:
 - POST /api/runtime/stop stops only a server started by this Workspace backend instance; a server started elsewhere is left untouched.
 - Set WORKSPACE_LMSTUDIO_MODE=llmster to manage the official headless daemon instead of the desktop app. The CLI/daemon must already be installed; Workspace does not download or install model runtimes.
 
-The first implementation controls the LM Studio server lifecycle. Automatic startup preferences, UI controls, and process managers for other inference engines remain later integration work.
+The first implementation controls the LM Studio server lifecycle through backend API routes. The app does not install or download LM Studio or model files. Runtime start/stop controls are not yet exposed as user-facing buttons, and automatic startup preferences or process managers for other inference engines are not implemented.
 
-## Run it on Windows
+## Run it on Windows (development)
 
 Requirements:
 - Windows 10 or later
 - Python 3.11 or newer
 - Node.js 22.12 or newer
-- LM Studio with its local Model Server enabled
+- A supported model server; LM Studio is the initial native integration
 
-1. Start the Model Server in LM Studio.
-2. Update this repository to the latest main branch.
-3. Run setup.bat to install or update dependencies, then run start.bat. Re-running setup.bat is safe when the requirements change.
-4. Open http://127.0.0.1:5173 if it does not open automatically.
-5. In Model Lab, select a downloaded model. Use Load model if it is not already loaded.
-6. Choose a prompt, confirm the generation settings, and run the test.
-7. Repeat the same test with another model. Select the saved runs in Test History to compare answers and metrics.
+1. Start the model server in LM Studio or another compatible provider.
+2. Run setup.bat to install or update development dependencies, then run start.bat.
+3. Open http://127.0.0.1:5173 if it does not open automatically.
+4. In Model Lab, select a downloaded model. Use Load model when the provider supports model management and the model is not already loaded.
+5. Run a prompt, inspect the response and available metrics, and save/compare runs as needed.
+
+Re-running setup.bat is safe when development requirements change. The installed desktop package does not require Python or Node.js; those are development prerequisites only.
+
+## Windows desktop acceptance test
+
+The CI artifact is a test build, not a signed public release. Install it on a Windows machine and verify the actual desktop window rather than relying only on the packaged-backend CI smoke test.
+
+1. Start the configured model server. The installer does not bundle LM Studio, another inference server, or model files.
+2. Install and launch Local AI Workspace. Confirm that the Tauri window opens and that the bundled backend becomes ready without opening a browser or starting a separate frontend manually.
+3. Confirm model discovery, a normal chat response, streamed reasoning/text where provided, Stop/cancellation, and metrics. Use Model Lab to load/unload a model when the provider supports those operations.
+4. Create a conversation, close/reopen Workspace, and confirm the conversation remains available.
+5. In MCP, add a trusted local stdio test server. Discover its tools, approve one, verify it appears in chat tool activity and returns a result, then revoke approval and confirm it can no longer be invoked.
+6. When a trusted remote Streamable HTTP MCP server is available, add it with HTTPS, discover tools, approve one, and verify a request-scoped model tool call. Do not enable private-network access for an endpoint unless it is trusted and intentionally hosted on that network.
+7. Close the desktop window. Confirm it exits cleanly; launch it again and verify data is retained.
+
+Record any startup, runtime connection, UI, persistence, or MCP failures with the exact step and error text. Do not use a production MCP server or approve tools with destructive side effects for initial testing.
 
 The default model load context is 10,240 tokens. It can be changed before loading a model. Loading a large model can take time and may exceed available system memory; only load one model at a time when comparing models on memory-limited hardware.
 
@@ -102,7 +124,7 @@ A Rust toolchain (1.92 or newer) and the platform's Tauri build prerequisites ar
     npm run desktop:dev
     npm run desktop:build
 
-The current package target is a Windows NSIS installer. The Windows CI job builds and uploads this installer as a test artifact. macOS and Linux package builds, code signing, and release/update distribution are not yet complete. The ordinary `start.bat` flow remains available for web development.
+The current package target is a Windows NSIS installer. CI builds the installer and smoke-tests the packaged backend sidecar by starting it, checking `/api/health`, and requesting authenticated graceful shutdown. This does not replace a manual test of the installed GUI and real model workflows. macOS and Linux package builds, code signing, and release/update distribution are not yet complete. The ordinary `start.bat` flow remains available for web development.
 
 ## Development and verification
 
@@ -110,7 +132,7 @@ The current package target is a Windows NSIS installer. The Windows CI job build
 - frontend/ — React/Vite interface.
 - setup.bat — first-time dependency installation.
 - start.bat — launches backend and frontend.
-- .github/workflows/ci.yml — backend tests and frontend production build on GitHub Actions.
+- .github/workflows/ci.yml — Windows and Ubuntu backend tests/frontend production builds, an Ubuntu live llama.cpp adapter integration check, and a Windows desktop installer/packaged-backend smoke test.
 
 Run backend tests from the repository root with:
 
@@ -121,4 +143,10 @@ Build the frontend from the frontend/ directory with:
     npm install
     npm run build
 
-This remains an early development milestone. The Model Lab currently tests text-generation LLMs; dedicated embedding and multimodal image-input test workflows are not implemented yet. Persistent memory, project workspaces, MCP permission management, multi-model orchestration, and ongoing hardware dashboards are also still planned.
+## Foundation status and limitations
+
+The shared application foundation includes the existing React/Vite interface, FastAPI application backend, normalized runtime adapters and events, cross-platform user-data paths, app-native MCP configuration and credentials, local process supervision, stdio and remote HTTP discovery/invocation, tool policy and schema validation, model-to-tool orchestration, and a Tauri 2 desktop host. The standalone UNIFIED_MCP project remains separate.
+
+The Windows package is ready for hands-on acceptance testing, but the installed GUI and complete user workflows are not yet certified. CI currently verifies backend tests on Windows and Ubuntu, frontend production builds on both, a live llama.cpp adapter chat on Ubuntu, and Windows installer generation plus packaged-backend startup/shutdown.
+
+The first release still has defined limits: Workspace does not install model runtimes or model weights; LM Studio is the only runtime with Workspace-managed start/stop controls (API only); there is no per-call MCP confirmation dialog; arbitrary MCP processes are not sandboxed; and dedicated embedding/multimodal Model Lab workflows are absent. Richer memory, project workspace management, background tasks, additional runtime lifecycle adapters, macOS/Linux packaging and mobile hosts are later stages.
