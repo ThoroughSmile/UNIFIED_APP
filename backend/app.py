@@ -1484,8 +1484,10 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
     """Update an MCP definition while retaining secret fields omitted from the patch."""
     try:
         updated = mcp_config_service.update_server(server_id, payload)
-        connection = mcp_connection_registry.disconnect(server_id)
-        return {"server": updated, "connection": connection.as_dict()}
+        connection_payload = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection_payload = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {"server": updated, "connection": connection_payload}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPConfigConflictError as error:
@@ -1500,12 +1502,14 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
 def test_mcp_server(server_id: str) -> dict:
     """Run one-shot MCP discovery and return safe tool metadata; never invoke tools."""
     try:
-        cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        cached_discovery = None
+        if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
+            cached_discovery = mcp_connection_registry.discovery_result(server_id)
         return mcp_discovery_service.test_server(
             server_id,
             cached_discovery=cached_discovery,
         )
-    except MCPDiscoveryNotFoundError as error:
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MCPDiscoveryDisabledError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1521,7 +1525,8 @@ def test_mcp_server(server_id: str) -> dict:
 def delete_mcp_server(server_id: str) -> dict:
     """Delete a stored MCP definition without stopping or deleting external software."""
     try:
-        mcp_connection_registry.disconnect(server_id)
+        if mcp_connection_registry.config_service is mcp_config_service:
+            mcp_connection_registry.disconnect(server_id)
         cleanup_pending = mcp_config_service.delete_server(server_id)
         return {"deleted": True, "credential_cleanup_pending": cleanup_pending}
     except KeyError as error:
