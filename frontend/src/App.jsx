@@ -820,6 +820,10 @@ export default function App() {
     if (!content || !loadedModels.length || chatSending) return;
     const chatModel = selectedModel && loadedModels.some((item) => item.id === selectedModel)
       ? selectedModel : loadedModels[0].id;
+    const chatSettings = {
+      ...DEFAULT_MODEL_SETTINGS,
+      ...(modelSettingsById[chatModel] || {}),
+    };
     const userMessage = { id: "user-" + Date.now(), role: "user", content };
     const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null, tool_calls: [] };
     const previousMessages = messages;
@@ -857,13 +861,13 @@ export default function App() {
           model: chatModel,
           conversation_id: targetConversationId,
           messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
-          max_output_tokens: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).maxOutputTokens),
-          thinking_mode: (modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).thinkingMode,
-          temperature: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).temperature),
-          top_p: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).topP),
-          top_k: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).topK) || 0,
-          min_p: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).minP),
-          repeat_penalty: Number((modelSettingsById[chatModel] || DEFAULT_MODEL_SETTINGS).repeatPenalty),
+          max_output_tokens: Number(chatSettings.maxOutputTokens),
+          thinking_mode: chatSettings.thinkingMode,
+          temperature: Number(chatSettings.temperature),
+          top_p: Number(chatSettings.topP),
+          top_k: Number(chatSettings.topK) || 0,
+          min_p: Number(chatSettings.minP),
+          repeat_penalty: Number(chatSettings.repeatPenalty),
         }),
         signal: controller.signal,
       });
