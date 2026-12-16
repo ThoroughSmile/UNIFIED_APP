@@ -354,6 +354,13 @@ class LlamaCppRuntimeManager:
             ))
 
         roots = [Path.home() / "llama.cpp", Path.home() / ".local" / "bin"]
+        if os.name == "nt":
+            roots.extend((
+                Path("C:/llama.cpp"),
+                Path("D:/llama.cpp"),
+                Path("D:/AI/llama.cpp"),
+                Path("D:/AI/llama"),
+            ))
         for variable in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
             value = os.environ.get(variable)
             if value:
@@ -364,7 +371,11 @@ class LlamaCppRuntimeManager:
                 ))
         for root in roots:
             candidates.extend((
-                root / filename, root / "bin" / filename, root / "build" / "bin" / filename,
+                root / filename,
+                root / "bin" / filename,
+                root / "build" / "bin" / filename,
+                root / "build" / "bin" / "Release" / filename,
+                root / "build" / "bin" / "RelWithDebInfo" / filename,
             ))
 
         seen: set[str] = set()
