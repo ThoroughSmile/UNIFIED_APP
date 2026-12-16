@@ -620,6 +620,7 @@ export default function App() {
       await refreshConnection();
       setStatusMessage("Model loaded. You can start chatting.");
     } catch (error) {
+      await refreshConnection();
       setStatusMessage("Could not load model: " + error.message);
     } finally {
       setModelBusy(false);
@@ -646,6 +647,7 @@ export default function App() {
       await refreshConnection();
       setStatusMessage(target.name + " loaded.");
     } catch (error) {
+      await refreshConnection();
       setChatError("Could not switch model: " + error.message);
     } finally {
       setModelBusy(false);
