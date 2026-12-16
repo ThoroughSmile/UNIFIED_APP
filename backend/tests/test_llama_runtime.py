@@ -1,0 +1,138 @@
+import io
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from llama_runtime import (
+    LlamaCppRuntimeManager,
+    LlamaRuntimeError,
+    RUNTIME_ASSETS,
+    RUNTIME_RELEASE,
+    _safe_archive_path,
+)
+
+
+class LlamaRuntimePathAndModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="workspace-llama-runtime-")
+        self.addCleanup(self.temp.cleanup)
+        self.manager = LlamaCppRuntimeManager(self.temp.name)
+
+    def test_archive_path_rejects_traversal_and_absolute_names(self):
+        root = Path(self.temp.name) / "extract"
+        root.mkdir()
+        for name in ("../escape.exe", "/absolute.exe", "folder/../../escape.exe"):
+            with self.subTest(name=name), self.assertRaises(LlamaRuntimeError):
+                _safe_archive_path(root, name)
+
+    def test_model_import_requires_gguf_header(self):
+        with self.assertRaisesRegex(LlamaRuntimeError, "GGUF header"):
+            self.manager.import_model(io.BytesIO(b"not a model file"), "test.gguf")
+
+    def test_model_import_copies_to_workspace_storage_and_lists_metadata(self):
+        payload = b"GGUF" + (b"\x00" * 200)
+        model = self.manager.import_model(io.BytesIO(payload), "Qwen-test-Q4_K_M.gguf")
+
+        self.assertEqual(model["id"], "Qwen-test-Q4_K_M.gguf")
+        self.assertEqual(model["size_bytes"], len(payload))
+        self.assertEqual(model["quantization"], "Q4_K_M")
+        self.assertFalse(model["is_loaded"])
+        self.assertEqual(
+            [item["id"] for item in self.manager.list_models()],
+            ["Qwen-test-Q4_K_M.gguf"],
+        )
+        self.assertEqual(
+            (self.manager.models_directory / model["id"]).read_bytes(),
+            payload,
+        )
+
+    def test_model_import_avoids_overwriting_an_existing_file(self):
+        payload = b"GGUF" + (b"\x01" * 128)
+        first = self.manager.import_model(io.BytesIO(payload), "same.gguf")
+        second = self.manager.import_model(io.BytesIO(payload), "same.gguf")
+
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertTrue((self.manager.models_directory / first["id"]).is_file())
+        self.assertTrue((self.manager.models_directory / second["id"]).is_file())
+
+    def test_model_id_cannot_escape_managed_model_directory(self):
+        for model_id in ("../outside.gguf", "folder/model.gguf", "model.txt"):
+            with self.subTest(model_id=model_id), self.assertRaises(LlamaRuntimeError):
+                self.manager.resolve_model(model_id)
+
+    def test_removing_active_model_is_rejected(self):
+        payload = b"GGUF" + (b"\x02" * 128)
+        model = self.manager.import_model(io.BytesIO(payload), "active.gguf")
+        self.manager._model_id = model["id"]
+        self.manager._base_url = "http://127.0.0.1:9931"
+        self.manager._process = object()
+        self.manager._process_is_psutil = False
+        with patch.object(self.manager, "_is_process_running", return_value=True):
+            with self.assertRaisesRegex(LlamaRuntimeError, "Unload"):
+                self.manager.remove_model(model["id"])
+
+    def test_launch_arguments_are_explicit_and_loopback_only(self):
+        args = self.manager.build_launch_arguments(
+            "C:/Workspace/llama-server.exe",
+            "C:/Workspace/models/test.gguf",
+            23456,
+            context_length=8192,
+            threads=4,
+            gpu_layers=0,
+        )
+        self.assertEqual(args, [
+            "C:/Workspace/llama-server.exe",
+            "--model", "C:/Workspace/models/test.gguf",
+            "--host", "127.0.0.1",
+            "--port", "23456",
+            "--ctx-size", "8192",
+            "--threads", "4",
+            "--n-gpu-layers", "0",
+        ])
+
+    def test_known_runtime_assets_are_pinned_and_have_integrity_metadata(self):
+        self.assertIn(("Windows", "x86_64"), RUNTIME_ASSETS)
+        self.assertIn(("Linux", "x86_64"), RUNTIME_ASSETS)
+        for asset in RUNTIME_ASSETS.values():
+            self.assertEqual(len(asset["sha256"]), 64)
+            self.assertGreater(asset["size"], 1_000_000)
+            self.assertIn(RUNTIME_RELEASE, asset["url"])
+
+
+class LlamaRuntimeOwnershipTests(unittest.TestCase):
+    def test_status_does_not_claim_an_unrelated_external_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            status = manager.status()
+            self.assertFalse(status["installed"])
+            self.assertFalse(status["running"])
+            self.assertFalse(status["managed_by_workspace"])
+            self.assertIsNone(status["base_url"])
+
+    def test_loading_requires_installed_runtime_and_managed_model(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\x00" * 128)), "model.gguf")
+            with self.assertRaisesRegex(LlamaRuntimeError, "not installed"):
+                manager.start_model(model["id"])
+
+    def test_model_removal_is_idempotently_scoped_to_managed_storage(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
+            manager = LlamaCppRuntimeManager(folder)
+            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\x00" * 128)), "model.gguf")
+            manager.remove_model(model["id"])
+            self.assertEqual(manager.list_models(), [])
+            self.assertFalse((manager.models_directory / model["id"]).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
