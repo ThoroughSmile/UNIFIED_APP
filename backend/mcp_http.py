@@ -722,12 +722,15 @@ class MCPHTTPProbe:
         connection: _PinnedHTTPConnection,
         credential_headers: Mapping[str, str],
         deadline: float,
+        *,
+        cancel_event: Any | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         tools: list[dict[str, Any]] = []
         seen_cursors: set[str] = set()
         cursor: str | None = None
 
         for request_id in range(1, MAX_TOOL_PAGES + 1):
+            self._check_cancelled(cancel_event)
             if time.monotonic() >= deadline:
                 raise MCPHTTPProbeError("Remote MCP discovery exceeded its total time limit.")
             metadata = {
@@ -755,6 +758,7 @@ class MCPHTTPProbe:
                 modern=True,
                 deadline=deadline,
             )
+            self._check_cancelled(cancel_event)
             if response.status_code == 400:
                 modern_error = self._modern_error(response.body, request_id)
                 if modern_error is None:
@@ -1293,14 +1297,14 @@ class MCPHTTPProbe:
                 raise MCPHTTPProbeError(
                     f"The remote MCP initialize request failed (HTTP {initialized.status_code})."
                 )
-            self._check_cancelled(cancel_event)
             initialized_result = self._parse_jsonrpc_response(initialized, 1)
             negotiated_value = initialized_result.get("protocolVersion")
             if negotiated_value not in LEGACY_PROTOCOL_VERSIONS:
                 raise MCPHTTPProbeError("The remote MCP negotiated an unsupported legacy protocol version.")
             negotiated = negotiated_value
             session_id = initialized.headers.get("mcp-session-id")
-
+            # Capture the session ID before observing cancellation so finally
+            # can still send DELETE and release a session created by initialize.
             self._check_cancelled(cancel_event)
             self._legacy_post(
                 connection,
@@ -1444,7 +1448,12 @@ class MCPHTTPProbe:
         deadline = time.monotonic() + self.total_timeout
         try:
             try:
-                tools, page_count = self._discover_modern(connection, credential_headers, deadline)
+                tools, page_count = self._discover_modern(
+                    connection,
+                    credential_headers,
+                    deadline,
+                    cancel_event=cancel_event,
+                )
             except _LegacyProtocolFallback as fallback:
                 return self._call_legacy_tool(
                     connection,

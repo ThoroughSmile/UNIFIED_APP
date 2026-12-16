@@ -496,6 +496,53 @@ class MCPHTTPProbeTests(unittest.TestCase):
 
         self.assertEqual(invoked, [])
 
+    def test_cancellation_during_legacy_initialize_still_deletes_session(self):
+        cancel_event = threading.Event()
+        deleted_sessions = []
+        invoked = []
+
+        def handler(request):
+            if request.method == "DELETE":
+                deleted_sessions.append(request.headers.get("mcp-session-id"))
+                return httpx.Response(200)
+
+            payload = json.loads(request.content)
+            method = payload.get("method")
+            if method == "tools/list" and "Mcp-Method" in request.headers:
+                return httpx.Response(400, text="legacy endpoint expects initialize")
+            if method == "initialize":
+                cancel_event.set()
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {"protocolVersion": "2025-11-25"},
+                    },
+                    headers={"Mcp-Session-Id": "cancelled-session"},
+                )
+            if method == "tools/call":
+                invoked.append(payload)
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": []},
+            })
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"allowed_tools": ["remote_echo"]})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            with self.assertRaisesRegex(MCPHTTPProbeError, "cancelled"):
+                probe.call_tool(
+                    server["id"],
+                    "remote_echo",
+                    {"message": "hello"},
+                    cancel_event=cancel_event,
+                )
+
+        self.assertEqual(deleted_sessions, ["cancelled-session"])
+        self.assertEqual(invoked, [])
+
     def test_modern_tool_call_base64_encodes_non_ascii_parameter_header_values(self):
         observed = []
         def handler(request):
