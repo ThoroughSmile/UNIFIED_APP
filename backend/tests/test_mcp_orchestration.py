@@ -35,12 +35,17 @@ class FakeRegistry:
 class FakeDiscovery:
     def __init__(self, tools_by_server):
         self.tools_by_server = tools_by_server
+        self.calls = []
 
     def test_server(self, server_id, *, cached_discovery=None):
         return {
             "server": {"id": server_id, "name": "Project MCP"},
             "tools": list(self.tools_by_server.get(server_id, [])),
         }
+
+    def call_tool(self, server_id, tool_name, arguments):
+        self.calls.append((server_id, tool_name, arguments))
+        return {"server_id": server_id, "tool": tool_name, "result": {"remote": True}}
 
 
 class MCPToolOrchestratorTests(unittest.TestCase):
@@ -122,6 +127,39 @@ class MCPToolOrchestratorTests(unittest.TestCase):
 
         with self.assertRaises(MCPToolOrchestrationError):
             self.orchestrator.build_catalog()
+
+
+    def test_approved_http_server_exposes_tools_without_persistent_connection(self):
+        remote_tool = {
+            "name": "remote_lookup",
+            "description": "Look up a remote record.",
+            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        }
+        self.servers.append({
+            "id": "remote-server",
+            "name": "Remote MCP",
+            "transport": "http",
+            "enabled": True,
+            "disabled_tools": [],
+            "allowed_tools": ["remote_lookup"],
+        })
+        self.discovery.tools_by_server["remote-server"] = [remote_tool]
+
+        catalog = self.orchestrator.build_catalog()
+        remote_alias = next(
+            item["function"]["name"]
+            for item in catalog.definitions
+            if "remote_lookup" in catalog.targets[item["function"]["name"]].tool_name
+        )
+
+        result = self.orchestrator.execute(catalog, remote_alias, {"query": "sample"})
+
+        self.assertEqual(catalog.targets[remote_alias].transport, "http")
+        self.assertEqual(self.discovery.calls, [
+            ("remote-server", "remote_lookup", {"query": "sample"}),
+        ])
+        self.assertEqual(result["result"], {"remote": True})
+        self.assertEqual(self.registry.calls, [])
 
 
 if __name__ == "__main__":
