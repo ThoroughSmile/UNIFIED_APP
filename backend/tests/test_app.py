@@ -1185,11 +1185,16 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                     return
 
                 messages = payload["messages"]
-                self.assertEqual(messages[-2]["role"], "assistant")
-                self.assertEqual(messages[-2]["tool_calls"][0]["id"], "call-approved-1")
-                self.assertEqual(messages[-1]["role"], "tool")
-                self.assertEqual(messages[-1]["tool_call_id"], "call-approved-1")
-                self.assertIn("README contents", messages[-1]["content"])
+                if messages[-2]["role"] != "assistant":
+                    raise AssertionError("Assistant tool-call message was not returned to the model.")
+                if messages[-2]["tool_calls"][0]["id"] != "call-approved-1":
+                    raise AssertionError("Tool call ID changed between model turns.")
+                if messages[-1]["role"] != "tool":
+                    raise AssertionError("Tool result was not returned as a tool message.")
+                if messages[-1]["tool_call_id"] != "call-approved-1":
+                    raise AssertionError("Tool result was associated with the wrong call.")
+                if "README contents" not in messages[-1]["content"]:
+                    raise AssertionError("The tool result was not returned to the model.")
                 yield RuntimeEvent("text_delta", {"content": "The README says hello."})
                 yield RuntimeEvent("usage", {"prompt_tokens": 20, "completion_tokens": 7})
                 yield RuntimeEvent("finished", {})
