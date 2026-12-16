@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -135,6 +136,70 @@ class MCPConnectionRegistryTests(unittest.TestCase):
             result["result"]["content"][0]["text"],
             "approved result",
         )
+
+    def test_slow_call_on_one_server_does_not_block_another_server(self):
+        first_server = self.create_stdio_server(
+            "Slow fixture", allowed_tools=["fixture_read"]
+        )
+        second_server = self.create_stdio_server(
+            "Independent fixture", allowed_tools=["fixture_read"]
+        )
+        self.registry.connect(first_server["id"])
+        self.registry.connect(second_server["id"])
+
+        first_connection = self.registry._connections[first_server["id"]].connection
+        original_request = first_connection.request
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_completed = threading.Event()
+        errors = []
+
+        def blocking_request(method, params=None, *, timeout=None, cancel_event=None):
+            first_started.set()
+            if not release_first.wait(timeout=3):
+                raise RuntimeError("The blocked MCP test request was not released.")
+            return original_request(
+                method,
+                params,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+
+        first_connection.request = blocking_request
+
+        def invoke_first():
+            try:
+                self.registry.call_tool(
+                    first_server["id"], "fixture_read", {"text": "slow"}
+                )
+            except Exception as error:
+                errors.append(error)
+
+        def invoke_second():
+            try:
+                self.registry.call_tool(
+                    second_server["id"], "fixture_read", {"text": "independent"}
+                )
+                second_completed.set()
+            except Exception as error:
+                errors.append(error)
+                second_completed.set()
+
+        first = threading.Thread(target=invoke_first)
+        second = threading.Thread(target=invoke_second)
+        first.start()
+        self.assertTrue(first_started.wait(timeout=2))
+        second.start()
+
+        completed_while_first_blocked = second_completed.wait(timeout=1)
+        release_first.set()
+        first.join(timeout=3)
+        second.join(timeout=3)
+
+        self.assertTrue(completed_while_first_blocked)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
 
     def test_tool_invocation_rejects_arguments_that_violate_input_schema(self):
         server = self.create_stdio_server(allowed_tools=["fixture_read"])

@@ -332,16 +332,24 @@ class MCPConnectionRegistry:
             if cancel_event is not None and cancel_event.is_set():
                 raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
             credentials = self.config_service.get_credentials(server_id)
-            result = entry.connection.request(
-                "tools/call",
-                {"name": tool_name, "arguments": arguments},
-                cancel_event=cancel_event,
+            connection = entry.connection
+
+        # Do not hold the registry-wide lock while waiting on a child process.
+        # Each connection serializes its own JSON-RPC requests, and disconnect()
+        # waits on that connection lock before closing it. Other MCP servers can
+        # therefore continue independently while this tool is running.
+        if cancel_event is not None and cancel_event.is_set():
+            raise MCPConnectionRegistryError("The MCP tool call was cancelled before dispatch.")
+        result = connection.request(
+            "tools/call",
+            {"name": tool_name, "arguments": arguments},
+            cancel_event=cancel_event,
+        )
+        latest_server = self._load_server(server_id)
+        if latest_server != current_server or not connection.is_running:
+            raise MCPConnectionRegistryError(
+                "The MCP server or its permissions changed during tool execution; discard the result."
             )
-            latest_server = self._load_server(server_id)
-            if latest_server != current_server or not entry.connection.is_running:
-                raise MCPConnectionRegistryError(
-                    "The MCP server or its permissions changed during tool execution; discard the result."
-                )
             if not isinstance(result, dict):
                 raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")
             safe_result = _redact_value(result, _secret_values(credentials))
