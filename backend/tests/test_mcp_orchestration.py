@@ -27,7 +27,7 @@ class FakeRegistry:
     def discovery_result(self, server_id):
         return self.inventories.get(server_id)
 
-    def call_tool(self, server_id, tool_name, arguments):
+    def call_tool(self, server_id, tool_name, arguments, *, cancel_event=None):
         self.calls.append((server_id, tool_name, arguments))
         return {"server_id": server_id, "tool": tool_name, "result": {"ok": True}}
 
@@ -130,6 +130,32 @@ class MCPToolOrchestratorTests(unittest.TestCase):
             self.orchestrator.execute(catalog, alias, {"path": 42})
 
         self.assertEqual(self.registry.calls, [])
+
+    def test_terminal_finished_event_is_forwarded_when_no_tool_call_is_requested(self):
+        class FinishedAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, _payload):
+                from runtime_adapters import RuntimeEvent
+                yield RuntimeEvent("text_delta", {"content": "finished response"})
+                yield RuntimeEvent("finished", {})
+
+        catalog = self.orchestrator.build_catalog()
+        events = []
+
+        async def collect():
+            async for event in __import__("app").stream_chat_events_with_mcp_tools(
+                FinishedAdapter(),
+                {"messages": []},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                events.append(event.kind)
+
+        import asyncio
+        asyncio.run(collect())
+        self.assertEqual(events, ["text_delta", "finished"])
 
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))

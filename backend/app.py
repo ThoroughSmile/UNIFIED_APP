@@ -1396,6 +1396,7 @@ async def stream_chat_events_with_mcp_tools(
 
         requested_calls: list[dict[str, Any]] = []
         round_text = ""
+        finished_event: RuntimeEvent | None = None
         async for event in runtime_adapter.stream_chat(request_body):
             if isinstance(event, RuntimeStreamError):
                 yield event
@@ -1404,6 +1405,11 @@ async def stream_chat_events_with_mcp_tools(
                 continue
             if event.kind == "tool_call_requested":
                 requested_calls.append(event.data)
+                continue
+            if event.kind == "finished":
+                # A provider's terminal event belongs after any requested MCP
+                # calls have completed, not before their tool_started events.
+                finished_event = event
                 continue
             if event.kind == "tool_call_rejected":
                 data = event.data
@@ -1421,6 +1427,8 @@ async def stream_chat_events_with_mcp_tools(
             yield event
 
         if not requested_calls:
+            if finished_event is not None:
+                yield finished_event
             return
 
         if tool_round >= MAX_MCP_TOOL_ROUNDS:
@@ -1441,6 +1449,8 @@ async def stream_chat_events_with_mcp_tools(
                     "reason": "The maximum MCP tool-call rounds were reached; this additional call was not executed.",
                     "provider_info": {"source": "workspace_mcp"},
                 })
+            if finished_event is not None:
+                yield finished_event
             return
 
         assistant_tool_calls: list[dict[str, Any]] = []
