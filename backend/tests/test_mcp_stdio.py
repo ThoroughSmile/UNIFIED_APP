@@ -1,0 +1,149 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from mcp_services import MCPConfigRepository, MCPConfigService
+from mcp_stdio import MCPStdioProbe, MCPStdioProbeError
+from mcp_processes import MCPProcessSupervisor
+
+
+class MemoryCredentialStore:
+    def set_secret(self, reference, value):
+        return None
+
+    def get_secret(self, reference):
+        return None
+
+    def delete_secret(self, reference):
+        return None
+
+
+def make_server_script(*, repeat_cursor=False, malformed_json=False):
+    if malformed_json:
+        return """import sys
+print('this is not JSON-RPC', flush=True)
+"""
+    cursor_result = (
+        '{"tools":[{"name":"second_tool","description":"second"}],"nextCursor":"next"}'
+        if repeat_cursor
+        else '{"tools":[{"name":"second_tool","description":"second"}]}'
+    )
+    return f"""import json, sys
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'initialize':
+        result = {{
+            'protocolVersion': '2025-11-25',
+            'capabilities': {{'tools': {{'listChanged': False}}}},
+            'serverInfo': {{'name': 'fixture', 'version': '1'}},
+        }}
+    elif method == 'tools/list':
+        cursor = request.get('params', {{}}).get('cursor')
+        if cursor == 'next':
+            result = {cursor_result}
+        else:
+            result = {{
+                'tools': [
+                    {{'name': 'read_file', 'description': 'read'}},
+                    {{'name': 'delete_file', 'description': 'delete'}},
+                ],
+                'nextCursor': 'next',
+            }}
+    else:
+        continue
+    print(json.dumps({{'jsonrpc': '2.0', 'id': request_id, 'result': result}}), flush=True)
+"""
+
+
+class MCPStdioProbeTests(unittest.TestCase):
+    def _fixture(self, script):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-stdio-")
+        self.addCleanup(self.temp_dir.cleanup)
+        repository = MCPConfigRepository(Path(self.temp_dir.name) / "servers.json")
+        service = MCPConfigService(repository, MemoryCredentialStore())
+        server = service.create_server({
+            "name": "Fixture MCP",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": ["-u", "-c", script],
+            "disabled_tools": ["delete_file"],
+        })
+        supervisor = MCPProcessSupervisor()
+        probe = MCPStdioProbe(
+            service,
+            supervisor,
+            request_timeout=2.0,
+            total_timeout=5.0,
+        )
+        return service, supervisor, probe, server
+
+    def test_initializes_lists_multiple_pages_filters_denied_tools_and_stops_child(self):
+        _, supervisor, probe, server = self._fixture(make_server_script())
+
+        result = probe.discover_tools(server["id"])
+
+        self.assertEqual(result.server_id, server["id"])
+        self.assertEqual(result.protocol_version, "2025-11-25")
+        self.assertEqual(result.total_tools, 3)
+        self.assertEqual(result.page_count, 2)
+        self.assertEqual(
+            [tool["name"] for tool in result.tools],
+            ["read_file", "second_tool"],
+        )
+        self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_repeated_cursor_is_rejected_and_process_is_stopped(self):
+        _, supervisor, probe, server = self._fixture(
+            make_server_script(repeat_cursor=True)
+        )
+
+        with self.assertRaisesRegex(MCPStdioProbeError, "repeated a tools/list cursor"):
+            probe.discover_tools(server["id"])
+
+        self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_malformed_stdout_is_rejected_and_process_is_stopped(self):
+        _, supervisor, probe, server = self._fixture(
+            make_server_script(malformed_json=True)
+        )
+
+        with self.assertRaisesRegex(MCPStdioProbeError, "non-JSON data"):
+            probe.discover_tools(server["id"])
+
+        self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_disabled_server_is_not_started(self):
+        service, supervisor, probe, server = self._fixture(make_server_script())
+        service.update_server(server["id"], {"enabled": False})
+
+        with self.assertRaisesRegex(MCPStdioProbeError, "disabled"):
+            probe.discover_tools(server["id"])
+
+        self.assertIsNone(supervisor.get(server["id"]))
+
+    def test_http_server_is_not_started_by_stdio_probe(self):
+        service, supervisor, probe, server = self._fixture(make_server_script())
+        service.update_server(
+            server["id"],
+            {
+                "transport": "http",
+                "url": "http://127.0.0.1:8765/mcp",
+            },
+        )
+
+        with self.assertRaisesRegex(MCPStdioProbeError, "Only local stdio"):
+            probe.discover_tools(server["id"])
+
+        self.assertIsNone(supervisor.get(server["id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
