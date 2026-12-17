@@ -40,6 +40,8 @@ from mcp_services import (
 )
 
 from mcp_discovery import (
+    _redact_text,
+    _secret_values,
     MCPDiscoveryDisabledError,
     MCPDiscoveryError,
     MCPDiscoveryNotFoundError,
@@ -1512,7 +1514,27 @@ async def stream_chat_events_with_mcp_tools(
                     **call_data,
                     "reason": reason,
                 })
-            except Exception:
+            except Exception as error:
+                # This exception used to be hidden behind a generic tool_failed
+                # event. Log its traceback for diagnosis, but redact credentials
+                # belonging to the server before writing to the desktop log.
+                secrets: set[str] = set()
+                if target is not None:
+                    try:
+                        credentials = orchestrator.config_service.get_credentials(target.server_id)
+                        if isinstance(credentials, dict):
+                            secrets = _secret_values(credentials)
+                    except Exception:
+                        pass
+                diagnostic = _redact_text(
+                    "".join(traceback.format_exception(error)),
+                    secrets,
+                )[-8_000:]
+                print(
+                    f"[MCP tool failure] call_id={call_id!r} tool={display_name!r} "
+                    f"exception={type(error).__name__}: {diagnostic}",
+                    flush=True,
+                )
                 reason = "The MCP tool execution failed; its result was discarded."
                 tool_content = json.dumps({"error": reason})
                 yield RuntimeEvent("tool_failed", {
