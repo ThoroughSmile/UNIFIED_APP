@@ -13,6 +13,12 @@ if not exist "frontend\node_modules" (
     exit /b 1
 )
 
+if not exist "frontend\src-tauri\binaries\workspace-backend-x86_64-pc-windows-msvc.exe" (
+    echo The desktop backend sidecar is missing. Run setup.bat to build it, then start.bat.
+    pause
+    exit /b 1
+)
+
 "%~dp0backend\.venv\Scripts\python.exe" -c "import psutil, keyring, PyInstaller" >nul 2>nul
 if errorlevel 1 (
     echo Backend dependencies have changed. Run setup.bat again, then start.bat.
