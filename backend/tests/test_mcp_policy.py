@@ -23,17 +23,19 @@ class MCPToolPolicyTests(unittest.TestCase):
             {"name": "search_files", "description": "Search files"},
         ]
 
-    def test_discovery_hides_disabled_tools_without_mutating_inventory(self):
+    def test_management_inventory_keeps_disabled_tools_available_to_reenable(self):
         visible = MCPToolPolicy.filter_discoverable_tools(self.server, self.tools)
 
         self.assertEqual(
             [tool["name"] for tool in visible],
-            ["read_file", "search_files"],
+            ["read_file", "delete_file", "search_files"],
         )
         self.assertEqual(
             [tool["name"] for tool in self.tools],
             ["read_file", "delete_file", "search_files"],
         )
+        with self.assertRaisesRegex(MCPToolPolicyError, "disabled by MCP policy"):
+            MCPToolPolicy.authorize_tool_call(self.server, "delete_file", self.tools)
 
     def test_enabled_tool_is_authorized_only_when_present_in_current_inventory(self):
         self.assertTrue(
