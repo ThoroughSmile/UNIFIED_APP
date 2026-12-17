@@ -99,6 +99,7 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
     ["MCP integrations", metrics.integrations_available],
     ["MCP tools available", metrics.mcp_tools_available],
+    ["MCP catalog", metrics.mcp_catalog_error || (metrics.mcp_tools_available > 0 ? "Tools supplied" : "No tools supplied")],
     ["Tool calls", metrics.tool_calls?.length],
     ["Model load", formatDuration(metrics.model_load_time_ms)],
     ["System RAM before", formatGb(metrics.system_ram_before_gb)],
