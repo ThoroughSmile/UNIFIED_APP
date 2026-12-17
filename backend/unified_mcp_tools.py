@@ -15,7 +15,59 @@ MAX_SETTINGS_BYTES = 64 * 1024
 
 MEMORY_BRIDGE_SCRIPT = r'''
 import path from 'node:path';
+import { existsSync, lstatSync, rmSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+
+function deleteMemoryFileCompat(store, fileName) {
+  if (typeof store.deleteMemoryFile === 'function') return store.deleteMemoryFile(fileName);
+
+  // Older Unified MCP branches lack this export. Reuse the store's own
+  // filename/path/database guards and retain protection for default profiles.
+  for (const method of [
+    'validateMemoryFileName', 'resolveMemoryFile', 'openMemoryDatabase',
+    'readSettings', 'writeSettings',
+  ]) {
+    if (typeof store[method] !== 'function') {
+      throw new Error('This Unified MCP version cannot safely delete memory files. Update its memory store and try again.');
+    }
+  }
+  if (!Array.isArray(store.DEFAULT_MEMORY_FILES) || !store.DEFAULT_MEMORY_FILES.length) {
+    throw new Error('This Unified MCP version cannot verify protected default memory files.');
+  }
+
+  const safeName = store.validateMemoryFileName(fileName);
+  if (store.DEFAULT_MEMORY_FILES.some((item) =>
+    String(item.fileName || '').toLowerCase() === safeName.toLowerCase()
+  )) {
+    throw new Error('The three default memory files cannot be deleted.');
+  }
+  const targetPath = store.resolveMemoryFile(safeName);
+  if (!existsSync(targetPath)) throw new Error('That memory file does not exist. Refresh and try again.');
+
+  const database = store.openMemoryDatabase(targetPath);
+  database.close();
+
+  const filesToRemove = [];
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const candidate = targetPath + suffix;
+    try {
+      const info = lstatSync(candidate);
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new Error('Memory database and sidecar files must be regular files, not symbolic links.');
+      }
+      filesToRemove.push(candidate);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  for (const candidate of filesToRemove) rmSync(candidate);
+
+  const currentActiveMemoryFile = store.readSettings().activeMemoryFile;
+  const fallbackFile = store.DEFAULT_MEMORY_FILES[0].fileName;
+  const activeMemoryFile = currentActiveMemoryFile === safeName ? fallbackFile : currentActiveMemoryFile;
+  if (activeMemoryFile !== currentActiveMemoryFile) store.writeSettings({ activeMemoryFile });
+  return { deleted: true, fileName: safeName, activeMemoryFile };
+}
 
 async function readInput() {
   const chunks = [];
@@ -34,7 +86,7 @@ async function main() {
     case 'memories': result = { fileName: payload.fileName, memories: store.listMemories(payload.fileName) }; break;
     case 'active': result = store.setActiveMemoryFile(payload.fileName); break;
     case 'create_file': result = store.createMemoryFile(payload.label); break;
-    case 'delete_file': result = store.deleteMemoryFile(payload.fileName); break;
+    case 'delete_file': result = deleteMemoryFileCompat(store, payload.fileName); break;
     case 'save': result = store.saveMemory(payload); break;
     case 'delete': result = store.deleteMemory(payload.fileName, payload.id); break;
     case 'copy': result = store.copyMemories(payload.sourceFileName, payload.targetFileName, payload.ids); break;
