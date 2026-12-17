@@ -323,6 +323,7 @@ class MCPConnectionRegistry:
         arguments: dict[str, Any] | None = None,
         *,
         cancel_event: threading.Event | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         """Invoke one explicitly approved tool on a healthy retained stdio session."""
         if not isinstance(arguments, dict):
@@ -372,6 +373,7 @@ class MCPConnectionRegistry:
                     current_server,
                     tool_name,
                     entry.connection.tools,
+                    approved_for_call=approved_for_call,
                 )
                 tool_definition = next(
                     (
