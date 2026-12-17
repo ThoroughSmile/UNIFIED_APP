@@ -1,35 +1,36 @@
 # AI Workspace — Current Status & Handoff
 
 **Date:** 17 December 2026  
-**Current phase:** Foundation implementation and stabilization (Checkpoint 6)  
-**UNIFIED_APP functional code:** `f80f57bba6c0463f34f385439c25c59701381ab9`  
-**Status report:** current handoff on `main`  
-**UNIFIED_MCP/main restored baseline:** `0b43e10cdfc4964b155545473b111a7a9e3f0d1c` content restored through three follow-up commits.
+**Phase:** Foundation implementation and stabilization (Checkpoint 6)  
+**UNIFIED_APP/main:** `9ed241546a60a64801dacb78b6a68c8e9908c22e`  
+**UNIFIED_MCP/main:** `f6ceb049b9af89a31281aefad6ad23bc80242a8c`
 
 ## Project direction
 
-AI Workspace is the primary cross-platform application (Windows first; macOS, Linux, Android and iOS remain design targets). The app owns its UI, model/runtime coordination, chat, memory, permissions and MCP management. Inference runtimes remain abstracted. UNIFIED_MCP is an independent MCP server providing tools; it must not be merged into the app. The Discord bot remains a separate project and must not be modified; reuse is limited to inspected, clearly portable code.
+AI Workspace remains the primary cross-platform app (Windows first). It owns chat, runtime coordination, memory, permissions and MCP management. UNIFIED_MCP remains a separate server; the Discord bot remains untouched.
 
 ## Completed and verified
 
-- **Windows packaging:** [App CI run #50168790049](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50168790049) completed successfully. Windows and Ubuntu backend compilation, full backend test suites, and frontend production builds passed. Managed llama.cpp smoke tests passed on both platforms. The Windows Tauri host check, NSIS installer build, packaged-backend health/shutdown smoke test, artifact upload and prerelease publication all passed.
-- **Installer:** [Windows prerelease](https://github.com/ThoroughSmile/UNIFIED_APP/releases/tag/windows-latest) contains `Local-AI-Workspace-Setup.exe`. The installer is not code-signed; do not describe it as a signed or final stable release.
-- **MCP settings lifecycle:** Previously connected stdio servers are reconnected after configuration, approval-mode or tool-permission changes. Previously disconnected servers remain disconnected. Backend regression tests passed in the successful Windows/Ubuntu CI run.
-- **Chat retry:** A Retry action is available for the latest interrupted assistant response and reuses its prompt and preceding conversation context without adding a duplicate user message. Frontend builds pass; live UI behavior has not yet been manually checked.
-- **Chat stream diagnostics:** The client detects a stream that closes without the backend's completion event. Unexpected backend stream exceptions are returned to chat and logged. These changes improve diagnostics; they do not yet establish the root cause of the reported interruption.
-- **UNIFIED_MCP search rollback:** The unverified search time/file/byte restrictions were removed. `workspace.mjs`, `tests/workspace-tools.test.mjs` and `README.md` were restored to their pre-restriction contents on `UNIFIED_MCP/main`. [Restored baseline CI run #50167697017](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50167697017) passed.
+- **App CI and Windows package:** [Run #50170628178](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50170628178) passed Ubuntu and Windows backend tests, frontend builds, managed llama.cpp smoke tests, Windows installer build and packaged-backend smoke test. The [Windows prerelease](https://github.com/ThoroughSmile/UNIFIED_APP/releases/tag/windows-latest) was updated from this successful run. It is unsigned and is not a stable signed release.
+- **MCP settings lifecycle:** previously connected local stdio servers are reconnected after approval/configuration changes; previously inactive servers remain inactive. Automated regression tests pass. Live confirmation remains outstanding.
+- **Chat Retry and stream diagnostics:** Retry resubmits the original prompt with preceding context. The frontend checks for the terminal `done` event; unexpected backend stream exceptions are surfaced and logged. Automated build/tests pass; live behavior remains unverified.
+- **UNIFIED_MCP search rollback:** the speculative search restrictions were removed. [Restored MCP CI #50167697017](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50167697017) passed. Do not alter search limits or behavior without evidence and authorization.
 
-## Unresolved / not yet live-verified
+## Current MCP interruption investigation
 
-1. **Chat/MCP interruption:** The reported failure was immediate; the MCP CMD window remained open and displayed no error. “Interrupted” is a frontend status when the chat stream ends while a tool call is still marked running; it is not proof that the MCP process crashed. Root cause remains unknown. Diagnose the app/SSE/request path using the new surfaced errors and logs before changing MCP tool behavior.
-2. **Live reconnect check:** Verify that changing an allowed-tool setting preserves a previously active MCP connection, and that an intentionally disconnected server stays disconnected.
-3. **Live retry and search checks:** Verify Retry in the running app and rerun the exact search that previously interrupted. CI passing does not replace these checks.
-4. **Remaining release checks:** Live per-tool Off/Ask/Allow behavior, memory-file deletion against the configured MCP installation, model-label persistence, and Windows scrolling/UI behavior remain to be verified. Code signing is still outstanding.
+The reported symptom is an immediate chat interruption while an MCP tool is shown as running. The MCP CMD window reportedly stays open. That does not establish whether the app-owned request completed: the app launches the stdio child with stdout/stderr piped, and stderr is retained in the app's internal diagnostics rather than necessarily appearing in the console.
 
-## Immediate next action
+Code inspection confirms:
+- The UI synthesizes “Interrupted” when its chat stream ends while a tool call is still marked running. It is not an MCP server response.
+- The backend emits `tool_started`, executes the MCP call on a worker thread, sends SSE keep-alive comments while waiting, then should emit `tool_succeeded` or `tool_failed`.
+- The frontend consumes the stream until the backend's `done` event. The current code does not yet identify why the observed stream closes before the tool result.
 
-Resume with the **same search that previously interrupted**, using the restored MCP search implementation and the updated app diagnostics. Determine whether the app receives a backend error, an incomplete SSE stream, or a normal tool result. Do not introduce search limits, timeouts, tool restrictions, new abstractions or unrelated refactors without evidence that they address the observed failure.
+**Root cause remains unresolved. No fix to the interruption is claimed.** Static review has not justified a further MCP or search change.
 
-## Operating rule for the next session
+## Next action
 
-Follow the restart prompt's evidence-first workflow. Preserve working behavior, work in small purpose-driven increments, minimize requests for user assistance, and update this report after each meaningful development block. Clearly separate automated CI, packaging verification and live user validation. Do not claim the reported interruption is fixed until the original scenario succeeds live.
+Install/update to the [latest Windows prerelease](https://github.com/ThoroughSmile/UNIFIED_APP/releases/tag/windows-latest) built from the current main head, then run the exact search that previously interrupted. This ensures the new diagnostics are actually in the running app. If it still fails, preserve the exact chat error text and inspect the app backend's stream/cancellation logs. Continue tracing the app-to-MCP lifecycle only; do not modify UNIFIED_MCP search behavior.
+
+## Remaining live checks
+
+Verify the original MCP search, Retry, active/inactive reconnect behavior, live Off/Ask/Allow tool permissions, memory-file deletion, model-label persistence and Windows UI scrolling. Separate all live checks from CI/package validation; do not mark these complete until confirmed in the running app.
