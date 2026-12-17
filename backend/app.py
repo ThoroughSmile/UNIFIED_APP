@@ -2139,7 +2139,7 @@ def set_mcp_tool_permission(
     tool_name: str,
     payload: MCPToolPermissionRequest,
 ) -> dict:
-    """Persist or revoke explicit user approval for one currently discovered tool."""
+    """Enable or disable one discovered tool independently of global approval mode."""
     try:
         cached_discovery = None
         if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
@@ -2160,12 +2160,20 @@ def set_mcp_tool_permission(
         if current is None:
             raise HTTPException(status_code=404, detail="MCP server not found.")
         allowed = list(current.get("allowed_tools", []))
-        if payload.enabled and tool_name not in allowed:
-            allowed.append(tool_name)
-        elif not payload.enabled:
+        disabled = list(current.get("disabled_tools", []))
+        if payload.enabled:
+            if tool_name not in allowed:
+                allowed.append(tool_name)
+            disabled = [name for name in disabled if name != tool_name]
+        else:
             allowed = [name for name in allowed if name != tool_name]
+            if tool_name not in disabled:
+                disabled.append(tool_name)
 
-        updated = mcp_config_service.update_server(server_id, {"allowed_tools": allowed})
+        updated = mcp_config_service.update_server(
+            server_id,
+            {"allowed_tools": allowed, "disabled_tools": disabled},
+        )
         connection = None
         if mcp_connection_registry.config_service is mcp_config_service:
             connection = mcp_connection_registry.disconnect(server_id).as_dict()
