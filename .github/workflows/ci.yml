@@ -97,6 +97,7 @@ jobs:
         working-directory: frontend
         run: |
           npm run build:desktop
+          node scripts/build-sidecar.mjs
           cargo check --manifest-path src-tauri/Cargo.toml
       - name: Build Windows desktop installer
         working-directory: frontend
