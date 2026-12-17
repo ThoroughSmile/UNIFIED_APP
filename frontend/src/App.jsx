@@ -2052,30 +2052,29 @@ export default function App() {
                         {tools.length > 0 && (
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
+                            <p className="mcp-tools-note">
+                              Turn tools off to hide them from the model. Enabled tools follow the approval mode above.
+                            </p>
                             {tools.map((tool) => {
+                              const disabled = (server.disabled_tools || []).includes(tool.name);
                               const approved = (server.allowed_tools || []).includes(tool.name);
+                              const enabled = !disabled && (approvalMode !== "per_tool" || approved);
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
                                   </div>
-                                  {approvalMode === "per_tool" ? (
-                                    <label className="mcp-approval-switch">
-                                      <input
-                                        type="checkbox"
-                                        checked={approved}
-                                        aria-label={"Enable " + tool.name}
-                                        disabled={!server.enabled || Boolean(mcpBusy)}
-                                        onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                      />
-                                      <span className="mcp-switch-track" aria-hidden="true" />
-                                      <span className="mcp-switch-label">{approved ? "On" : "Off"}</span>
-                                    </label>
-                                  ) : (
-                                    <span className="mcp-approval-mode-label">
-                                      {approvalMode === "allow_all" ? "Automatic" : "Ask each time"}
-                                    </span>
-                                  )}
+                                  <label className="mcp-approval-switch">
+                                    <input
+                                      type="checkbox"
+                                      checked={enabled}
+                                      aria-label={"Enable " + tool.name}
+                                      disabled={!server.enabled || Boolean(mcpBusy)}
+                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                    />
+                                    <span className="mcp-switch-track" aria-hidden="true" />
+                                    <span className="mcp-switch-label">{enabled ? "On" : "Off"}</span>
+                                  </label>
                                 </div>
                               );
                             })}
