@@ -1702,9 +1702,18 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         elapsed = finished - request_started
         completion_tokens = usage.get("completion_tokens") if usage else None
         prompt_tokens = usage.get("prompt_tokens") if usage else None
+        timing_details = usage.get("timings") or {}
+        if not isinstance(timing_details, dict):
+            timing_details = {}
         token_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
         if not isinstance(token_details, dict):
             token_details = {}
+        if prompt_tokens is None and isinstance(timing_details.get("prompt_n"), (int, float)):
+            prompt_tokens = timing_details["prompt_n"]
+        if completion_tokens is None and isinstance(timing_details.get("predicted_n"), (int, float)):
+            completion_tokens = timing_details["predicted_n"]
+        if prompt_ms is None and isinstance(timing_details.get("prompt_ms"), (int, float)):
+            prompt_ms = float(timing_details["prompt_ms"])
         reasoning_tokens = (
             usage.get("reasoning_output_tokens")
             if usage.get("reasoning_output_tokens") is not None
@@ -1716,10 +1725,15 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             and isinstance(reasoning_tokens, (int, float))
             else None
         )
+        reported_generation_rate = timing_details.get("predicted_per_second")
         tokens_per_second = (
-            round(completion_tokens / (finished - first_generated_at), 2)
-            if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
-            else None
+            round(float(reported_generation_rate), 2)
+            if isinstance(reported_generation_rate, (int, float)) and reported_generation_rate > 0
+            else (
+                round(completion_tokens / (finished - first_generated_at), 2)
+                if isinstance(completion_tokens, (int, float)) and first_generated_at and finished > first_generated_at
+                else None
+            )
         )
         prompt_ms = (
             (prompt_ended_at - prompt_started_at) * 1000
@@ -1728,11 +1742,18 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         )
         time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
         generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
+        if generation_ms is None and isinstance(timing_details.get("predicted_ms"), (int, float)):
+            generation_ms = round(float(timing_details["predicted_ms"]), 1)
 
+        reported_prompt_rate = timing_details.get("prompt_per_second")
         prompt_tokens_per_second = (
-            round(prompt_tokens / (prompt_ms / 1000), 2)
-            if isinstance(prompt_tokens, (int, float)) and prompt_ms is not None and prompt_ms > 0
-            else None
+            round(float(reported_prompt_rate), 2)
+            if isinstance(reported_prompt_rate, (int, float)) and reported_prompt_rate > 0
+            else (
+                round(prompt_tokens / (prompt_ms / 1000), 2)
+                if isinstance(prompt_tokens, (int, float)) and prompt_ms is not None and prompt_ms > 0
+                else None
+            )
         )
         runtime_status = llama_runtime_manager.status()
         integrations_available = len({
