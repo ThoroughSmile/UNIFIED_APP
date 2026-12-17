@@ -153,7 +153,7 @@ for raw in sys.stdin:
         }
     elif method == 'tools/list':
         result = {'resultType': 'complete', 'tools': [{'name': 'large_result_tool'}]}
-    elif method == 'ping':
+    elif method == 'tools/call':
         result = large_result
     else:
         continue
@@ -361,7 +361,7 @@ class MCPStdioProbeTests(unittest.TestCase):
         try:
             self.assertTrue(connection.reader._discovery_output_active)
             for index in range(18):
-                result = connection.request("ping", {"sequence": index})
+                result = connection.request("tools/call", {"name": "large_result_tool", "arguments": {"sequence": index}})
                 self.assertEqual(len(result["content"]), 480 * 1024)
             self.assertTrue(connection.is_running)
             self.assertFalse(connection.reader._discovery_output_active)
