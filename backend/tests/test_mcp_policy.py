@@ -110,5 +110,24 @@ class MCPToolPolicyTests(unittest.TestCase):
             MCPToolPolicy.authorize_tool_call(current_server, "read_file", self.tools)
 
 
+    def test_allow_all_mode_still_honors_server_and_tool_safety(self):
+        server = dict(self.server, approval_mode="allow_all", allowed_tools=[])
+        self.assertTrue(MCPToolPolicy.authorize_tool_call(server, "read_file", self.tools))
+        with self.assertRaisesRegex(MCPToolPolicyError, "disabled by MCP policy"):
+            MCPToolPolicy.authorize_tool_call(server, "delete_file", self.tools)
+
+    def test_ask_each_call_requires_a_fresh_approval(self):
+        server = dict(self.server, approval_mode="ask_each_call", allowed_tools=[])
+        self.assertTrue(
+            MCPToolPolicy.authorize_tool_call(server, "read_file", self.tools, for_discovery=True)
+        )
+        with self.assertRaisesRegex(MCPToolPolicyError, "requires approval"):
+            MCPToolPolicy.authorize_tool_call(server, "read_file", self.tools)
+        self.assertTrue(
+            MCPToolPolicy.authorize_tool_call(
+                server, "read_file", self.tools, approved_for_call=True
+            )
+        )
+
 if __name__ == "__main__":
     unittest.main()
