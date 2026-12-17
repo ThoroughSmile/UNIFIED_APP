@@ -1272,6 +1272,7 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 3
+MCP_TOOL_SSE_HEARTBEAT_SECONDS = 10.0
 
 
 async def stream_chat_events_with_mcp_tools(
@@ -1474,6 +1475,15 @@ async def stream_chat_events_with_mcp_tools(
                     )
                 )
                 try:
+                    while not tool_task.done():
+                        completed, _pending = await asyncio.wait(
+                            {tool_task},
+                            timeout=MCP_TOOL_SSE_HEARTBEAT_SECONDS,
+                        )
+                        if not completed:
+                            # Keep the chat's SSE response alive while a local
+                            # or remote MCP server performs a longer operation.
+                            yield RuntimeEvent("heartbeat", {"stage": "mcp_tool"})
                     result = await asyncio.shield(tool_task)
                 except (asyncio.CancelledError, GeneratorExit):
                     cancel_event.set()
@@ -1638,7 +1648,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     continue
                 data = event.data
 
-                if event.kind == "progress":
+                if event.kind == "heartbeat":
+                    # SSE comments are ignored by the UI parser but keep
+                    # intermediate HTTP transports from closing an idle stream.
+                    yield ": keep-alive\\n\\n"
+                elif event.kind == "progress":
                     if data.get("stage") == "prompt_processing":
                         if data.get("progress") == 0:
                             prompt_started_at = perf_counter()
