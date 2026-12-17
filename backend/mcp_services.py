@@ -299,6 +299,23 @@ class MCPServerValidator:
         if not isinstance(approval_mode, str) or approval_mode not in {"per_tool", "allow_all", "ask_each_call"}:
             raise MCPConfigError("MCP approval mode must be per-tool, allow-all, or ask-each-call.")
 
+        raw_tool_approvals = merged.get("tool_approvals", {})
+        if not isinstance(raw_tool_approvals, Mapping) or len(raw_tool_approvals) > MAX_DISABLED_TOOLS:
+            raise MCPConfigError("Per-tool approvals must be an object containing at most 256 tool names.")
+        tool_approvals: dict[str, str] = {}
+        for tool_name, approval in raw_tool_approvals.items():
+            if (
+                not isinstance(tool_name, str)
+                or not tool_name
+                or tool_name != tool_name.strip()
+                or len(tool_name) > MAX_TOOL_NAME_LENGTH
+                or any(character in tool_name for character in ("\\x00", "\\r", "\\n"))
+                or not isinstance(approval, str)
+                or approval not in {"off", "allow", "ask"}
+            ):
+                raise MCPConfigError("Per-tool approvals contain an invalid tool name or approval value.")
+            tool_approvals[tool_name] = approval
+
         raw_id = merged.get("id") or (existing or {}).get("id") or name
         server_id = _ID_PATTERN.sub("-", str(raw_id).strip().lower()).strip("-_")[:64]
         if not server_id:
@@ -312,6 +329,7 @@ class MCPServerValidator:
             "disabled_tools": disabled_tools,
             "allowed_tools": allowed_tools,
             "approval_mode": approval_mode,
+            "tool_approvals": tool_approvals,
         }
 
         if transport == "stdio":
@@ -475,6 +493,11 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(server.get("approval_mode", "per_tool"), str)
             and server.get("approval_mode", "per_tool") in {"per_tool", "allow_all", "ask_each_call"}
             else "per_tool",
+        "tool_approvals": {
+            name: approval for name, approval in server.get("tool_approvals", {}).items()
+            if isinstance(name, str) and name and len(name) <= MAX_TOOL_NAME_LENGTH
+            and approval in {"off", "allow", "ask"}
+        } if isinstance(server.get("tool_approvals", {}), Mapping) else {},
         "has_env": bool(env_refs) if transport == "stdio" and isinstance(env_refs, Mapping) else False,
         "has_headers": bool(header_refs) if transport == "http" and isinstance(header_refs, Mapping) else False,
     }
