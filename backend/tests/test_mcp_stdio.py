@@ -172,7 +172,7 @@ class MCPStdioProbeTests(unittest.TestCase):
         self.assertEqual(result.page_count, 2)
         self.assertEqual(
             [tool["name"] for tool in result.tools],
-            ["read_file", "second_tool"],
+            ["read_file", "delete_file", "second_tool"],
         )
         self.assertIsNone(supervisor.get(server["id"]))
 
