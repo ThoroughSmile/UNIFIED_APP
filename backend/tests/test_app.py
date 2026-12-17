@@ -1233,6 +1233,62 @@ class MCPChatOrchestrationTests(unittest.TestCase):
 
         asyncio.run(exercise_cancellation())
 
+    def test_slow_mcp_tool_emits_heartbeat_events_while_waiting(self):
+        class FakeOrchestrator:
+            def __init__(self):
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def execute(self, _catalog, _function_name, _arguments, *, cancel_event=None):
+                self.started.set()
+                if not self.release.wait(timeout=2):
+                    raise RuntimeError("The test tool was not released.")
+                return {"ok": True}
+
+            @staticmethod
+            def result_for_model(result):
+                return json.dumps(result)
+
+        class FakeAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, _payload):
+                yield RuntimeEvent("tool_call_requested", {
+                    "id": "call-heartbeat-1",
+                    "name": "mcp_slow_tool",
+                    "arguments": {},
+                })
+                yield RuntimeEvent("finished", {})
+
+        orchestrator = FakeOrchestrator()
+        catalog = MCPToolCatalog(definitions=[{"type": "function"}], targets={})
+        adapter = FakeAdapter()
+
+        async def exercise():
+            with patch.object(workspace_module, "MCP_TOOL_SSE_HEARTBEAT_SECONDS", 0.01):
+                events = workspace_module.stream_chat_events_with_mcp_tools(
+                    adapter,
+                    {"messages": []},
+                    None,
+                    catalog,
+                    orchestrator,
+                )
+                started_event = await anext(events)
+                self.assertEqual(started_event.kind, "tool_started")
+
+                pending = asyncio.create_task(anext(events))
+                started = await asyncio.to_thread(orchestrator.started.wait, 1)
+                self.assertTrue(started)
+                heartbeat = await asyncio.wait_for(pending, timeout=1)
+                self.assertEqual(heartbeat.kind, "heartbeat")
+
+                orchestrator.release.set()
+                succeeded = await asyncio.wait_for(anext(events), timeout=1)
+                self.assertEqual(succeeded.kind, "tool_succeeded")
+                await events.aclose()
+
+        asyncio.run(exercise())
+
     def test_approved_mcp_tool_runs_and_result_returns_to_model(self):
         alias = "mcp_project_read_file_0123456789ab"
         catalog = MCPToolCatalog(
