@@ -61,6 +61,7 @@ from mcp_orchestration import (
     MCPToolOrchestrator,
 )
 from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
+from unified_mcp_tools import memory_available, run_memory, save_workspace_controls, workspace_controls
 
 APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
@@ -84,6 +85,8 @@ mcp_tool_orchestrator = MCPToolOrchestrator(
     mcp_connection_registry,
     mcp_discovery_service,
 )
+pending_mcp_approvals: dict[str, dict[str, Any]] = {}
+
 DATABASE_PATH = Path(
     os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
 ).expanduser()
@@ -576,6 +579,19 @@ class ModelDownloadRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
 
 
+class ModelDirectoryRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class MCPApprovalModeRequest(BaseModel):
+    approval_mode: Literal["per_tool", "allow_all", "ask_each_call"]
+
+
+class MCPToolApprovalResolution(BaseModel):
+    approval_id: str = Field(min_length=1, max_length=64)
+    approved: bool
+
+
 class MCPDirectoryImportRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
 
@@ -681,6 +697,15 @@ async def status() -> dict:
 @app.get("/api/models")
 async def list_models() -> dict:
     return await get_runtime_snapshot()
+
+
+@app.post("/api/models/directory")
+async def set_models_directory(request: ModelDirectoryRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.set_models_directory, request.path)
+        return {"success": True, **result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/models/import")
@@ -1453,6 +1478,18 @@ def build_chat_request_body(request: ChatRequest, chat_messages: list[dict]) -> 
     return body
 
 
+@app.post("/api/chat/tool-approval")
+async def resolve_mcp_tool_approval(request: MCPToolApprovalResolution) -> dict:
+    pending = pending_mcp_approvals.get(request.approval_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="This MCP approval request has expired.")
+    future = pending.get("future")
+    if not isinstance(future, asyncio.Future) or future.done():
+        raise HTTPException(status_code=409, detail="This MCP approval request is no longer active.")
+    future.set_result(request.approved)
+    return {"success": True}
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
@@ -1649,13 +1686,162 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
+def _mcp_server_record(server_id: str) -> dict[str, Any]:
+    config = mcp_config_service.repository.load()
+    servers = config.get("servers") if isinstance(config, dict) else None
+    server = next(
+        (item for item in servers or [] if isinstance(item, dict) and item.get("id") == server_id),
+        None,
+    )
+    if server is None:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    enriched = dict(server)
+    try:
+        credentials = mcp_config_service.get_credentials(server_id)
+        enriched["env"] = credentials.get("env", {})
+    except (CredentialStoreError, KeyError):
+        enriched["env"] = {}
+    return enriched
+
+
 @app.get("/api/mcp/servers")
 def list_mcp_servers() -> dict:
-    """List configured MCP servers without returning commands, arguments, URLs, or credentials."""
+    """List UI-safe MCP metadata plus supported Unified MCP controls."""
     try:
-        return {"servers": mcp_config_service.list_servers()}
+        raw_config = mcp_config_service.repository.load()
+        raw_servers = raw_config.get("servers", [])
+        by_id = {
+            str(item.get("id")): item for item in raw_servers
+            if isinstance(item, dict) and item.get("id")
+        }
+        visible_servers = mcp_config_service.list_servers()
+        for visible in visible_servers:
+            raw = dict(by_id.get(visible["id"], {}))
+            if raw:
+                try:
+                    credentials = mcp_config_service.get_credentials(visible["id"])
+                    raw["env"] = credentials.get("env", {})
+                except (CredentialStoreError, KeyError):
+                    raw["env"] = {}
+                visible["memory_supported"] = memory_available(raw)
+                visible["workspace_controls"] = workspace_controls(raw)
+            else:
+                visible["memory_supported"] = False
+                visible["workspace_controls"] = None
+        return {"servers": visible_servers}
     except MCPConfigError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/approval-mode")
+def set_mcp_approval_mode(server_id: str, payload: MCPApprovalModeRequest) -> dict:
+    try:
+        updated = mcp_config_service.update_server(server_id, {"approval_mode": payload.approval_mode})
+        connection = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {"server": updated, "connection": connection}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/mcp/servers/{server_id}/workspace-controls")
+def get_mcp_workspace_controls(server_id: str) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        controls = workspace_controls(server)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if controls is None:
+        raise HTTPException(status_code=404, detail="This server is not a recognized Unified MCP installation.")
+    return {"workspace_controls": controls}
+
+
+@app.post("/api/mcp/servers/{server_id}/workspace-controls")
+def update_mcp_workspace_controls(server_id: str, payload: dict) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        return {"workspace_controls": save_workspace_controls(server, payload)}
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/memory/state")
+def get_memory_state(server_id: str) -> dict:
+    server = _mcp_server_record(server_id)
+    if not memory_available(server):
+        raise HTTPException(status_code=404, detail="The selected server does not expose the Unified MCP memory store.")
+    try:
+        return {"state": run_memory(server, "state", credential_env=server.get("env", {}))}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/memory/memories")
+def get_memories(server_id: str, fileName: str) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        return run_memory(server, "memories", {"fileName": fileName}, credential_env=server.get("env", {}))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/active")
+def set_active_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "active", {"fileName": payload.get("fileName")}, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/files")
+def create_memory_file(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "create_file", {"label": payload.get("label")}, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/memories")
+def save_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "save", {
+            key: payload.get(key) for key in ("fileName", "id", "category", "scope", "title", "content", "source")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/memories/delete")
+def delete_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "delete", {
+            "fileName": payload.get("fileName"), "id": payload.get("id")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/copy")
+def copy_memories(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "copy", {
+            key: payload.get(key) for key in ("sourceFileName", "targetFileName", "ids")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/mcp/servers")
