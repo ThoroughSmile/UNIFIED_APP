@@ -245,7 +245,12 @@ class MCPConnectionRegistry:
             if current.get("enabled") is not True:
                 return self._close_entry(server_id, entry, reason="server_disabled")
             if not entry.connection.is_running:
-                return self._close_entry(server_id, entry, reason="process_exited")
+                reason = (
+                    "process_exited"
+                    if not entry.connection.managed.is_running
+                    else "response_reader_stopped"
+                )
+                return self._close_entry(server_id, entry, reason=reason)
             if current != entry.connection.server_definition:
                 return self._close_entry(server_id, entry, reason="configuration_changed")
             return self._status(server_id, entry.connection)
