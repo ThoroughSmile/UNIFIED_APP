@@ -167,6 +167,28 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         connection.request = original_request
         self.assertEqual(call_timeouts, [120.0])
 
+    def test_read_tool_uses_longer_bounded_timeout_than_other_tools(self):
+        server = self.create_stdio_server(allowed_tools=["read"])
+        self.registry.connect(server["id"])
+        connection = self.registry._connections[server["id"]].connection
+        connection.tools = [{
+            "name": "read",
+            "description": "Read a file",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]
+        original_request = connection.request
+        call_timeouts = []
+
+        def record_timeout(method, params=None, *, timeout=None, cancel_event=None):
+            if method == "tools/call":
+                call_timeouts.append(timeout)
+            return original_request(method, params, timeout=timeout, cancel_event=cancel_event)
+
+        connection.request = record_timeout
+        self.registry.call_tool(server["id"], "read", {})
+        connection.request = original_request
+        self.assertEqual(call_timeouts, [120.0])
+
     def test_tool_call_discards_result_when_approval_is_revoked_in_flight(self):
         server = self.create_stdio_server(allowed_tools=["fixture_read"])
         self.registry.connect(server["id"])
