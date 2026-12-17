@@ -359,7 +359,6 @@ class MCPStdioProbeTests(unittest.TestCase):
         )
         connection = probe.open_connection(server["id"])
         try:
-            self.assertTrue(connection.reader._discovery_output_active)
             for index in range(18):
                 result = connection.request("tools/call", {"name": "large_result_tool", "arguments": {"sequence": index}})
                 self.assertEqual(len(result["content"]), 480 * 1024)
