@@ -26,7 +26,7 @@ The engine starts automatically when a model is loaded.
 
 Models are currently added by **Import from computer**, which copies a local GGUF file into Workspace model storage. Model search/catalogue and online downloads are not currently included.
 
-Only one model can be loaded at a time. The Chat selector can switch between saved models and unload the active model. Models can be removed from Settings when they are not loaded.
+Only one model can be loaded at a time. The Chat selector can switch between saved models and unload the active model. Settings lets users assign friendly display names to models; the original folder path remains the stable model identity and is shown below the selected label. Clearing a display name restores the original path. Models can be removed from Settings when they are not loaded.
 
 ## MCP
 
@@ -36,7 +36,7 @@ Python server folders should contain a recognizable entry file such as `mcp_serv
 
 The native folder picker is available in the installed desktop app and in the Tauri desktop development build. A browser-only Vite preview cannot access native folder selection.
 
-After adding a server, Workspace can start it and discover its tools. Individual tools can be allowed or disabled for chat. Removing a server removes its Workspace entry; it does not delete the selected project folder.
+After adding a server, Workspace can start it and discover its tools. Each discovered tool has an independent approval selector: Off, Ask each time, or Allow automatically. Off tools are withheld from the model catalog and denied at execution time; Ask tools request confirmation for every invocation. Changing a tool's approval disconnects the current local session so later calls use the updated policy. Removing a server removes its Workspace entry; it does not delete the selected project folder.
 
 `UNIFIED_MCP` and `UNIFIED_MCP_MANAGER` remain separate projects.
 
