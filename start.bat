@@ -41,9 +41,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-rem Ensure the desktop host's scoped "python" command resolves to this project's venv.
-set "PATH=%~dp0backend\.venv\Scripts;%PATH%"
-
 if not defined LOCALAPPDATA set "LOCALAPPDATA=%TEMP%"
 set "LOG_DIR=%LOCALAPPDATA%\Local AI Workspace\logs"
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
