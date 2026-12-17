@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -408,6 +409,21 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertFalse(status.connected)
         self.assertEqual(status.reason, "process_exited")
         self.assertIsNone(self.supervisor.get(server["id"]))
+
+    def test_status_detects_stopped_response_reader_even_when_process_is_alive(self):
+        server = self.create_stdio_server()
+        self.registry.connect(server["id"])
+        connection = self.registry._connections[server["id"]].connection
+        self.assertTrue(connection.managed.is_running)
+
+        with patch.object(connection.reader.thread, "is_alive", return_value=False):
+            status = self.registry.status(server["id"])
+
+        self.assertFalse(status.connected)
+        self.assertEqual(status.reason, "response_reader_stopped")
+        self.assertFalse(connection.managed.is_running)
+        self.assertIsNone(self.supervisor.get(server["id"]))
+        connection.reader.thread.join(timeout=1)
 
     def test_status_invalidates_connection_after_any_config_change(self):
         server = self.create_stdio_server()
