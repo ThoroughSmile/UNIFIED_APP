@@ -99,7 +99,7 @@ class MCPToolPolicy:
 
     @classmethod
     def filter_discoverable_tools(cls, server: Mapping[str, Any], tools: Any) -> list[dict[str, Any]]:
-        """Return the full manageable inventory; the model catalog separately excludes Off tools."""
+        """Return a manageable inventory; execution/catalog authorization still blocks disabled tools."""
         enabled, disabled, _allowed, approvals = cls._state(server)
         if not enabled:
             return []
@@ -116,7 +116,6 @@ class MCPToolPolicy:
                 and name == name.strip()
                 and len(name) <= MAX_TOOL_NAME_LENGTH
                 and not any(character in name for character in ("\\x00", "\\r", "\\n"))
-                and name not in disabled
             ):
                 visible.append(dict(tool))
         return visible
