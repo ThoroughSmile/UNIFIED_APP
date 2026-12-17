@@ -138,6 +138,28 @@ for raw in sys.stdin:
     print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
 """
 
+def make_modern_large_response_server_script():
+    return """import json, sys
+large_result = {'content': 'x' * (480 * 1024)}
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'server/discover':
+        result = {
+            'resultType': 'complete',
+            'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {'listChanged': False}},
+        }
+    elif method == 'tools/list':
+        result = {'resultType': 'complete', 'tools': [{'name': 'large_result_tool'}]}
+    elif method == 'ping':
+        result = large_result
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}), flush=True)
+"""
+
 
 class MCPStdioProbeTests(unittest.TestCase):
     def _fixture(self, script):
@@ -330,6 +352,22 @@ class MCPStdioProbeTests(unittest.TestCase):
         self.assertIsNone(supervisor.get(server["id"]))
         with self.assertRaisesRegex(MCPStdioProbeError, "connection is closed"):
             connection.request("ping")
+
+    def test_persistent_connection_does_not_apply_discovery_budget_to_later_tool_calls(self):
+        _, supervisor, probe, server = self._fixture(
+            make_modern_large_response_server_script()
+        )
+        connection = probe.open_connection(server["id"])
+        try:
+            self.assertTrue(connection.reader._discovery_output_active)
+            for index in range(18):
+                result = connection.request("ping", {"sequence": index})
+                self.assertEqual(len(result["content"]), 480 * 1024)
+            self.assertTrue(connection.is_running)
+            self.assertFalse(connection.reader._discovery_output_active)
+        finally:
+            connection.close()
+        self.assertIsNone(supervisor.get(server["id"]))
 
     def test_repeated_cursor_is_rejected_and_process_is_stopped(self):
         _, supervisor, probe, server = self._fixture(
