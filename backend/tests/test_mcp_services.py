@@ -258,6 +258,31 @@ class MCPServerValidatorTests(unittest.TestCase):
                     "allowed_tools": invalid,
                 })
 
+    def test_per_tool_approval_values_are_validated_and_normalized(self):
+        record = MCPServerValidator.normalize({
+            "name": "Local MCP",
+            "command": "node",
+            "tool_approvals": {"read_file": "allow", "delete_file": "ask", "search_files": "off"},
+        })
+        self.assertEqual(record["tool_approvals"], {
+            "read_file": "allow", "delete_file": "ask", "search_files": "off",
+        })
+
+        for invalid in (
+            None,
+            [],
+            {"read_file": "sometimes"},
+            {" padded ": "allow"},
+            {"read_file": 1},
+            {"x" * 161: "ask"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(MCPConfigError):
+                MCPServerValidator.normalize({
+                    "name": "Invalid Policy",
+                    "command": "node",
+                    "tool_approvals": invalid,
+                })
+
     def test_disabled_tool_names_are_validated_and_normalized(self):
         record = MCPServerValidator.normalize({
             "name": "Local MCP",
