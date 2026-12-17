@@ -1,16 +1,15 @@
 use std::{
+    fs::{create_dir_all, OpenOptions},
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[cfg(debug_assertions)]
-use std::path::PathBuf;
 
 use tauri::{Manager, RunEvent};
 use tauri_plugin_shell::{
@@ -28,7 +27,38 @@ fn backend_address() -> SocketAddr {
 struct BackendState {
     child: Mutex<Option<CommandChild>>,
     exited: Arc<AtomicBool>,
-    shutdown_token: String,
+    shutdown_token: Mutex<Option<String>>,
+}
+
+fn desktop_log_path() -> PathBuf {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    root.join("Local AI Workspace")
+        .join("logs")
+        .join("desktop-host.log")
+}
+
+fn log_desktop(message: &str) {
+    let path = desktop_log_path();
+    if let Some(directory) = path.parent() {
+        if create_dir_all(directory).is_err() {
+            eprintln!("{message}");
+            return;
+        }
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "[{timestamp}] {message}");
+        }
+        Err(_) => eprintln!("{message}"),
+    }
 }
 
 fn create_shutdown_token() -> io::Result<String> {
@@ -70,7 +100,7 @@ fn ensure_api_port_is_available() -> io::Result<()> {
     if TcpStream::connect_timeout(&backend_address(), Duration::from_millis(150)).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
-            "Local AI Workspace could not start because port 8000 is already in use.",
+            "Local AI Workspace could not start because port 8000 is already in use by another service.",
         ));
     }
     Ok(())
@@ -89,14 +119,16 @@ fn backend_health_check() -> bool {
         return false;
     }
 
-    let mut response = [0_u8; 512];
-    let Ok(read) = stream.read(&mut response) else {
+    let mut response = Vec::new();
+    if stream.read_to_end(&mut response).is_err() {
         return false;
-    };
-    String::from_utf8_lossy(&response[..read])
+    }
+    let response_text = String::from_utf8_lossy(&response);
+    let status_ok = response_text
         .lines()
         .next()
-        .is_some_and(|line| line.contains(" 200 "))
+        .is_some_and(|line| line.contains(" 200 "));
+    status_ok && response_text.contains("Local AI Workspace API")
 }
 
 fn wait_for_backend(exited: &AtomicBool) -> io::Result<()> {
@@ -120,9 +152,19 @@ fn wait_for_backend(exited: &AtomicBool) -> io::Result<()> {
     ))
 }
 
-fn start_backend(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
+    if backend_health_check() {
+        log_desktop("An existing Local AI Workspace backend is already healthy; reusing it.");
+        return Ok(());
+    }
     ensure_api_port_is_available()?;
+
     let shutdown_token = create_shutdown_token()?;
+    let state = app.state::<BackendState>();
+    *state
+        .shutdown_token
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shutdown_token.clone());
 
     #[cfg(debug_assertions)]
     let command = {
@@ -149,29 +191,57 @@ fn start_backend(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
     };
 
     #[cfg(not(debug_assertions))]
-    let command = app.shell().sidecar("workspace-backend")?;
+    let command = app
+        .shell()
+        .sidecar("workspace-backend")
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
-    let command = command.env("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", shutdown_token.clone());
-    let (mut events, child) = command.set_process_group(true).kill_on_drop(true).spawn()?;
-    let exited = Arc::new(AtomicBool::new(false));
-    app.manage(BackendState {
-        child: Mutex::new(Some(child)),
-        exited: Arc::clone(&exited),
-        shutdown_token,
-    });
+    let command = command.env("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", shutdown_token);
+    let (mut events, child) = command
+        .set_process_group(true)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
-    let monitor_exited = Arc::clone(&exited);
+    let exited = Arc::clone(&state.exited);
+    {
+        let mut child_slot = state
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *child_slot = Some(child);
+    }
+
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
-            if let CommandEvent::Terminated(_) = event {
-                monitor_exited.store(true, Ordering::Release);
-                return;
+            match event {
+                CommandEvent::Stdout(line) => {
+                    log_desktop(&format!(
+                        "[backend stdout] {}",
+                        String::from_utf8_lossy(&line).trim_end()
+                    ));
+                }
+                CommandEvent::Stderr(line) => {
+                    log_desktop(&format!(
+                        "[backend stderr] {}",
+                        String::from_utf8_lossy(&line).trim_end()
+                    ));
+                }
+                CommandEvent::Terminated(status) => {
+                    log_desktop(&format!("[backend] process terminated: {status:?}"));
+                    exited.store(true, Ordering::Release);
+                    return;
+                }
+                _ => {}
             }
         }
-        monitor_exited.store(true, Ordering::Release);
+        log_desktop("[backend] process event stream ended.");
+        exited.store(true, Ordering::Release);
     });
 
+    log_desktop("Backend process started; checking health.");
     wait_for_backend(&exited)?;
+    log_desktop("Backend health check passed.");
     Ok(())
 }
 
@@ -186,10 +256,17 @@ fn stop_backend(app: &tauri::AppHandle) {
         return;
     }
 
-    if request_backend_shutdown(&state.shutdown_token).is_ok() {
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while !state.exited.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
+    let shutdown_token = state
+        .shutdown_token
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(token) = shutdown_token {
+        if request_backend_shutdown(&token).is_ok() {
+            let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+            while !state.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
@@ -205,7 +282,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            start_backend(app)?;
+            app.manage(BackendState {
+                child: Mutex::new(None),
+                exited: Arc::new(AtomicBool::new(false)),
+                shutdown_token: Mutex::new(None),
+            });
+
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                log_desktop("Desktop window initialized; starting the local backend.");
+                if let Err(error) = start_backend(&handle) {
+                    log_desktop(&format!("Backend startup failed: {error}"));
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
