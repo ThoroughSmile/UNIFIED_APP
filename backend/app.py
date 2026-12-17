@@ -1915,6 +1915,21 @@ def create_memory_file(payload: dict) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.post("/api/memory/files/delete")
+def delete_memory_file(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(
+            server,
+            "delete_file",
+            {"fileName": payload.get("fileName")},
+            credential_env=server.get("env", {}),
+        )
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/memory/memories")
 def save_memory(payload: dict) -> dict:
     server = _mcp_server_record(str(payload.get("server_id", "")))
