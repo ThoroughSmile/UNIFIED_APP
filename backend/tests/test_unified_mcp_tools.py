@@ -89,6 +89,15 @@ class UnifiedMCPBridgeTests(unittest.TestCase):
         (self.project / "memory-store.mjs").write_text("// memory store\n", encoding="utf-8")
         self.assertTrue(memory_available(self.server))
 
+    def test_memory_file_deletion_action_calls_store_guarded_delete_function(self):
+        (self.project / "memory-store.mjs").write_text(
+            "export function deleteMemoryFile(fileName) { return { deleted: true, fileName }; }\n",
+            encoding="utf-8",
+        )
+        from unified_mcp_tools import run_memory
+        result = run_memory(self.server, "delete_file", {"fileName": "Custom.sqlite"})
+        self.assertEqual(result, {"deleted": True, "fileName": "Custom.sqlite"})
+
 
 if __name__ == "__main__":
     unittest.main()

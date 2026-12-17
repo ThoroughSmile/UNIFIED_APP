@@ -190,8 +190,45 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         self.assertTrue((self.manager.models_directory / first["id"]).is_file())
         self.assertTrue((self.manager.models_directory / second["id"]).is_file())
 
+    def test_nested_model_directory_selection_recursively_lists_and_resolves_gguf_files(self):
+        selected = Path(self.temp.name) / "lmstudio-models"
+        nested = selected / "publisher" / "Qwen-Model"
+        nested.mkdir(parents=True)
+        root_model = selected / "root-Q4_K_M.gguf"
+        nested_model = nested / "nested-Q5_K_M.gguf"
+        root_model.write_bytes(b"GGUF" + (b"\\x00" * 128))
+        nested_model.write_bytes(b"GGUF" + (b"\\x01" * 128))
+
+        self.manager.set_models_directory(selected)
+
+        models = {item["id"]: item for item in self.manager.list_models()}
+        self.assertEqual(set(models), {
+            "root-Q4_K_M.gguf",
+            "publisher/Qwen-Model/nested-Q5_K_M.gguf",
+        })
+        self.assertEqual(
+            self.manager.resolve_model("publisher/Qwen-Model/nested-Q5_K_M.gguf"),
+            nested_model.resolve(),
+        )
+        self.assertEqual(
+            models["publisher/Qwen-Model/nested-Q5_K_M.gguf"]["name"],
+            "publisher/Qwen-Model/nested-Q5_K_M",
+        )
+
     def test_model_id_cannot_escape_managed_model_directory(self):
-        for model_id in ("../outside.gguf", "folder/model.gguf", "model.txt"):
+        nested = Path(self.temp.name) / "models" / "folder"
+        nested.mkdir(parents=True)
+        (nested / "model.gguf").write_bytes(b"GGUF" + (b"\\x00" * 128))
+        self.manager.set_models_directory(nested.parent)
+        outside = Path(self.temp.name) / "outside.gguf"
+        outside.write_bytes(b"GGUF" + (b"\\x00" * 128))
+        for model_id in (
+            "../outside.gguf",
+            "folder/../outside.gguf",
+            "folder\\\\model.gguf",
+            str(outside),
+            "folder/model.txt",
+        ):
             with self.subTest(model_id=model_id), self.assertRaises(LlamaRuntimeError):
                 self.manager.resolve_model(model_id)
 
