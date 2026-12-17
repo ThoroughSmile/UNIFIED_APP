@@ -614,8 +614,15 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ server_id: memoryServerId, label }),
       });
+      const createdFileName = response.result?.fileName || "";
+      if (createdFileName) {
+        await apiJson("/api/memory/active", {
+          method: "POST",
+          body: JSON.stringify({ server_id: memoryServerId, fileName: createdFileName }),
+        });
+      }
       setMemoryNewFileLabel("");
-      await refreshMemoryState(memoryServerId, response.result?.fileName || "");
+      await refreshMemoryState(memoryServerId, createdFileName);
       setMemoryMessage("Memory file created.");
     } catch (error) {
       setMemoryError("Could not create memory file: " + error.message);
