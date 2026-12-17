@@ -420,6 +420,22 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertEqual(status.reason, "configuration_changed")
         self.assertIsNone(self.supervisor.get(server["id"]))
 
+    def test_connect_restarts_session_after_configuration_change(self):
+        server = self.create_stdio_server()
+        first_status = self.registry.connect(server["id"])
+        first_process = self.supervisor.get(server["id"])
+
+        self.service.update_server(server["id"], {"allowed_tools": ["fixture_read"]})
+        second_status = self.registry.connect(server["id"])
+        second_process = self.supervisor.get(server["id"])
+
+        self.assertTrue(first_status.connected)
+        self.assertTrue(second_status.connected)
+        self.assertIsNot(first_process, second_process)
+        self.assertFalse(first_process.is_running)
+        self.assertTrue(second_process.is_running)
+        self.assertTrue(self.registry.status(server["id"]).connected)
+
     def test_http_servers_remain_request_scoped(self):
         server = self.service.create_server({
             "name": "Remote fixture",
