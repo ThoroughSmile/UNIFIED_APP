@@ -814,7 +814,10 @@ export default function App() {
   }
 
   async function chooseModelDirectory() {
-    if (modelBusy || modelImportBusy) return;
+    if (isLoaded || modelBusy || modelImportBusy) {
+      setStatusMessage("Unload the active model before changing the model folder.");
+      return;
+    }
     try {
       const selected = await open({
         directory: true,
@@ -1424,7 +1427,7 @@ export default function App() {
                     <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
                   )}
                 </div>
-                <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={modelBusy || modelImportBusy}>
+                <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={isLoaded || modelBusy || modelImportBusy} title={isLoaded ? "Unload the active model to change folders" : "Change model storage folder"}>
                   Change folder
                 </button>
               </div>
