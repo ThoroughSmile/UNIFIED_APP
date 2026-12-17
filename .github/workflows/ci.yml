@@ -93,6 +93,12 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm install --no-audit --no-fund
+      - name: Check Tauri development host
+        working-directory: frontend
+        run: |
+          npm run build:desktop
+          node scripts/build-sidecar.mjs
+          cargo check --manifest-path src-tauri/Cargo.toml
       - name: Build Windows desktop installer
         working-directory: frontend
         run: npm run desktop:build
