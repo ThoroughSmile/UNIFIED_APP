@@ -1136,8 +1136,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                                 prompt_ended_at = perf_counter()
                         yield make_event({"type": "progress", **data})
                     elif event.kind == "tool_approval_required":
-                    yield make_event({"type": "tool_approval_required", **data})
-                elif event.kind == "reasoning_delta":
+                        yield make_event({"type": "tool_approval_required", **data})
+                    elif event.kind == "reasoning_delta":
                         fragment = data.get("content", "")
                         if isinstance(fragment, str) and fragment:
                             if first_output_at is None:
