@@ -98,6 +98,7 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
     ["MCP integrations", metrics.integrations_available],
+    ["MCP tools offered", metrics.mcp_tools_available],
     ["Tool calls", metrics.tool_calls?.length],
     ["Model load", formatDuration(metrics.model_load_time_ms)],
     ["System RAM before", formatGb(metrics.system_ram_before_gb)],
@@ -126,6 +127,9 @@ function ResponseMetrics({ metrics, compact = false }) {
         )}
         {metrics.runtime_api === "openai_compatible" && (
           <p className="metrics-note">Some native timing and token measurements are not exposed by this runtime.</p>
+        )}
+        {metrics.mcp_catalog_error && (
+          <p className="metrics-note">MCP tools were not offered to the model: {metrics.mcp_catalog_error}</p>
         )}
         {metrics.unsupported_settings?.length > 0 && (
           <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
@@ -273,7 +277,8 @@ export default function App() {
   const [memoryError, setMemoryError] = useState("");
   const [memoryMessage, setMemoryMessage] = useState("");
   const chatAbortRef = useRef(null);
-  const chatBottomRef = useRef(null);
+  const chatAreaRef = useRef(null);
+  const shouldAutoScrollChatRef = useRef(true);
   const chatInputRef = useRef(null);
   const initialConversationRestoreRef = useRef(false);
 
@@ -630,6 +635,30 @@ export default function App() {
     }
   }
 
+  async function removeMemoryFile() {
+    const selectedFile = memoryState?.files?.find((file) => file.fileName === memoryFileName);
+    if (!selectedFile || selectedFile.isDefault || !memoryServerId || memoryBusy) return;
+    const warning = "Remove memory file \"" + selectedFile.label + "\" and permanently delete its "
+      + selectedFile.memoryCount + " saved entr" + (selectedFile.memoryCount === 1 ? "y" : "ies")
+      + "? The three default Save Files cannot be removed.";
+    if (!window.confirm(warning)) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      const response = await apiJson("/api/memory/files", {
+        method: "DELETE",
+        body: JSON.stringify({ server_id: memoryServerId, fileName: selectedFile.fileName }),
+      });
+      const fallbackFile = response.result?.activeMemoryFile || "Save File 1.sqlite";
+      await refreshMemoryState(memoryServerId, fallbackFile);
+      setMemoryMessage("Memory file \"" + selectedFile.label + "\" removed.");
+    } catch (error) {
+      setMemoryError("Could not remove memory file: " + error.message);
+      setMemoryBusy(false);
+    }
+  }
+
   async function saveMemoryDraft(event) {
     event?.preventDefault();
     if (!memoryDraft || !memoryServerId || !memoryFileName || memoryBusy) return;
@@ -759,7 +788,9 @@ export default function App() {
   }, [conversationSearch]);
 
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!shouldAutoScrollChatRef.current) return;
+    const chatArea = chatAreaRef.current;
+    if (chatArea) chatArea.scrollTop = chatArea.scrollHeight;
   }, [messages]);
 
   const currentModel = useMemo(
@@ -999,6 +1030,7 @@ export default function App() {
   async function openConversation(conversationId) {
     if (chatSending) return;
     try {
+      shouldAutoScrollChatRef.current = true;
       const data = await apiJson("/api/conversations/" + encodeURIComponent(conversationId));
       setActiveConversationId(data.conversation.id);
       setMessages((data.messages || []).map((item) => ({
@@ -1125,6 +1157,7 @@ export default function App() {
     const userMessage = { id: "user-" + Date.now(), role: "user", content };
     const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null, tool_calls: [] };
     const previousMessages = messages;
+    shouldAutoScrollChatRef.current = true;
     setMessages([...previousMessages, userMessage, assistantMessage]);
     setChatDraft("");
     setChatSending(true);
@@ -1248,6 +1281,7 @@ export default function App() {
 
   function newConversation() {
     if (chatSending) return;
+    shouldAutoScrollChatRef.current = true;
     setActiveConversationId(null);
     setMessages([]);
     setChatDraft("");
@@ -1421,7 +1455,11 @@ export default function App() {
               </div>
               <div className="model-storage-location">
                 <div>
-                  <strong>Model storage folder</strong>
+                  <div className="setting-label-with-info">
+                    <strong>Model storage folder</strong>
+                    <button className="info-button" type="button" aria-label="About model storage folder"
+                      title="Workspace looks for existing GGUF models here and stores models imported or downloaded into Workspace here. Existing files are used in place; they are not copied or moved. Subfolders are scanned automatically." tabIndex={0}>?</button>
+                  </div>
                   <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
                   {connection.runtime?.models_directory_free_bytes != null && (
                     <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
@@ -1509,6 +1547,8 @@ export default function App() {
                           disabled={isLoaded || modelBusy}
                         />
                         Reasoning token limit
+                        <button className="info-button" type="button" aria-label="About reasoning token limit"
+                          title="0 = none; unchecked = unlimited." tabIndex={0}>?</button>
                       </span>
                       <input
                         type="number"
@@ -1606,7 +1646,16 @@ export default function App() {
               )}
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
-            <section className="chat-area">
+            <section
+              className="chat-area"
+              ref={chatAreaRef}
+              onScroll={() => {
+                const area = chatAreaRef.current;
+                if (!area) return;
+                shouldAutoScrollChatRef.current =
+                  area.scrollHeight - area.scrollTop - area.clientHeight <= 120;
+              }}
+            >
               {messages.length === 0 ? (
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
@@ -1630,7 +1679,6 @@ export default function App() {
                       </div>
                     </article>
                   ))}
-                  <div ref={chatBottomRef} />
                 </div>
               )}
             </section>
@@ -1687,20 +1735,33 @@ export default function App() {
                         ))}
                       </select>
                     </label>
-                    <label className="form-field">
-                      Active memory file
-                      <select
-                        value={memoryFileName}
-                        onChange={(event) => selectMemoryFile(event.target.value)}
-                        disabled={memoryBusy || !memoryState?.files?.length}
+                    <div className="memory-active-file">
+                      <label className="form-field">
+                        Active memory file
+                        <select
+                          value={memoryFileName}
+                          onChange={(event) => selectMemoryFile(event.target.value)}
+                          disabled={memoryBusy || !memoryState?.files?.length}
+                        >
+                          {(memoryState?.files || []).map((file) => (
+                            <option value={file.fileName} key={file.fileName}>
+                              {file.label} · {file.memoryCount}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        className="button secondary danger-button"
+                        type="button"
+                        onClick={removeMemoryFile}
+                        disabled={memoryBusy || !memoryFileName || Boolean(memoryState?.files?.find((file) => file.fileName === memoryFileName)?.isDefault)}
+                        title={memoryState?.files?.find((file) => file.fileName === memoryFileName)?.isDefault
+                          ? "The three default Save Files cannot be removed."
+                          : "Remove the selected custom memory file and all its entries."}
                       >
-                        {(memoryState?.files || []).map((file) => (
-                          <option value={file.fileName} key={file.fileName}>
-                            {file.label} · {file.memoryCount}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        Remove file
+                      </button>
+                    </div>
                     <div className="memory-create-file">
                       <label className="form-field">
                         New memory file
@@ -1826,6 +1887,7 @@ export default function App() {
                             <option value="manual">Manual</option>
                             <option value="automatic">Auto-saved</option>
                           </select>
+                          <small className="memory-source-help">Auto-saved entries are created when the model uses Unified MCP's remember tool for durable context. This field labels the entry; it does not turn automatic capture on or off.</small>
                         </label>
                         <div className="memory-editor-actions">
                           <button className="button primary" type="submit" disabled={memoryBusy || !memoryDraft.title?.trim() || !memoryDraft.content?.trim()}>
@@ -1898,6 +1960,16 @@ export default function App() {
                               {mcpBusy === server.id + ":connect" ? "Starting…" : "Start"}
                             </button>
                           )}
+                          <button
+                            className="button secondary"
+                            type="button"
+                            onClick={() => inspectMcpServer(server.id)}
+                            disabled={!server.enabled || busy || Boolean(mcpBusy)}
+                          >
+                            {busy && mcpBusy.endsWith(":inspect")
+                              ? "Discovering…"
+                              : tools.length ? "Refresh tools" : "Discover tools"}
+                          </button>
                           <button className="button secondary" type="button" onClick={() => {
                             if (window.confirm("Remove " + server.name + "?")) deleteMcpServer(server);
                           }} disabled={Boolean(mcpBusy)}>
@@ -1968,34 +2040,26 @@ export default function App() {
                           </details>
                         )}
 
-                        {tools.length > 0 && (
+                        {tools.length > 0 ? (
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
                             {tools.map((tool) => {
                               const approved = (server.allowed_tools || []).includes(tool.name);
-                              const description = typeof tool.description === "string" ? tool.description.trim() : "";
-                              const brief = description.length > 260 ? description.slice(0, 260).trimEnd() + "…" : description;
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
-                                    {brief && <p>{brief}</p>}
-                                    {description.length > 260 && (
-                                      <details className="mcp-tool-description">
-                                        <summary>Full description</summary>
-                                        <p>{description}</p>
-                                      </details>
-                                    )}
                                   </div>
                                   {approvalMode === "per_tool" ? (
-                                    <label className="mcp-approval">
+                                    <label className="mcp-approval mcp-tool-toggle">
                                       <input
                                         type="checkbox"
                                         checked={approved}
                                         disabled={!server.enabled || Boolean(mcpBusy)}
                                         onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
                                       />
-                                      <span>{approved ? "Allowed" : "Off"}</span>
+                                      <span className="mcp-switch-track" aria-hidden="true" />
+                                      <span className="mcp-switch-label">{approved ? "Allowed" : "Off"}</span>
                                     </label>
                                   ) : (
                                     <span className="mcp-approval-mode-label">
@@ -2006,6 +2070,8 @@ export default function App() {
                               );
                             })}
                           </div>
+                        ) : (
+                          <p className="mcp-connected-note">Tool list not loaded yet. Select Discover tools to inspect this server's available tools.</p>
                         )}
                       </article>
                     );

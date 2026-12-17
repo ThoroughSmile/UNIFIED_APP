@@ -685,36 +685,62 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError(f"Could not download the model: {error}") from error
 
     def list_models(self) -> list[dict[str, Any]]:
+        """Discover GGUF models recursively under the selected storage folder."""
         models = []
+        root = self.models_directory.resolve()
         active = self._model_id if self._is_process_running() else None
         try:
-            entries = list(self.models_directory.iterdir())
+            for path in sorted(root.rglob("*.gguf"), key=lambda item: item.as_posix().casefold()):
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    relative = path.relative_to(root)
+                    cursor = root
+                    unsafe_parent = False
+                    for part in relative.parts[:-1]:
+                        cursor = cursor / part
+                        if cursor.is_symlink():
+                            unsafe_parent = True
+                            break
+                    if unsafe_parent:
+                        continue
+                    resolved = path.resolve(strict=True)
+                    if not resolved.is_relative_to(root):
+                        continue
+                    model_id = relative.as_posix()
+                    models.append(self._model_entry(
+                        resolved,
+                        loaded=(model_id == active),
+                        model_id=model_id,
+                    ))
+                except (OSError, ValueError):
+                    continue
         except OSError:
             return []
-        for path in sorted(entries, key=lambda item: item.name.casefold()):
-            try:
-                if path.is_symlink() or not path.is_file() or path.suffix.casefold() != ".gguf":
-                    continue
-                models.append(self._model_entry(path, loaded=(path.name == active)))
-            except OSError:
-                continue
         return models
 
     @staticmethod
-    def _model_entry(path: Path, *, loaded: bool = False) -> dict[str, Any]:
+    def _model_entry(
+        path: Path,
+        *,
+        loaded: bool = False,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        stable_id = model_id or path.name
+        display_name = str(Path(stable_id).with_suffix("")).replace("\\", "/")
         match = re.search(r"(Q[0-9]+(?:_[A-Z0-9]+)+)", path.stem, re.IGNORECASE)
         quantization = match.group(1).upper() if match else None
         return {
-            "id": path.name,
-            "key": path.name,
-            "name": path.stem,
+            "id": stable_id,
+            "key": stable_id,
+            "name": display_name,
             "publisher": "Local model",
             "type": "llm",
             "size_bytes": path.stat().st_size,
             "quantization": quantization,
             "is_loaded": loaded,
             "loaded_instances": (
-                [{"id": path.name, "config": {}}] if loaded else []
+                [{"id": stable_id, "config": {}}] if loaded else []
             ),
             "capabilities": {},
             "capabilities_reported": False,
@@ -722,12 +748,28 @@ class LlamaCppRuntimeManager:
         }
 
     def resolve_model(self, model_id: str) -> Path:
-        if not isinstance(model_id, str) or not model_id or Path(model_id).name != model_id:
+        if (
+            not isinstance(model_id, str)
+            or not model_id
+            or "\\" in model_id
+            or model_id.startswith("/")
+            or any(part in {"", ".", ".."} for part in model_id.split("/"))
+        ):
             raise LlamaRuntimeError("The selected model ID is invalid.")
         if not model_id.casefold().endswith(".gguf"):
             raise LlamaRuntimeError("The selected model is not a GGUF file.")
-        path = (self.models_directory / model_id).resolve()
-        if not path.is_relative_to(self.models_directory.resolve()) or not path.is_file() or path.is_symlink():
+        root = self.models_directory.resolve(strict=True)
+        candidate = root.joinpath(*model_id.split("/"))
+        cursor = root
+        for part in model_id.split("/"):
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise LlamaRuntimeError("The selected model is not present in Workspace storage.")
+        try:
+            path = candidate.resolve(strict=True)
+        except OSError as error:
+            raise LlamaRuntimeError("The selected model is not present in Workspace storage.") from error
+        if not path.is_relative_to(root) or not path.is_file() or path.is_symlink():
             raise LlamaRuntimeError("The selected model is not present in Workspace storage.")
         return path
 

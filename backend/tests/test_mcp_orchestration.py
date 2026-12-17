@@ -135,18 +135,23 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         class FinishedAdapter:
             api_mode = "openai_compatible"
 
-            async def stream_chat(self, _payload):
+            def __init__(self):
+                self.requests = []
+
+            async def stream_chat(self, payload):
+                self.requests.append(payload)
                 from runtime_adapters import RuntimeEvent
                 yield RuntimeEvent("text_delta", {"content": "finished response"})
                 yield RuntimeEvent("finished", {})
 
         catalog = self.orchestrator.build_catalog()
         events = []
+        adapter = FinishedAdapter()
 
         async def collect():
             async for event in __import__("app").stream_chat_events_with_mcp_tools(
-                FinishedAdapter(),
-                {"messages": []},
+                adapter,
+                {"messages": [{"role": "user", "content": "Read a file."}]},
                 None,
                 catalog,
                 self.orchestrator,
@@ -156,6 +161,10 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         import asyncio
         asyncio.run(collect())
         self.assertEqual(events, ["text_delta", "finished"])
+        self.assertEqual(adapter.requests[0]["tools"], catalog.definitions)
+        self.assertEqual(adapter.requests[0]["tool_choice"], "auto")
+        self.assertEqual(adapter.requests[0]["messages"][0]["role"], "system")
+        self.assertIn("call the relevant listed tool", adapter.requests[0]["messages"][0]["content"])
 
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))

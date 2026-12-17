@@ -729,7 +729,7 @@ async def download_model(request: ModelDownloadRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.delete("/api/models/{model_id}")
+@app.delete("/api/models/{model_id:path}")
 async def delete_model(model_id: str) -> dict:
     try:
         await asyncio.to_thread(llama_runtime_manager.remove_model, model_id)
@@ -1277,6 +1277,25 @@ async def stream_chat_events_with_mcp_tools(
         return
 
     messages = [dict(message) for message in body.get("messages", [])]
+    if catalog.definitions:
+        tool_guidance = (
+            "Connected MCP tools are available in this request. Tool availability is determined "
+            "by the functions listed with this message. When the user explicitly asks you to use "
+            "MCP, read or search files, or retrieve external information, call the relevant listed "
+            "tool instead of claiming you cannot access tools. Use only listed tools, inspect their "
+            "results, and never invent a result. If no listed tool is relevant, explain that limitation."
+        )
+        system_index = next(
+            (index for index, message in enumerate(messages) if message.get("role") == "system"),
+            None,
+        )
+        if system_index is None:
+            messages.insert(0, {"role": "system", "content": tool_guidance})
+        else:
+            existing = messages[system_index].get("content", "")
+            messages[system_index]["content"] = tool_guidance + (
+                "\n\n" + existing if isinstance(existing, str) and existing else ""
+            )
     executed_calls = 0
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
@@ -1546,6 +1565,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
 
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+    mcp_catalog_error: str | None = None
     if (
         mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
@@ -1554,9 +1574,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             mcp_tool_catalog = await asyncio.to_thread(
                 mcp_tool_orchestrator.build_catalog
             )
-        except MCPToolOrchestrationError:
-            # Chat remains available when MCP configuration is unavailable;
-            # in that case no MCP functions are sent to the model.
+        except MCPToolOrchestrationError as error:
+            # Keep chat available, but preserve the reason no MCP functions were offered.
+            mcp_catalog_error = str(error)[:600]
             mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
 
     effective_api_mode = "openai_compatible"
@@ -1775,6 +1795,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
             "integrations_available": integrations_available,
+            "mcp_tools_available": len(mcp_tool_catalog.definitions),
+            "mcp_catalog_error": mcp_catalog_error,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
             **resource_metrics,
@@ -1910,6 +1932,21 @@ def create_memory_file(payload: dict) -> dict:
     server = _mcp_server_record(str(payload.get("server_id", "")))
     try:
         result = run_memory(server, "create_file", {"label": payload.get("label")}, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.delete("/api/memory/files")
+def delete_memory_file(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(
+            server,
+            "delete_file",
+            {"fileName": payload.get("fileName")},
+            credential_env=server.get("env", {}),
+        )
         return {"result": result}
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
