@@ -157,6 +157,65 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         asyncio.run(collect())
         self.assertEqual(events, ["text_delta", "finished"])
 
+    def test_explicit_mcp_requests_require_a_tool_call_and_include_usage_instructions(self):
+        import asyncio
+        from app import stream_chat_events_with_mcp_tools
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+        captured = []
+
+        class CapturingAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, payload):
+                captured.append(payload)
+                yield RuntimeEvent("finished", {})
+
+        async def collect():
+            async for _event in stream_chat_events_with_mcp_tools(
+                CapturingAdapter(),
+                {"messages": [{"role": "user", "content": "Use your MCP to find this file."}]},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                pass
+
+        asyncio.run(collect())
+        self.assertEqual(captured[0]["tool_choice"], "required")
+        self.assertEqual(len(captured[0]["tools"]), 1)
+        system = next(item for item in captured[0]["messages"] if item["role"] == "system")
+        self.assertIn("must call the most relevant supplied tool", system["content"])
+
+    def test_non_explicit_requests_keep_automatic_tool_selection(self):
+        import asyncio
+        from app import stream_chat_events_with_mcp_tools
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+        captured = []
+
+        class CapturingAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, payload):
+                captured.append(payload)
+                yield RuntimeEvent("finished", {})
+
+        async def collect():
+            async for _event in stream_chat_events_with_mcp_tools(
+                CapturingAdapter(),
+                {"messages": [{"role": "user", "content": "Explain what MCP is."}]},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                pass
+
+        asyncio.run(collect())
+        self.assertEqual(captured[0]["tool_choice"], "auto")
+
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))
 
