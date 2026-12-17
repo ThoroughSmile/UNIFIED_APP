@@ -205,7 +205,7 @@ class MCPHTTPProbeTests(unittest.TestCase):
         self.assertEqual(result.protocol_version, "2026-07-28")
         self.assertEqual(result.total_tools, 3)
         self.assertEqual(result.page_count, 2)
-        self.assertEqual([tool["name"] for tool in result.tools], ["read_file", "second_tool"])
+        self.assertEqual([tool["name"] for tool in result.tools], ["read_file", "delete_file", "second_tool"])
         self.assertEqual([payload[1]["id"] for payload in requests], [1, 2])
 
     def test_modern_sse_response_is_parsed_and_request_notifications_are_ignored(self):
