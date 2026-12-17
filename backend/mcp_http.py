@@ -1443,10 +1443,12 @@ class MCPHTTPProbe:
             ) from error
         credential_headers = self._headers(credentials)
         destinations = MCPDestinationPolicy.resolve(started_server)
+        # Search and indexing tools can take longer than the MCP discovery handshake.
+        # The overall deadline remains bounded by total_timeout.
         timeout = httpx.Timeout(
             connect=min(5.0, self.request_timeout),
-            read=self.request_timeout,
-            write=min(10.0, self.request_timeout),
+            read=min(60.0, self.total_timeout),
+            write=min(10.0, self.total_timeout),
             pool=min(5.0, self.request_timeout),
         )
         connection = _PinnedHTTPConnection(
