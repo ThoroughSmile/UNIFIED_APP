@@ -326,7 +326,7 @@ textarea { line-height: 1.6; resize: vertical; }
   .mcp-server-heading { align-items: flex-start; }
   .mcp-server-actions .button { flex: 1 1 auto; }
   .mcp-tool-row { gap: 8px; }
-  .mcp-approval { align-items: flex-start; white-space: normal; }
+  .mcp-approval-switch { align-items: center; white-space: nowrap; }
 }
 
 
@@ -592,7 +592,7 @@ textarea { line-height: 1.6; resize: vertical; }
   line-height: 1.55;
   white-space: pre-wrap;
 }
-.mcp-approval { font-size: 11px; }
+.mcp-approval-switch { font-size: 11px; }
 .mcp-approval-mode-label {
   flex: 0 0 auto;
   color: #a9a5c3;
