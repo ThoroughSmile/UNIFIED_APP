@@ -207,7 +207,7 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
         .spawn()
         .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
-    let exited = Arc::clone(&state.exited);
+    let monitor_exited = Arc::clone(&state.exited);
     {
         let mut child_slot = state
             .child
@@ -237,7 +237,7 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
                 }
                 CommandEvent::Terminated(status) => {
                     log_desktop(&format!("[backend] process terminated: {status:?}"));
-                    exited.store(true, Ordering::Release);
+                    monitor_exited.store(true, Ordering::Release);
                     return;
                 }
                 _ => {}
@@ -248,7 +248,7 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
     });
 
     log_desktop("Backend process started; checking health.");
-    wait_for_backend(&exited)?;
+    wait_for_backend(&state.exited)?;
     log_desktop("Backend health check passed.");
     Ok(())
 }
