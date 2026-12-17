@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import stat
@@ -1254,6 +1255,43 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 3
+MCP_CHAT_SYSTEM_INSTRUCTION = (
+    "Connected MCP tools are available to you through the function definitions in this request. "
+    "When the user explicitly asks you to use MCP, search the web, or read/find a file, you must "
+    "call the most relevant supplied tool before answering. Do not claim that MCP, internet, or "
+    "filesystem access is unavailable while a relevant tool is listed. Never pretend a tool was "
+    "called and never invent its result. If a tool call fails or no relevant tool is supplied, "
+    "explain that limitation accurately."
+)
+
+
+def _should_require_mcp_tool_call(messages: list[dict[str, Any]]) -> bool:
+    """Require a tool call when the latest user request clearly asks for external/tool work."""
+    latest_user = next(
+        (
+            str(message.get("content") or "")
+            for message in reversed(messages)
+            if isinstance(message, dict) and message.get("role") == "user"
+        ),
+        "",
+    )
+    text = latest_user.casefold()
+    if re.search(
+        r"\b(?:do not|don't|never|without|avoid)\b.{0,50}\b(?:mcp|tools?|web|internet)\b",
+        text,
+    ):
+        return False
+    explicit_mcp = re.search(
+        r"\b(?:use|using|via|through|with)\s+(?:your\s+)?mcp\b"
+        r"|\bmcp\b.{0,80}\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b",
+        text,
+    )
+    explicit_lookup = re.search(
+        r"\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b"
+        r".{0,80}\b(?:file|document|folder|path|online|internet|youtube|web)\b",
+        text,
+    )
+    return bool(explicit_mcp or explicit_lookup)
 
 
 async def stream_chat_events_with_mcp_tools(
@@ -1277,6 +1315,19 @@ async def stream_chat_events_with_mcp_tools(
         return
 
     messages = [dict(message) for message in body.get("messages", [])]
+    system_message = next(
+        (message for message in messages if message.get("role") == "system"),
+        None,
+    )
+    if system_message is None:
+        messages.insert(0, {"role": "system", "content": MCP_CHAT_SYSTEM_INSTRUCTION})
+    else:
+        existing_instruction = str(system_message.get("content") or "").strip()
+        system_message["content"] = (
+            existing_instruction + "\\n\\n" + MCP_CHAT_SYSTEM_INSTRUCTION
+            if existing_instruction else MCP_CHAT_SYSTEM_INSTRUCTION
+        )
+    require_tool_call = _should_require_mcp_tool_call(messages)
     executed_calls = 0
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
@@ -1284,7 +1335,9 @@ async def stream_chat_events_with_mcp_tools(
         request_body["messages"] = messages
         if tool_round < MAX_MCP_TOOL_ROUNDS:
             request_body["tools"] = catalog.definitions
-            request_body["tool_choice"] = "auto"
+            request_body["tool_choice"] = (
+                "required" if require_tool_call and tool_round == 0 else "auto"
+            )
         else:
             request_body.pop("tools", None)
             request_body.pop("tool_choice", None)
@@ -1775,6 +1828,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
             "integrations_available": integrations_available,
+            "mcp_tools_available": len(mcp_tool_catalog.definitions),
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
             **resource_metrics,
