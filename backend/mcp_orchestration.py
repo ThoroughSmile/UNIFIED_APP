@@ -245,6 +245,7 @@ class MCPToolOrchestrator:
                 target.tool_name,
                 arguments,
                 cancel_event=cancel_event,
+                approved_for_call=approved_for_call,
             )
         except Exception:
             # Let the caller present a generic failure; do not pass transport or
