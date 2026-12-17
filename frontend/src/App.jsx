@@ -1863,6 +1863,8 @@ export default function App() {
                     const connected = connectionState?.connected === true;
                     const tools = mcpTools[server.id] || [];
                     const busy = mcpBusy.startsWith(server.id + ":");
+                    const approvalMode = server.approval_mode || "per_tool";
+                    const workspaceControls = server.workspace_controls;
                     return (
                       <article className="mcp-server-card" key={server.id}>
                         <div className="mcp-server-heading">
@@ -1892,26 +1894,104 @@ export default function App() {
                             Remove
                           </button>
                         </div>
+                        <div className="mcp-permission-controls">
+                          <label className="form-field">
+                            Tool approval
+                            <select
+                              value={approvalMode}
+                              onChange={(event) => setMcpApprovalMode(server, event.target.value)}
+                              disabled={!server.enabled || Boolean(mcpBusy)}
+                            >
+                              <option value="per_tool">Allow approved tools only</option>
+                              <option value="allow_all">Allow all available tools</option>
+                              <option value="ask_each_call">Ask before every tool call</option>
+                            </select>
+                          </label>
+                          <p>{approvalMode === "allow_all"
+                            ? "All discovered tools on this server may run while the server is enabled."
+                            : approvalMode === "ask_each_call"
+                              ? "Workspace will request confirmation before each tool call."
+                              : "Only tools individually enabled below may run."}</p>
+                        </div>
+
+                        {workspaceControls && (
+                          <details className="mcp-workspace-controls">
+                            <summary>Unified MCP workspace and safety controls</summary>
+                            <div className="workspace-controls-grid">
+                              <label className="form-field">
+                                Execution mode
+                                <select
+                                  value={workspaceControls.permission_mode}
+                                  onChange={(event) => updateUnifiedWorkspaceControls(server, { permission_mode: event.target.value })}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  <option value="safe">Safe</option>
+                                  <option value="operator">Operator</option>
+                                </select>
+                              </label>
+                              <label className="form-field">
+                                Directory access
+                                <select
+                                  value={workspaceControls.access_mode}
+                                  onChange={(event) => updateUnifiedWorkspaceControls(server, { access_mode: event.target.value })}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  <option value="restricted">Restricted to selected folder</option>
+                                  <option value="unrestricted">Unrestricted</option>
+                                </select>
+                              </label>
+                              <div className="workspace-root-field">
+                                <span>Workspace folder</span>
+                                <code>{workspaceControls.access_mode === "restricted"
+                                  ? workspaceControls.allowed_root || workspaceControls.workspace_root
+                                  : "All directories allowed"}</code>
+                                <button
+                                  className="button secondary"
+                                  type="button"
+                                  onClick={() => chooseUnifiedMcpFolder(server)}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  Choose allowed folder
+                                </button>
+                              </div>
+                            </div>
+                          </details>
+                        )}
+
                         {tools.length > 0 && (
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
                             {tools.map((tool) => {
                               const approved = (server.allowed_tools || []).includes(tool.name);
+                              const description = typeof tool.description === "string" ? tool.description.trim() : "";
+                              const brief = description.length > 260 ? description.slice(0, 260).trimEnd() + "…" : description;
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
-                                    {tool.description && <p>{tool.description}</p>}
+                                    {brief && <p>{brief}</p>}
+                                    {description.length > 260 && (
+                                      <details className="mcp-tool-description">
+                                        <summary>Full description</summary>
+                                        <p>{description}</p>
+                                      </details>
+                                    )}
                                   </div>
-                                  <label className="mcp-approval">
-                                    <input
-                                      type="checkbox"
-                                      checked={approved}
-                                      disabled={!server.enabled || Boolean(mcpBusy)}
-                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                    />
-                                    <span>{approved ? "Allow" : "Off"}</span>
-                                  </label>
+                                  {approvalMode === "per_tool" ? (
+                                    <label className="mcp-approval">
+                                      <input
+                                        type="checkbox"
+                                        checked={approved}
+                                        disabled={!server.enabled || Boolean(mcpBusy)}
+                                        onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                      />
+                                      <span>{approved ? "Allowed" : "Off"}</span>
+                                    </label>
+                                  ) : (
+                                    <span className="mcp-approval-mode-label">
+                                      {approvalMode === "allow_all" ? "Automatic" : "Ask each time"}
+                                    </span>
+                                  )}
                                 </div>
                               );
                             })}
