@@ -307,6 +307,7 @@ textarea { line-height: 1.6; resize: vertical; }
 .mcp-connected-note, .mcp-limitation { margin: 9px 0 0; color: #89899a; font-size: 10px; line-height: 1.5; }
 .mcp-tools { margin-top: 14px; border-top: 1px solid #30313b; padding-top: 12px; }
 .mcp-tools-heading { margin-bottom: 5px; color: #888798; font-size: 9px; font-weight: 700; letter-spacing: .12em; }
+.mcp-tools-note { margin: 0 0 8px; color: #878696; font-size: 9px; line-height: 1.45; }
 .mcp-tool-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 11px 2px; border-top: 1px solid #292a34; }
 .mcp-tool-main { min-width: 0; flex: 1; }
 .mcp-tool-main > strong { color: #e0deea; font-size: 11px; overflow-wrap: anywhere; }
