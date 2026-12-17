@@ -46,8 +46,8 @@ if not exist "backend\.venv\Scripts\python.exe" (
     if errorlevel 1 goto :failed
 )
 
-echo Installing Python dependencies...
-"backend\.venv\Scripts\python.exe" -m pip install -r backend\requirements.txt
+echo Installing Python and desktop packaging dependencies...
+"backend\.venv\Scripts\python.exe" -m pip install -r backend\requirements-build.txt
 if errorlevel 1 goto :failed
 
 echo Installing frontend dependencies...
