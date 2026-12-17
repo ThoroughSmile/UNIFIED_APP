@@ -1599,6 +1599,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
 
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+    mcp_tool_catalog_error = None
     if (
         mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
@@ -1607,9 +1608,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             mcp_tool_catalog = await asyncio.to_thread(
                 mcp_tool_orchestrator.build_catalog
             )
-        except MCPToolOrchestrationError:
+        except MCPToolOrchestrationError as error:
             # Chat remains available when MCP configuration is unavailable;
-            # in that case no MCP functions are sent to the model.
+            # report the reason in response metrics because no functions are sent.
+            mcp_tool_catalog_error = str(error)[:500]
             mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
 
     effective_api_mode = "openai_compatible"
@@ -1829,6 +1831,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "runtime_api": effective_api_mode,
             "integrations_available": integrations_available,
             "mcp_tools_available": len(mcp_tool_catalog.definitions),
+            "mcp_catalog_error": mcp_tool_catalog_error,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
             **resource_metrics,
