@@ -1422,14 +1422,16 @@ async def stream_chat_events_with_mcp_tools(
                         )
 
                 cancel_event = threading.Event()
+                tool_call_options = {"cancel_event": cancel_event}
+                if approved_for_call:
+                    tool_call_options["approved_for_call"] = True
                 tool_task = asyncio.create_task(
                     asyncio.to_thread(
                         orchestrator.execute,
                         catalog,
                         function_name,
                         arguments,
-                        cancel_event=cancel_event,
-                        approved_for_call=approved_for_call,
+                        **tool_call_options,
                     )
                 )
                 try:
