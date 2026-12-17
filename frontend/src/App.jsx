@@ -1247,13 +1247,20 @@ export default function App() {
           <button className={tab === "mcp" ? "active" : ""} type="button" onClick={() => { setTab("mcp"); refreshMcpData(); }}>
             <span>⌘</span> MCP
           </button>
+          <button className={tab === "memory" ? "active" : ""} type="button" onClick={() => {
+            setTab("memory");
+            const server = mcpServers.find((item) => item.memory_supported);
+            if (server) refreshMemoryState(server.id);
+          }}>
+            <span>▣</span> Memory
+          </button>
           <button className={tab === "settings" ? "active" : ""} type="button" onClick={() => { setTab("settings"); refreshConnection(); }}>
             <span>⚙</span> Settings
           </button>
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : "SETTINGS"}</span>
+          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : tab === "memory" ? "MEMORY FILES" : "SETTINGS"}</span>
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
           {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh servers">↻</button>}
         </div>
@@ -1299,6 +1306,26 @@ export default function App() {
             ))}
             {!mcpServers.length && <p className="sidebar-empty">No servers added.</p>}
           </div>
+        ) : tab === "memory" ? (
+          <div className="sidebar-model-list">
+            {(memoryState?.files || []).map((file) => (
+              <button
+                className={"sidebar-model" + (memoryFileName === file.fileName ? " active" : "")}
+                key={file.fileName}
+                type="button"
+                onClick={() => selectMemoryFile(file.fileName)}
+                disabled={memoryBusy}
+                title={file.fileName}
+              >
+                <span className="model-dot" />
+                <span className="sidebar-model-text">
+                  <strong>{file.label}</strong>
+                  <small>{file.memoryCount} memories</small>
+                </span>
+              </button>
+            ))}
+            {!memoryState?.files?.length && <p className="sidebar-empty">Connect a Unified MCP server to view its memory files.</p>}
+          </div>
         ) : null}
 
       </aside>
@@ -1307,7 +1334,7 @@ export default function App() {
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : "MCP"}</h1>
+            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : tab === "memory" ? "Memory" : "MCP"}</h1>
           </div>
           <div className="topbar-right">
             <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
@@ -1614,6 +1641,194 @@ export default function App() {
                 </div>
               </div>
             </form>
+          </div>
+        ) : tab === "memory" ? (
+          <div className="memory-page">
+            {mcpServers.some((server) => server.memory_supported) ? (
+              <>
+                <section className="panel memory-toolbar">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Unified MCP memory</h2>
+                      <p>Manage the same memory files used by the recall and remember tools.</p>
+                    </div>
+                    {memoryState?.searchMode && <span className="model-count">{memoryState.searchMode}</span>}
+                  </div>
+                  <div className="memory-toolbar-grid">
+                    <label className="form-field">
+                      Memory source
+                      <select
+                        value={memoryServerId}
+                        onChange={(event) => refreshMemoryState(event.target.value)}
+                        disabled={memoryBusy}
+                      >
+                        {mcpServers.filter((server) => server.memory_supported).map((server) => (
+                          <option value={server.id} key={server.id}>{server.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      Active memory file
+                      <select
+                        value={memoryFileName}
+                        onChange={(event) => selectMemoryFile(event.target.value)}
+                        disabled={memoryBusy || !memoryState?.files?.length}
+                      >
+                        {(memoryState?.files || []).map((file) => (
+                          <option value={file.fileName} key={file.fileName}>
+                            {file.label} · {file.memoryCount}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="memory-create-file">
+                      <label className="form-field">
+                        New memory file
+                        <input
+                          value={memoryNewFileLabel}
+                          onChange={(event) => setMemoryNewFileLabel(event.target.value)}
+                          placeholder="File name"
+                          disabled={memoryBusy}
+                        />
+                      </label>
+                      <button className="button secondary" type="button" onClick={createMemoryFile} disabled={memoryBusy || !memoryNewFileLabel.trim()}>
+                        Create
+                      </button>
+                    </div>
+                  </div>
+                  {memoryError && <p className="status-message error">{memoryError}</p>}
+                  {memoryMessage && <p className="mcp-status-message">{memoryMessage}</p>}
+                </section>
+
+                <div className="memory-workspace">
+                  <section className="panel memory-list-panel">
+                    <div className="memory-list-heading">
+                      <div>
+                        <h2>Saved memories</h2>
+                        <span>{memoryEntries.length} entries in {memoryFileName || "no file selected"}</span>
+                      </div>
+                      <button className="button primary" type="button" onClick={() => setMemoryDraft({
+                        category: "general", scope: "", title: "", content: "", source: "manual",
+                      })} disabled={memoryBusy || !memoryFileName}>
+                        New memory
+                      </button>
+                    </div>
+                    <div className="memory-filters">
+                      <input
+                        type="search"
+                        value={memorySearch}
+                        onChange={(event) => setMemorySearch(event.target.value)}
+                        placeholder="Search memories…"
+                        aria-label="Search memories"
+                      />
+                      <select value={memoryCategory} onChange={(event) => setMemoryCategory(event.target.value)} aria-label="Filter memories by category">
+                        <option value="all">All categories</option>
+                        <option value="general">General</option>
+                        <option value="project">Project</option>
+                        <option value="progress">Progress</option>
+                      </select>
+                    </div>
+                    {memorySelectedIds.length > 0 && (
+                      <div className="memory-copy-bar">
+                        <span>{memorySelectedIds.length} selected</span>
+                        <select value={memoryCopyTarget} onChange={(event) => setMemoryCopyTarget(event.target.value)}>
+                          <option value="">Copy to…</option>
+                          {(memoryState?.files || []).filter((file) => file.fileName !== memoryFileName).map((file) => (
+                            <option value={file.fileName} key={file.fileName}>{file.label}</option>
+                          ))}
+                        </select>
+                        <button className="button secondary" type="button" onClick={copySelectedMemories} disabled={memoryBusy || !memoryCopyTarget}>
+                          Copy
+                        </button>
+                      </div>
+                    )}
+                    <div className="memory-entry-list">
+                      {memoryEntries.filter((entry) => (
+                        (memoryCategory === "all" || entry.category === memoryCategory)
+                        && [entry.title, entry.scope, entry.content].join(" ").toLowerCase().includes(memorySearch.trim().toLowerCase())
+                      )).map((entry) => (
+                        <article className={"memory-entry" + (memoryDraft?.id === entry.id ? " selected" : "")} key={entry.id}>
+                          <div className="memory-entry-top">
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={memorySelectedIds.includes(entry.id)}
+                                onChange={(event) => setMemorySelectedIds((current) => event.target.checked
+                                  ? [...current, entry.id]
+                                  : current.filter((id) => id !== entry.id))}
+                              />
+                              <strong>{entry.title}</strong>
+                            </label>
+                            <div>
+                              <button type="button" onClick={() => setMemoryDraft({ ...entry, source: entry.source || "manual" })}>Edit</button>
+                              <button type="button" className="danger" onClick={() => deleteMemoryEntry(entry)} disabled={memoryBusy}>Delete</button>
+                            </div>
+                          </div>
+                          <div className="memory-entry-meta">
+                            <span>{entry.category}</span>
+                            {entry.scope && <span>{entry.scope}</span>}
+                            <span>{entry.source === "automatic" ? "Auto-saved" : "Manual"}</span>
+                          </div>
+                          <p>{entry.content}</p>
+                        </article>
+                      ))}
+                      {!memoryEntries.length && <div className="empty-state">This memory file is empty.</div>}
+                    </div>
+                  </section>
+
+                  <section className="panel memory-editor-panel">
+                    <h2>{memoryDraft?.id ? "Edit memory" : memoryDraft ? "New memory" : "Memory editor"}</h2>
+                    {memoryDraft ? (
+                      <form className="memory-editor" onSubmit={saveMemoryDraft}>
+                        <label className="form-field">
+                          Category
+                          <select value={memoryDraft.category || "general"} onChange={(event) => setMemoryDraft((current) => ({ ...current, category: event.target.value }))}>
+                            <option value="general">General</option>
+                            <option value="project">Project</option>
+                            <option value="progress">Progress</option>
+                          </select>
+                        </label>
+                        <label className="form-field">
+                          Scope
+                          <input value={memoryDraft.scope || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, scope: event.target.value }))} placeholder="Optional project or topic" />
+                        </label>
+                        <label className="form-field">
+                          Title
+                          <input value={memoryDraft.title || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, title: event.target.value }))} maxLength={120} required />
+                        </label>
+                        <label className="form-field">
+                          Content
+                          <textarea value={memoryDraft.content || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, content: event.target.value }))} rows={12} maxLength={6000} required />
+                        </label>
+                        <label className="form-field">
+                          Memory source
+                          <select value={memoryDraft.source || "manual"} onChange={(event) => setMemoryDraft((current) => ({ ...current, source: event.target.value }))}>
+                            <option value="manual">Manual</option>
+                            <option value="automatic">Auto-saved</option>
+                          </select>
+                        </label>
+                        <div className="memory-editor-actions">
+                          <button className="button primary" type="submit" disabled={memoryBusy || !memoryDraft.title?.trim() || !memoryDraft.content?.trim()}>
+                            Save memory
+                          </button>
+                          <button className="button secondary" type="button" onClick={() => setMemoryDraft(null)} disabled={memoryBusy}>
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <p className="memory-editor-hint">Select a saved entry to edit it, or create a new memory. Changes are written directly to the active Unified MCP memory database.</p>
+                    )}
+                  </section>
+                </div>
+              </>
+            ) : (
+              <section className="panel">
+                <h2>Unified MCP memory is not connected</h2>
+                <p className="inline-hint">Add and connect your Unified MCP installation in the MCP section. This memory dashboard uses its existing memory database and does not create a separate copy.</p>
+                <button className="button secondary" type="button" onClick={() => setTab("mcp")}>Open MCP settings</button>
+              </section>
+            )}
           </div>
         ) : (
           <div className="mcp-page">
