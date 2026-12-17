@@ -187,9 +187,12 @@ textarea { line-height: 1.6; resize: vertical; }
 .message.user .avatar { background: #29343a; color: #9ed8c2; }
 .message-body { min-width: 0; flex: 1; }
 .message-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 7px; }
+.message-actions { display: flex; align-items: center; gap: 6px; }
 .message-author { color: #d9d8e3; font-size: 11px; font-weight: 650; }
 .copy-button { border: 1px solid #393946; border-radius: 6px; background: #20212a; color: #aaa9b8; padding: 5px 9px; font-size: 9px; }
 .copy-button:hover { background: #30303e; color: #efedf8; }
+.retry-button { border-color: #5a4d35; color: #d8b878; }
+.retry-button:hover { background: #302a20; color: #f0d9a9; }
 .message-content { color: #c8c7d1; font-size: 12px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-error { color: #d49ba3; font-size: 10px; padding: 6px; }
 .chat-composer { border: 1px solid #3a3a48; border-radius: 11px; background: #1c1d25; padding: 11px; }
