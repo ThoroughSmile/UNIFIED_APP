@@ -5,7 +5,7 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
 const DEFAULT_MODEL_SETTINGS = Object.freeze({
   contextLength: "10240",
-  reasoningBudget: "-1",
+  reasoningBudget: "256",
   maxOutputTokens: "2048",
   thinkingMode: "auto",
   temperature: "0.7",
@@ -111,24 +111,26 @@ function ResponseMetrics({ metrics, compact = false }) {
   ];
   return (
     <div className={"response-metrics" + (compact ? " compact" : "")}>
-      <div className="metrics-heading">PERFORMANCE</div>
-      <div className="metrics-grid">
-        {items.map(([label, value]) => (
-          <div className="metric" key={label}>
-            <span>{label}</span>
-            <strong>{value == null ? "—" : value}</strong>
-          </div>
-        ))}
-      </div>
-      {metrics.system_ram_peak_gb != null && (
-        <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
-      )}
-      {metrics.runtime_api === "openai_compatible" && (
-        <p className="metrics-note">This runtime does not expose all native timing measurements.</p>
-      )}
-      {metrics.unsupported_settings?.length > 0 && (
-        <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
-      )}
+      <details>
+        <summary>Performance · {formatDuration(metrics.total_duration_ms)}</summary>
+        <div className="metrics-grid">
+          {items.map(([label, value]) => (
+            <div className="metric" key={label}>
+              <span>{label}</span>
+              <strong>{value == null ? "—" : value}</strong>
+            </div>
+          ))}
+        </div>
+        {metrics.system_ram_peak_gb != null && (
+          <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
+        )}
+        {metrics.runtime_api === "openai_compatible" && (
+          <p className="metrics-note">Some native timing and token measurements are not exposed by this runtime.</p>
+        )}
+        {metrics.unsupported_settings?.length > 0 && (
+          <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
+        )}
+      </details>
     </div>
   );
 }
@@ -570,6 +572,28 @@ export default function App() {
     }
   }
 
+  async function chooseModelDirectory() {
+    if (modelBusy || modelImportBusy) return;
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose model storage folder",
+      });
+      if (typeof selected !== "string" || !selected) return;
+      setStatusMessage("Changing model folder…");
+      const result = await apiJson("/api/models/directory", {
+        method: "POST",
+        body: JSON.stringify({ path: selected }),
+      });
+      await refreshConnection();
+      setStatusMessage("Model folder changed. Existing models in that folder are now available. "
+        + formatBytes(result.free_bytes) + " free.");
+    } catch (error) {
+      setStatusMessage("Could not change model folder: " + error.message);
+    }
+  }
+
   async function importModelFile(event) {
     const file = event.target.files?.[0];
     if (!file || modelImportBusy) return;
@@ -767,9 +791,9 @@ export default function App() {
     }
   }
 
-  async function deleteConversation(item) {
+  async function deleteConversation(item, event) {
     if (chatSending) return;
-    if (!window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
+    if (!event?.shiftKey && !window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
     try {
       await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (activeConversationId === item.id) {
@@ -1023,7 +1047,7 @@ export default function App() {
                 <div className="conversation-actions">
                   <button className="conversation-action" type="button" onClick={() => renameConversation(item)} disabled={chatSending} title="Rename conversation" aria-label={"Rename " + item.title}>✎</button>
                   <button className="conversation-action" type="button" onClick={() => exportConversation(item)} title="Export conversation as JSON" aria-label={"Export " + item.title}>↓</button>
-                  <button className="conversation-action danger" type="button" onClick={() => deleteConversation(item)} disabled={chatSending} title="Delete conversation" aria-label={"Delete " + item.title}>×</button>
+                  <button className="conversation-action danger" type="button" onClick={(event) => deleteConversation(item, event)} disabled={chatSending} title="Delete conversation (Shift-click to skip confirmation)" aria-label={"Delete " + item.title}>×</button>
                 </div>
               </div>
             ))}
@@ -1114,6 +1138,18 @@ export default function App() {
                   hidden
                 />
               </div>
+              <div className="model-storage-location">
+                <div>
+                  <strong>Model storage folder</strong>
+                  <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
+                  {connection.runtime?.models_directory_free_bytes != null && (
+                    <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
+                  )}
+                </div>
+                <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={modelBusy || modelImportBusy}>
+                  Change folder
+                </button>
+              </div>
 
               {connection.models.length ? (
                 <div className="settings-model-list">
@@ -1154,18 +1190,6 @@ export default function App() {
                         disabled={isLoaded || modelBusy}
                       />
                     </label>
-                    <label className="load-context">
-                      Reasoning token budget
-                      <input
-                        type="number"
-                        min="-1"
-                        max="32768"
-                        value={currentModelSettings.reasoningBudget}
-                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
-                        disabled={isLoaded || modelBusy}
-                      />
-                      <small>-1 = unlimited; applies when loaded.</small>
-                    </label>
                     {isLoaded ? (
                       <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
                         {modelBusy ? "Working…" : "Unload"}
@@ -1193,6 +1217,27 @@ export default function App() {
                     <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
                   </div>
                   <div className="generation-grid">
+                    <label className="reasoning-budget-control">
+                      <span>
+                        <input
+                          type="checkbox"
+                          checked={Number(currentModelSettings.reasoningBudget) >= 0}
+                          onChange={(event) => updateModelSettings({
+                            reasoningBudget: event.target.checked ? "256" : "-1",
+                          })}
+                          disabled={isLoaded || modelBusy}
+                        />
+                        Reasoning token limit
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="32768"
+                        value={Number(currentModelSettings.reasoningBudget) >= 0 ? currentModelSettings.reasoningBudget : "256"}
+                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
+                        disabled={isLoaded || modelBusy || Number(currentModelSettings.reasoningBudget) < 0}
+                      />
+                    </label>
                     <label>
                       Maximum response tokens
                       <input
