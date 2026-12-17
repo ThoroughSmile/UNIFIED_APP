@@ -661,7 +661,11 @@ class MCPHTTPProbeTests(unittest.TestCase):
                 return httpx.Response(200, json={
                     "jsonrpc": "2.0",
                     "id": payload["id"],
-                    "result": {"content": [{"type": "text", "text": "approved"}]},
+                    "result": {
+                        "resultType": "complete",
+                        "content": [{"type": "text", "text": "approved"}],
+                        "isError": False,
+                    },
                 })
             return httpx.Response(404)
 
