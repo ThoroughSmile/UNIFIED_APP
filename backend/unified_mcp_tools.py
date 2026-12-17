@@ -151,9 +151,9 @@ def _read_settings(location: tuple[Path, Path, dict[str, str]]) -> dict[str, Any
 
     access_mode = settings.get("accessMode", "restricted")
     permission_mode = settings.get("permissionMode", "safe")
-    if access_mode not in {"restricted", "unrestricted"}:
+    if not isinstance(access_mode, str) or access_mode not in {"restricted", "unrestricted"}:
         raise ValueError("Unified MCP has an invalid access mode.")
-    if permission_mode not in {"safe", "operator"}:
+    if not isinstance(permission_mode, str) or permission_mode not in {"safe", "operator"}:
         raise ValueError("Unified MCP has an invalid permission mode.")
 
     settings.setdefault("schemaVersion", 2)
@@ -240,9 +240,9 @@ def save_workspace_controls(server: Mapping[str, Any], payload: Mapping[str, Any
     current = _read_settings(location)
     permission_mode = payload.get("permission_mode", current["permission_mode"])
     access_mode = payload.get("access_mode", current["access_mode"])
-    if permission_mode not in {"safe", "operator"}:
+    if not isinstance(permission_mode, str) or permission_mode not in {"safe", "operator"}:
         raise ValueError("Permission mode must be Safe or Operator.")
-    if access_mode not in {"restricted", "unrestricted"}:
+    if not isinstance(access_mode, str) or access_mode not in {"restricted", "unrestricted"}:
         raise ValueError("Access mode must be Restricted or Unrestricted.")
 
     raw_root = payload.get("workspace_root", current["workspace_root"])
