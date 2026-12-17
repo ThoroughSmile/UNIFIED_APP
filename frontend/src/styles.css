@@ -735,6 +735,9 @@ textarea { line-height: 1.6; resize: vertical; }
   .memory-page { padding: 12px 11px 24px; }
   .memory-toolbar-grid, .memory-filters { grid-template-columns: 1fr; }
   .memory-create-file { grid-column: auto; }
+  .memory-active-file { grid-column: auto; align-items: stretch; flex-direction: column; }
+  .memory-active-file .form-field { margin-bottom: 0; }
+  .memory-delete-file { margin-bottom: 0; }
   .memory-list-heading { align-items: flex-start; flex-direction: column; }
   .memory-copy-bar { flex-wrap: wrap; }
 }
