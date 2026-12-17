@@ -1722,8 +1722,8 @@ export default function App() {
                 </div>
               ) : (
                 <div className="chat-message-list">
-                  {messages.map((item) => {
-                    const canRetry = item.role === "assistant" && (
+                  {messages.map((item, index) => {
+                    const canRetry = index === messages.length - 1 && item.role === "assistant" && (
                       item.interrupted
                       || item.metrics?.interrupted
                       || (item.tool_calls || item.metrics?.tool_calls || []).some((call) => call.status === "interrupted")
