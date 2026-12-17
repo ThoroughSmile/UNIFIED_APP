@@ -54,7 +54,7 @@ from mcp_stdio import (
     MCPStdioTransportError,
 )
 from mcp_connections import MCPConnectionRegistry, MCPConnectionRegistryError
-from mcp_policy import MCPToolPolicyError
+from mcp_policy import MCPToolPolicy, MCPToolPolicyError
 from mcp_orchestration import (
     MCPToolCatalog,
     MCPToolOrchestrationError,
@@ -1414,7 +1414,6 @@ async def stream_chat_events_with_mcp_tools(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
                 executed_calls += 1
-                approval_mode = "per_tool"
                 try:
                     config = orchestrator.config_service.repository.load()
                     configured_servers = config.get("servers", []) if isinstance(config, dict) else []
@@ -1426,13 +1425,16 @@ async def stream_chat_events_with_mcp_tools(
                         ),
                         None,
                     )
-                    if selected_server is not None:
-                        approval_mode = selected_server.get("approval_mode", "per_tool")
+                    tool_approval = (
+                        MCPToolPolicy.get_tool_approval(selected_server, target.tool_name)
+                        if selected_server is not None and target is not None else "off"
+                    )
                 except Exception:
                     selected_server = None
+                    tool_approval = "off"
 
                 approved_for_call = False
-                if approval_mode == "ask_each_call":
+                if tool_approval == "ask":
                     approval_id = uuid.uuid4().hex
                     approval_future = asyncio.get_running_loop().create_future()
                     pending_mcp_approvals[approval_id] = {
@@ -2118,6 +2120,57 @@ def set_mcp_tool_permission(
             "approved": payload.enabled,
             "connection": connection,
         }
+    except HTTPException:
+        raise
+    except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError, KeyError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPDiscoveryDisabledError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (MCPConfigConflictError, MCPConfigError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/tools/{tool_name}/approval")
+def set_mcp_tool_approval(
+    server_id: str,
+    tool_name: str,
+    payload: MCPToolApprovalRequest,
+) -> dict:
+    """Set one discovered tool to Off, Ask each time, or Allow automatically."""
+    try:
+        cached_discovery = None
+        if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
+            cached_discovery = mcp_connection_registry.discovery_result(server_id)
+        discovery = mcp_discovery_service.test_server(server_id, cached_discovery=cached_discovery)
+        if not any(item.get("name") == tool_name for item in discovery.get("tools", [])):
+            raise HTTPException(status_code=404, detail="The requested tool is not in the current MCP inventory.")
+
+        config = mcp_config_service.repository.load()
+        servers = config.get("servers") if isinstance(config, dict) else None
+        current = next(
+            (item for item in servers or [] if isinstance(item, dict) and item.get("id") == server_id),
+            None,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="MCP server not found.")
+
+        approvals = dict(current.get("tool_approvals", {}))
+        approvals[tool_name] = payload.approval
+        allowed = [name for name in current.get("allowed_tools", []) if name != tool_name]
+        disabled = [name for name in current.get("disabled_tools", []) if name != tool_name]
+        updated = mcp_config_service.update_server(server_id, {
+            "tool_approvals": approvals,
+            "allowed_tools": allowed,
+            "disabled_tools": disabled,
+        })
+        connection = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {"server": updated, "tool": tool_name, "approval": payload.approval, "connection": connection}
     except HTTPException:
         raise
     except (MCPDiscoveryNotFoundError, MCPStdioServerNotFoundError, KeyError) as error:
