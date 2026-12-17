@@ -1,55 +1,35 @@
-# Windows 1.0.0 Release Status
+# AI Workspace — Current Status & Handoff
 
-**Snapshot:** 17 December 2026  
-**Branch:** `main`  
-**Latest functional code snapshot:** `f80f57bba6c0463f34f385439c25c59701381ab9`  
-**Release state:** Pre-release stabilization; not signed off  
-**Previous status report commit:** `9d7c88b2069c8bf2aa531a083111722bbf9c113f`
+**Date:** 17 December 2026  
+**Current phase:** Foundation implementation and stabilization (Checkpoint 6)  
+**UNIFIED_APP functional code:** `f80f57bba6c0463f34f385439c25c59701381ab9`  
+**UNIFIED_APP status/report commit:** `95481730e0c1d4ca8c93e666425b96523e525bd9`  
+**UNIFIED_MCP/main restored baseline:** `0b43e10cdfc4964b155545473b111a7a9e3f0d1c` content restored through three follow-up commits.
 
-## Completed in this stabilization segment
+## Project direction
 
-| Area | Change |
-|---|---|
-| Chat layout | Fixed the workspace shell and sidebar to the viewport; the chat transcript scrolls independently. Other workspace pages retain their own main-pane scrolling. |
-| MCP execution | Added 10-second SSE keep-alive comments while MCP calls are running, a 120-second bounded timeout for local `read` calls, and retained the 60-second timeout for other stdio tool calls. |
-| Node MCP setup | Workspace now installs dependencies automatically before launching a Node MCP project when `node_modules` is absent. It uses `npm ci` with a lockfile or `npm install` without one, applies a five-minute timeout, and surfaces bounded npm diagnostics on failure. |
-| Read performance | Updated Unified MCP to skip full line indexing for files larger than 32 MB and stream only the requested range. The same fix is on Unified MCP `main` and `feature/searxng-private-search`. |
-| Scrollbars | Hid app scrollbars across browser engines while preserving wheel, touchpad, touch, and keyboard scrolling. |
-| Memory files | Added a compatibility deletion path for older Unified MCP versions that do not export `deleteMemoryFile`. It reuses the store's filename/path/database guards, protects the three default profiles, and removes SQLite sidecar files safely. |
-| Model management | Added persistent, per-model display names, scoped to the selected model folder. The actual GGUF path remains the stable ID and is still shown in Settings. |
-| MCP permissions | Added an independent Off / Ask each time / Allow automatically selection for each discovered tool, with persisted settings and execution-time enforcement. Off tools are excluded from the model's tool catalog. |
-| MCP settings lifecycle | Previously active local stdio sessions now reconnect after server-definition, approval-mode, or per-tool permission changes. Previously inactive servers remain inactive. |
-| Chat retry and stream diagnostics | Added Retry for the latest interrupted assistant response, preserving the original prompt and preceding context. The client now detects missing stream-completion events; unexpected backend stream exceptions are returned to chat and logged. |
-| Search behavior rollback | Removed the unverified time, file-count, and byte-budget search restrictions from Unified MCP. Restored `workspace.mjs`, its search tests, and README to their pre-limit behavior on `UNIFIED_MCP/main`. |
-| Documentation | Updated the README for model labels and individual tool approvals. Added regression coverage for the new behavior and legacy memory-store compatibility. |
+AI Workspace is the primary cross-platform application (Windows first; macOS, Linux, Android and iOS remain design targets). The app owns its UI, model/runtime coordination, chat, memory, permissions and MCP management. Inference runtimes remain abstracted. UNIFIED_MCP is an independent MCP server providing tools; it must not be merged into the app. The Discord bot remains a separate project and must not be modified; reuse is limited to inspected, clearly portable code.
 
-## Validation status
+## Completed and verified
 
-The changes above have been committed directly to `main`. The existing CI workflow runs Python tests, Linux and Windows runtime smoke tests, frontend builds, Tauri host checks, and Windows NSIS installer packaging.
+- **Windows packaging:** [App CI run #50168790049](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50168790049) completed successfully. Windows and Ubuntu backend compilation, full backend test suites, and frontend production builds passed. Managed llama.cpp smoke tests passed on both platforms. The Windows Tauri host check, NSIS installer build, packaged-backend health/shutdown smoke test, artifact upload and prerelease publication all passed.
+- **Installer:** [Windows prerelease](https://github.com/ThoroughSmile/UNIFIED_APP/releases/tag/windows-latest) contains `Local-AI-Workspace-Setup.exe`. The installer is not code-signed; do not describe it as a signed or final stable release.
+- **MCP settings lifecycle:** Previously connected stdio servers are reconnected after configuration, approval-mode or tool-permission changes. Previously disconnected servers remain disconnected. Backend regression tests passed in the successful Windows/Ubuntu CI run.
+- **Chat retry:** A Retry action is available for the latest interrupted assistant response and reuses its prompt and preceding conversation context without adding a duplicate user message. Frontend builds pass; live UI behavior has not yet been manually checked.
+- **Chat stream diagnostics:** The client detects a stream that closes without the backend's completion event. Unexpected backend stream exceptions are returned to chat and logged. These changes improve diagnostics; they do not yet establish the root cause of the reported interruption.
+- **UNIFIED_MCP search rollback:** The unverified search time/file/byte restrictions were removed. `workspace.mjs`, `tests/workspace-tools.test.mjs` and `README.md` were restored to their pre-restriction contents on `UNIFIED_MCP/main`. [Restored baseline CI run #50167697017](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50167697017) passed.
 
-**Current app fix validation:** On functional code snapshot `f80f57bba6c0463f34f385439c25c59701381ab9`, Windows and Ubuntu backend compilation, all backend tests, and frontend production builds have completed successfully in [Actions run #50168790049](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50168790049). The Windows Tauri development-host check is still running; Windows installer packaging, packaged-sidecar smoke testing, and artifact publication are not yet confirmed.
+## Unresolved / not yet live-verified
 
-**Search rollback validation:** The restored Unified MCP search files passed the main-branch test workflow in [Actions run #50167697017](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50167697017). This confirms the restored baseline implementation and tests pass; it does not establish the root cause of the app's interrupted chat stream.
+1. **Chat/MCP interruption:** The reported failure was immediate; the MCP CMD window remained open and displayed no error. “Interrupted” is a frontend status when the chat stream ends while a tool call is still marked running; it is not proof that the MCP process crashed. Root cause remains unknown. Diagnose the app/SSE/request path using the new surfaced errors and logs before changing MCP tool behavior.
+2. **Live reconnect check:** Verify that changing an allowed-tool setting preserves a previously active MCP connection, and that an intentionally disconnected server stays disconnected.
+3. **Live retry and search checks:** Verify Retry in the running app and rerun the exact search that previously interrupted. CI passing does not replace these checks.
+4. **Remaining release checks:** Live per-tool Off/Ask/Allow behavior, memory-file deletion against the configured MCP installation, model-label persistence, and Windows scrolling/UI behavior remain to be verified. Code signing is still outstanding.
 
-**Workspace CI evidence:** On code commit `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`, both Windows and Ubuntu test jobs completed successfully. This includes backend tests for MCP SSE heartbeats and the 120-second local read timeout, backend compilation, the managed llama.cpp smoke test, and the frontend production build. The Windows Tauri development-host check also passed. A subsequent report-only commit triggered another full run; its Windows and Ubuntu checks also completed successfully in [Actions run #50129381353](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50129381353). The Windows NSIS installer build is still running in [Actions run #50128543391](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50128543391), with newer report-triggered packaging checks also in progress. The packaged installer sidecar smoke test, artifact upload, and final installer result are not yet confirmed.
+## Immediate next action
 
-**Automatic Node setup CI:** The new dependency-bootstrap code and focused tests are in [Actions run #50141309806](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50141309806). The Ubuntu backend suite completed successfully; the Windows backend compile and test steps also completed successfully, and its managed llama.cpp smoke test is running. The Windows installer job has reached the Tauri development-host check. Final installer packaging and artifact publication are not yet confirmed.
+Resume with the **same search that previously interrupted**, using the restored MCP search implementation and the updated app diagnostics. Determine whether the app receives a backend error, an incomplete SSE stream, or a normal tool result. Do not introduce search limits, timeouts, tool restrictions, new abstractions or unrelated refactors without evidence that they address the observed failure.
 
-**Unified MCP CI evidence:** The large-file sequential-read fallback and its regression test passed the full four-job matrix (Node 22.16 and 24.21 on Windows and Ubuntu) on the main branch. The corresponding tests also passed on the active `feature/searxng-private-search` branch. Follow-up runs with diagnostic assertions passed on [main run #50129236717](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129236717) and [feature branch run #50129260207](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129260207). README-only follow-up runs on both branches also completed successfully.
+## Operating rule for the next session
 
-The new tests cover model-label persistence/reset and folder scoping, individual MCP approval states and config validation, chat-stream keep-alives during slow tool calls, the longer local read timeout, automatic Node dependency setup with and without lockfiles, skipping setup when `node_modules` exists, useful install failures, large-file streaming fallback, memory deletion against older Unified MCP stores, and continued management visibility for legacy-disabled tools.
-
-## Remaining release blockers
-
-1. **CI and packaging:** The latest main-branch Windows and Ubuntu checks must pass, including the Windows installer job. Inspect the produced installer artifact before declaring the package ready.
-2. **Automatic Node setup live check:** Once the updated Workspace build is available, connect a clean extracted `UNIFIED_MCP` folder and confirm the first connection installs dependencies without manual npm commands, then starts and discovers tools.
-2. **Live MCP read and SearXNG regression:** Update/restart the local `UNIFIED_MCP-feature-searxng-private-search` server so it loads the new 32 MB sequential-read fallback. Re-run the exact `read` tool scenario on the previously affected file. Also re-run `search` against the configured SearXNG instance; unit tests pass, but the live private endpoint has not yet been confirmed end to end.
-3. **Memory deletion against the installed branch:** Test creating, selecting, deleting, and refreshing a custom memory file against the actual configured Unified MCP project, including the feature branch that lacked `deleteMemoryFile`. Confirm the default Save Files remain protected.
-4. **Per-tool permissions:** Verify Off, Ask each time (approve and deny), and Allow automatically across app restart/reconnection and for both stdio and remote HTTP servers. Confirm an Off tool is not offered to the model and changing an approval takes effect on the next session.
-5. **Windows UI verification:** Confirm the sidebar remains stationary while the chat transcript scrolls, verify scrollbars are invisible while all panes remain scrollable, and check long conversation histories and Settings/MCP/Memory page scrolling at normal and smaller window sizes.
-6. **Model-label verification:** Rename a top-level and nested GGUF model, switch between models, restart Workspace, and clear a label. Confirm the underlying model file is never moved or renamed.
-7. **Code signing:** The current README still identifies the Windows installer as unsigned. Signing and the associated certificate/release process remain outstanding; do not describe the installer as signed.
-
-## Release decision
-
-**Do not sign off Windows 1.0.0 yet.** The requested code changes are on `main`, but the latest CI/package result and the live regression checks above are still required. The Windows installer workflow is already defined; once those checks pass, the remaining work is final artifact review and signing.
+Follow the restart prompt's evidence-first workflow. Preserve working behavior, work in small purpose-driven increments, minimize requests for user assistance, and update this report after each meaningful development block. Clearly separate automated CI, packaging verification and live user validation. Do not claim the reported interruption is fixed until the original scenario succeeds live.
