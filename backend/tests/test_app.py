@@ -941,6 +941,7 @@ class MCPConnectionApiTests(unittest.TestCase):
             self.config_service = config_service
             self.disconnected = []
             self.connected = []
+            self.active = set()
             self.cached_discovery = None
             self.tool_calls = []
 
@@ -951,6 +952,7 @@ class MCPConnectionApiTests(unittest.TestCase):
 
         def connect(self, server_id):
             self.connected.append(server_id)
+            self.active.add(server_id)
             return MCPConnectionStatus(
                 server_id=server_id,
                 connected=True,
@@ -963,9 +965,17 @@ class MCPConnectionApiTests(unittest.TestCase):
 
         def disconnect(self, server_id):
             self.disconnected.append(server_id)
+            self.active.discard(server_id)
             return MCPConnectionStatus(
                 server_id=server_id,
                 connected=False,
+                transport="stdio",
+            )
+
+        def status(self, server_id):
+            return MCPConnectionStatus(
+                server_id=server_id,
+                connected=server_id in self.active,
                 transport="stdio",
             )
 
@@ -1048,8 +1058,9 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertEqual(self.registry.connected, [server["id"]])
         self.assertEqual(self.registry.disconnected, [server["id"]])
 
-    def test_tool_permission_route_persists_approval_and_invalidates_session(self):
+    def test_tool_permission_route_persists_approval_and_reconnects_active_session(self):
         server = self._create_server()
+        self.registry.connect(server["id"])
         discovery = SimpleNamespace(
             config_service=self.config_service,
             test_server=lambda server_id, cached_discovery=None: {
@@ -1066,6 +1077,9 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertTrue(response.json()["approved"])
         self.assertEqual(response.json()["server"]["allowed_tools"], ["fixture_read"])
         self.assertEqual(self.registry.disconnected, [server["id"]])
+        self.assertEqual(self.registry.connected, [server["id"], server["id"]])
+        self.assertTrue(self.registry.status(server["id"]).connected)
+        self.assertTrue(response.json()["connection"]["connected"])
         self.assertEqual(
             self.config_service.repository.load()["servers"][0]["allowed_tools"],
             ["fixture_read"],
@@ -1120,20 +1134,27 @@ class MCPConnectionApiTests(unittest.TestCase):
         ])
         self.assertEqual(self.registry.tool_calls, [])
 
-    def test_server_updates_and_deletes_disconnect_retained_sessions(self):
+    def test_server_updates_reconnect_active_sessions_and_delete_stops_them(self):
         server = self._create_server()
+        self.registry.connect(server["id"])
 
         updated = self.client.patch(
             f"/api/mcp/servers/{server['id']}",
             json={"name": "Updated stdio fixture"},
         )
-        deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
 
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["server"]["name"], "Updated stdio fixture")
-        self.assertFalse(updated.json()["connection"]["connected"])
+        self.assertTrue(updated.json()["connection"]["connected"])
+        self.assertEqual(self.registry.connected, [server["id"], server["id"]])
+        self.assertEqual(self.registry.disconnected, [server["id"]])
+        self.assertTrue(self.registry.status(server["id"]).connected)
+
+        deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
+
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(self.registry.disconnected, [server["id"], server["id"]])
+        self.assertFalse(self.registry.status(server["id"]).connected)
 
 
 
