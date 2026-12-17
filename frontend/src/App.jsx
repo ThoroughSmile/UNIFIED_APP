@@ -1189,6 +1189,7 @@ export default function App() {
     let metrics = null;
     let toolCalls = [];
     let streamCompleted = false;
+    let streamErrorMessage = "";
 
     try {
       if (!targetConversationId) {
@@ -1262,10 +1263,12 @@ export default function App() {
           metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
         } else if (event.type === "error") {
-          throw new Error(event.message || "Model error.");
+          // Keep consuming the stream so metrics and the terminal done event
+          // are not discarded when the backend reports an explicit failure.
+          streamErrorMessage = event.message || "Model error.";
         } else if (event.type === "done") {
-          if (event.error) throw new Error(event.error);
           streamCompleted = true;
+          if (event.error && !streamErrorMessage) streamErrorMessage = event.error;
         }
       }
       while (true) {
@@ -1280,10 +1283,19 @@ export default function App() {
       if (!streamCompleted) {
         throw new Error("The chat stream closed before the server sent its completion event.");
       }
+      if (streamErrorMessage) throw new Error(streamErrorMessage);
     } catch (error) {
       if (toolCalls.length) {
         toolCalls = toolCalls.map((call) => call.status === "running"
-          ? { ...call, status: "interrupted", reason: call.reason || "The response ended before this tool call returned." }
+          ? {
+            ...call,
+            status: streamCompleted ? "failed" : "interrupted",
+            reason: call.reason || (
+              streamCompleted
+                ? (error.message || "The backend reported a chat/tool failure.")
+                : "The response ended before this tool call returned."
+            ),
+          }
           : call);
       }
       updateChatMessage(assistantMessage.id, {
