@@ -174,10 +174,21 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
     let command = {
         let backend_directory =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backend");
-        // start.bat places the project virtual environment first on PATH.
-        // The matching shell capability deliberately permits only this command and entry point.
+        let virtual_environment_python = if cfg!(windows) {
+            backend_directory.join(".venv/Scripts/python.exe")
+        } else {
+            backend_directory.join(".venv/bin/python")
+        };
+        let program = if virtual_environment_python.is_file() {
+            virtual_environment_python.into_os_string()
+        } else if cfg!(windows) {
+            "python".into()
+        } else {
+            "python3".into()
+        };
+
         app.shell()
-            .command("python")
+            .command(program)
             .arg("desktop_server.py")
             .current_dir(backend_directory)
             .env("PYTHONUNBUFFERED", "1")
