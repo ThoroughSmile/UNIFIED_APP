@@ -232,20 +232,21 @@ class MCPToolOrchestrator:
         if cancel_event is not None and cancel_event.is_set():
             raise MCPToolOrchestrationError("The MCP tool call was cancelled before dispatch.")
         try:
+            call_options = {"cancel_event": cancel_event}
+            if approved_for_call:
+                call_options["approved_for_call"] = True
             if target.transport == "http":
                 return self.discovery_service.call_tool(
                     target.server_id,
                     target.tool_name,
                     arguments,
-                    cancel_event=cancel_event,
-                    approved_for_call=approved_for_call,
+                    **call_options,
                 )
             return self.connection_registry.call_tool(
                 target.server_id,
                 target.tool_name,
                 arguments,
-                cancel_event=cancel_event,
-                approved_for_call=approved_for_call,
+                **call_options,
             )
         except Exception:
             # Let the caller present a generic failure; do not pass transport or
