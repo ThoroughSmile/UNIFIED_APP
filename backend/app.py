@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import threading
+import traceback
 import stat
 import uuid
 from contextlib import contextmanager
@@ -1749,6 +1750,14 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     yield make_event({"type": "error", "message": error_message})
         except httpx.HTTPError as error:
             error_message = "Runtime request failed: " + str(error)
+            yield make_event({"type": "error", "message": error_message})
+        except Exception as error:
+            error_message = (
+                f"Unexpected chat stream failure ({type(error).__name__}): "
+                f"{str(error)[:600]}"
+            )
+            print(error_message, flush=True)
+            traceback.print_exc()
             yield make_event({"type": "error", "message": error_message})
 
         resource_metrics = finish_resource_tracking(resource_tracking)
