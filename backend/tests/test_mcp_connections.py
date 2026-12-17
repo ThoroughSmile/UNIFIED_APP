@@ -124,13 +124,20 @@ class MCPConnectionRegistryTests(unittest.TestCase):
     def test_approved_tool_invocation_returns_bounded_result(self):
         server = self.create_stdio_server(allowed_tools=["fixture_read"])
         self.registry.connect(server["id"])
+        connection = self.registry._connections[server["id"]].connection
+        original_request = connection.request
+        call_timeouts = []
 
-        result = self.registry.call_tool(
-            server["id"],
-            "fixture_read",
-            {"text": "approved result"},
-        )
+        def record_timeout(method, params=None, *, timeout=None, cancel_event=None):
+            if method == "tools/call":
+                call_timeouts.append(timeout)
+            return original_request(method, params, timeout=timeout, cancel_event=cancel_event)
 
+        connection.request = record_timeout
+        result = self.registry.call_tool(server["id"], "fixture_read", {"text": "approved result"})
+        connection.request = original_request
+
+        self.assertEqual(call_timeouts, [60.0])
         self.assertEqual(result["server_id"], server["id"])
         self.assertEqual(result["tool"], "fixture_read")
         self.assertEqual(
