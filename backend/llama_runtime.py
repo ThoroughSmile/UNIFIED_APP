@@ -287,6 +287,7 @@ class LlamaCppRuntimeManager:
         self.runtime_directory = self.data_directory / "runtime" / "llama.cpp"
         self.default_models_directory = self.data_directory / "models"
         self.models_directory_config_path = self.data_directory / "models-directory.json"
+        self.model_display_names_path = self.data_directory / "model-display-names.json"
         self.models_directory = self.default_models_directory
         self.logs_directory = self.data_directory / "logs"
         self.process_state_path = self.runtime_directory / "managed-process.json"
@@ -684,9 +685,74 @@ class LlamaCppRuntimeManager:
                 temporary.unlink(missing_ok=True)
             raise LlamaRuntimeError(f"Could not download the model: {error}") from error
 
+    def _read_model_display_names_document(self) -> dict[str, Any]:
+        """Read Workspace-owned aliases without following links or trusting malformed data."""
+        path = self.model_display_names_path
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return {"version": 1, "folders": {}}
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not read model display names: {error}") from error
+        if path.is_symlink() or not path.is_file() or info.st_size > 128 * 1024:
+            raise LlamaRuntimeError("The model display-name settings file is invalid.")
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise LlamaRuntimeError("The model display-name settings file is unreadable.") from error
+        if not isinstance(document, dict) or document.get("version") != 1 or not isinstance(document.get("folders"), dict):
+            raise LlamaRuntimeError("The model display-name settings file has an unsupported format.")
+        return document
+
+    def _model_display_names_for_folder(self) -> dict[str, str]:
+        document = self._read_model_display_names_document()
+        raw = document["folders"].get(str(self.models_directory.resolve()), {})
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            model_id: name for model_id, name in raw.items()
+            if isinstance(model_id, str) and isinstance(name, str) and name.strip() and len(name) <= 120
+        }
+
+    def _write_model_display_names(self, names: dict[str, str]) -> None:
+        document = self._read_model_display_names_document()
+        document["folders"][str(self.models_directory.resolve())] = names
+        path = self.model_display_names_path
+        if path.exists() and (path.is_symlink() or not path.is_file()):
+            raise LlamaRuntimeError("The model display-name settings file is not a regular file.")
+        temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+            if os.name != "nt":
+                temporary.chmod(0o600)
+            os.replace(temporary, path)
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not save the model display name: {error}") from error
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def rename_model(self, model_id: str, display_name: str) -> dict[str, Any]:
+        """Set or clear a friendly label while retaining the original GGUF path and ID."""
+        if not isinstance(display_name, str):
+            raise LlamaRuntimeError("Enter a valid model display name.")
+        name = display_name.strip()
+        if len(name) > 120 or any(ord(character) < 32 or ord(character) == 127 for character in name):
+            raise LlamaRuntimeError("Model display names must be 120 characters or fewer and contain no control characters.")
+        with self._lock:
+            self.resolve_model(model_id)
+            names = self._model_display_names_for_folder()
+            if name:
+                names[model_id] = name
+            else:
+                names.pop(model_id, None)
+            self._write_model_display_names(names)
+            default_name = str(Path(model_id).with_suffix("")).replace("\\\\", "/")
+            return {"id": model_id, "name": name or default_name, "path": model_id, "is_renamed": bool(name)}
+
     def list_models(self) -> list[dict[str, Any]]:
         """Discover GGUF models recursively under the selected storage folder."""
         models = []
+        display_names = self._model_display_names_for_folder()
         root = self.models_directory.resolve()
         active = self._model_id if self._is_process_running() else None
         try:
@@ -708,11 +774,15 @@ class LlamaCppRuntimeManager:
                     if not resolved.is_relative_to(root):
                         continue
                     model_id = relative.as_posix()
-                    models.append(self._model_entry(
+                    entry = self._model_entry(
                         resolved,
                         loaded=(model_id == active),
                         model_id=model_id,
-                    ))
+                    )
+                    if model_id in display_names:
+                        entry["name"] = display_names[model_id]
+                        entry["is_renamed"] = True
+                    models.append(entry)
                 except (OSError, ValueError):
                     continue
         except OSError:
@@ -734,6 +804,8 @@ class LlamaCppRuntimeManager:
             "id": stable_id,
             "key": stable_id,
             "name": display_name,
+            "path": stable_id,
+            "is_renamed": False,
             "publisher": "Local model",
             "type": "llm",
             "size_bytes": path.stat().st_size,
