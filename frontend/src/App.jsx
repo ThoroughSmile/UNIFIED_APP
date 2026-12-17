@@ -259,6 +259,19 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState("");
   const [mcpError, setMcpError] = useState("");
   const [mcpMessage, setMcpMessage] = useState("");
+  const [memoryServerId, setMemoryServerId] = useState("");
+  const [memoryState, setMemoryState] = useState(null);
+  const [memoryFileName, setMemoryFileName] = useState("");
+  const [memoryEntries, setMemoryEntries] = useState([]);
+  const [memorySearch, setMemorySearch] = useState("");
+  const [memoryCategory, setMemoryCategory] = useState("all");
+  const [memorySelectedIds, setMemorySelectedIds] = useState([]);
+  const [memoryCopyTarget, setMemoryCopyTarget] = useState("");
+  const [memoryDraft, setMemoryDraft] = useState(null);
+  const [memoryNewFileLabel, setMemoryNewFileLabel] = useState("");
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState("");
+  const [memoryMessage, setMemoryMessage] = useState("");
   const chatAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
@@ -460,6 +473,227 @@ export default function App() {
       setMcpError("Could not update approval for " + tool.name + ": " + error.message);
     } finally {
       setMcpBusy("");
+    }
+  }
+
+  async function setMcpApprovalMode(server, approvalMode) {
+    setMcpBusy(server.id + ":mode");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/approval-mode", {
+        method: "POST",
+        body: JSON.stringify({ approval_mode: approvalMode }),
+      });
+      await refreshMcpData();
+      setMcpMessage("MCP approval mode updated.");
+    } catch (error) {
+      setMcpError("Could not change MCP approval mode: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function updateUnifiedWorkspaceControls(server, changes) {
+    const current = server.workspace_controls;
+    if (!current) return;
+    setMcpBusy(server.id + ":workspace");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/workspace-controls", {
+        method: "POST",
+        body: JSON.stringify({
+          permission_mode: current.permission_mode,
+          access_mode: current.access_mode,
+          workspace_root: current.workspace_root,
+          max_read_lines: current.max_read_lines,
+          max_read_chars: current.max_read_chars,
+          ...changes,
+        }),
+      });
+      await refreshMcpData();
+      setMcpMessage("Unified MCP workspace controls saved.");
+    } catch (error) {
+      setMcpError("Could not save workspace controls: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function chooseUnifiedMcpFolder(server) {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose the folder Unified MCP may access",
+      });
+      if (typeof selected !== "string" || !selected) return;
+      await updateUnifiedWorkspaceControls(server, {
+        workspace_root: selected,
+        access_mode: "restricted",
+      });
+    } catch (error) {
+      setMcpError("Could not choose the access folder: " + error.message);
+    }
+  }
+
+  async function refreshMemoryState(serverId = memoryServerId, preferredFile = "") {
+    if (!serverId) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      const response = await apiJson("/api/memory/state?server_id=" + encodeURIComponent(serverId));
+      const state = response.state || {};
+      setMemoryServerId(serverId);
+      setMemoryState({ ...state, server_id: serverId });
+      const files = state.files || [];
+      const selectedFile = (
+        preferredFile && files.some((item) => item.fileName === preferredFile)
+          ? preferredFile
+          : state.activeMemoryFile
+      );
+      setMemoryFileName(selectedFile || "");
+      if (selectedFile) {
+        const memories = await apiJson(
+          "/api/memory/memories?server_id=" + encodeURIComponent(serverId)
+            + "&fileName=" + encodeURIComponent(selectedFile),
+        );
+        setMemoryEntries(memories.memories || []);
+      } else {
+        setMemoryEntries([]);
+      }
+      setMemorySelectedIds([]);
+      return state;
+    } catch (error) {
+      setMemoryError("Could not load Unified MCP memory: " + error.message);
+      setMemoryState(null);
+      setMemoryEntries([]);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function refreshMemoryEntries(fileName = memoryFileName) {
+    if (!memoryServerId || !fileName) return;
+    try {
+      const response = await apiJson(
+        "/api/memory/memories?server_id=" + encodeURIComponent(memoryServerId)
+          + "&fileName=" + encodeURIComponent(fileName),
+      );
+      setMemoryEntries(response.memories || []);
+      setMemorySelectedIds([]);
+    } catch (error) {
+      setMemoryError("Could not load memories: " + error.message);
+    }
+  }
+
+  async function selectMemoryFile(fileName) {
+    if (!memoryServerId || !fileName || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      await apiJson("/api/memory/active", {
+        method: "POST",
+        body: JSON.stringify({ server_id: memoryServerId, fileName }),
+      });
+      await refreshMemoryState(memoryServerId, fileName);
+    } catch (error) {
+      setMemoryError("Could not change active memory file: " + error.message);
+      setMemoryBusy(false);
+    }
+  }
+
+  async function createMemoryFile() {
+    const label = memoryNewFileLabel.trim();
+    if (!label || !memoryServerId || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      const response = await apiJson("/api/memory/files", {
+        method: "POST",
+        body: JSON.stringify({ server_id: memoryServerId, label }),
+      });
+      setMemoryNewFileLabel("");
+      await refreshMemoryState(memoryServerId, response.result?.fileName || "");
+      setMemoryMessage("Memory file created.");
+    } catch (error) {
+      setMemoryError("Could not create memory file: " + error.message);
+      setMemoryBusy(false);
+    }
+  }
+
+  async function saveMemoryDraft(event) {
+    event?.preventDefault();
+    if (!memoryDraft || !memoryServerId || !memoryFileName || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      await apiJson("/api/memory/memories", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          fileName: memoryFileName,
+          ...memoryDraft,
+        }),
+      });
+      setMemoryDraft(null);
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage("Memory saved.");
+    } catch (error) {
+      setMemoryError("Could not save memory: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function deleteMemoryEntry(memory) {
+    if (!window.confirm("Delete the memory \"" + memory.title + "\"?")) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      await apiJson("/api/memory/memories/delete", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          fileName: memoryFileName,
+          id: memory.id,
+        }),
+      });
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage("Memory deleted.");
+    } catch (error) {
+      setMemoryError("Could not delete memory: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function copySelectedMemories() {
+    if (!memorySelectedIds.length || !memoryCopyTarget || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      const response = await apiJson("/api/memory/copy", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          sourceFileName: memoryFileName,
+          targetFileName: memoryCopyTarget,
+          ids: memorySelectedIds,
+        }),
+      });
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage(
+        "Copied " + (response.result?.copied || 0) + " memories; "
+          + (response.result?.skipped || 0) + " duplicates skipped.",
+      );
+    } catch (error) {
+      setMemoryError("Could not copy memories: " + error.message);
+    } finally {
+      setMemoryBusy(false);
     }
   }
 
