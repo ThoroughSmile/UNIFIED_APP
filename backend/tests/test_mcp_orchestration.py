@@ -188,6 +188,16 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         system = next(item for item in captured[0]["messages"] if item["role"] == "system")
         self.assertIn("must call the most relevant supplied tool", system["content"])
 
+    def test_explicit_file_read_requests_are_recognized_and_tool_opt_out_is_respected(self):
+        from app import _should_require_mcp_tool_call
+
+        self.assertTrue(_should_require_mcp_tool_call([
+            {"role": "user", "content": "Can you find the bot.py.txt file?"}
+        ]))
+        self.assertFalse(_should_require_mcp_tool_call([
+            {"role": "user", "content": "Do not use MCP; answer from the conversation only."}
+        ]))
+
     def test_non_explicit_requests_keep_automatic_tool_selection(self):
         import asyncio
         from app import stream_chat_events_with_mcp_tools
