@@ -13,14 +13,6 @@
         {
           "name": "binaries/workspace-backend",
           "sidecar": true
-        },
-        {
-          "name": "python",
-          "cmd": "python",
-          "args": [
-            "desktop_server.py"
-          ],
-          "sidecar": false
         }
       ]
     },
