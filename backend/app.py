@@ -575,6 +575,15 @@ class ModelLoadRequest(BaseModel):
     reasoning_budget: int = Field(default=-1, ge=-1, le=32768)
 
 
+class ModelRenameRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=4096)
+    name: str = Field(default="", max_length=120)
+
+
+class MCPToolApprovalRequest(BaseModel):
+    approval: Literal["off", "allow", "ask"]
+
+
 class ModelDownloadRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
 
@@ -704,6 +713,15 @@ async def set_models_directory(request: ModelDirectoryRequest) -> dict:
     try:
         result = await asyncio.to_thread(llama_runtime_manager.set_models_directory, request.path)
         return {"success": True, **result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/models/rename")
+async def rename_model(request: ModelRenameRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.rename_model, request.model, request.name)
+        return {"success": True, "model": result}
     except LlamaRuntimeError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
