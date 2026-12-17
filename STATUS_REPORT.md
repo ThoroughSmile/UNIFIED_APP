@@ -2,7 +2,7 @@
 
 **Date:** 17 December 2026  
 **Phase:** Foundation implementation and stabilization (Checkpoint 6)  
-**UNIFIED_APP/main:** `153790aed1efefbd5134aa89c17cb1af952ab22e`  
+**Functional code checkpoint:** `153790aed1efefbd5134aa89c17cb1af952ab22e`  
 **UNIFIED_MCP/main:** `f6ceb049b9af89a31281aefad6ad23bc80242a8c`
 
 ## Project direction
