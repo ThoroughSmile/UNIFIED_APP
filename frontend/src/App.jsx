@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
@@ -774,6 +774,15 @@ export default function App() {
     const chatArea = chatAreaRef.current;
     if (chatArea) chatArea.scrollTop = chatArea.scrollHeight;
   }, [messages]);
+
+  useLayoutEffect(() => {
+    if (tab !== "chat") return;
+    // The chat panel is unmounted when another workspace tab is selected.
+    // Always restore the latest conversation position when it is mounted again.
+    shouldAutoScrollChatRef.current = true;
+    const chatArea = chatAreaRef.current;
+    if (chatArea) chatArea.scrollTop = chatArea.scrollHeight;
+  }, [tab]);
 
   const currentModel = useMemo(
     () => connection.models.find((item) => item.id === selectedModel) || null,
