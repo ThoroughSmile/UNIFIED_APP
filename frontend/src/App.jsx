@@ -1233,7 +1233,7 @@ export default function App() {
       const decoder = new TextDecoder();
       let buffer = "";
       async function processBlock(block) {
-        const line = block.split(/\\r?\\n/).find((item) => item.startsWith("data:"));
+        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
         if (event.type === "delta") {
@@ -1251,7 +1251,7 @@ export default function App() {
         } else if (event.type === "tool_approval_required") {
           const callArguments = JSON.stringify(event.arguments || {}, null, 2);
           const approved = window.confirm(
-            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\\n\\n"
+            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
               + callArguments.slice(0, 1800),
           );
           await apiJson("/api/chat/tool-approval", {
@@ -1271,7 +1271,7 @@ export default function App() {
       while (true) {
         const { value, done } = await reader.read();
         buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const blocks = buffer.split(/\\r?\\n\\r?\\n/);
+        const blocks = buffer.split(/\r?\n\r?\n/);
         buffer = blocks.pop() || "";
         for (const block of blocks) await processBlock(block);
         if (done) break;
