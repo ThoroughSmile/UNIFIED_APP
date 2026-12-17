@@ -467,7 +467,10 @@ export default function App() {
 
     const checkBackend = async () => {
       try {
-        await apiJson("/api/health");
+        const health = await apiJson("/api/health");
+        if (health.application !== "Local AI Workspace API") {
+          throw new Error("Another service is responding on the Workspace port.");
+        }
         if (!active) return;
         setBackendAvailable(true);
         if (retryTimer !== null) window.clearInterval(retryTimer);
