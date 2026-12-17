@@ -4,7 +4,7 @@
 **Branch:** `main`  
 **Latest code snapshot:** `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`  
 **Release state:** Pre-release stabilization; not signed off  
-**Previous main commit before this report:** `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`
+**Previous status report commit:** `9d7c88b2069c8bf2aa531a083111722bbf9c113f`
 
 ## Completed in this stabilization segment
 
@@ -23,9 +23,9 @@
 
 The changes above have been committed directly to `main`. The existing CI workflow runs Python tests, Linux and Windows runtime smoke tests, frontend builds, Tauri host checks, and Windows NSIS installer packaging.
 
-**Workspace CI evidence:** On commit `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`, both Windows and Ubuntu test jobs completed successfully. This includes backend tests for MCP SSE heartbeats and the 120-second local read timeout, backend compilation, the managed llama.cpp smoke test, and the frontend production build. The Windows Tauri development-host check also passed. The Windows NSIS installer build is still running in [Actions run #50128543391](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50128543391); the packaged installer sidecar smoke test and artifact upload are not yet confirmed.
+**Workspace CI evidence:** On code commit `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`, both Windows and Ubuntu test jobs completed successfully. This includes backend tests for MCP SSE heartbeats and the 120-second local read timeout, backend compilation, the managed llama.cpp smoke test, and the frontend production build. The Windows Tauri development-host check also passed. A subsequent report-only commit triggered another full run; its Windows and Ubuntu checks also completed successfully in [Actions run #50129381353](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50129381353). The Windows NSIS installer build is still running in [Actions run #50128543391](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50128543391), with newer report-triggered packaging checks also in progress. The packaged installer sidecar smoke test, artifact upload, and final installer result are not yet confirmed.
 
-**Unified MCP CI evidence:** The large-file sequential-read fallback passed the complete four-job matrix (Node 22.16 and 24.21 on Windows and Ubuntu) on commit `75192027d31fdcaf6ce8e1b6085622d0dedc9b08`. The same read implementation and regression test are present on the active `feature/searxng-private-search` branch. A follow-up run including diagnostic assertion text is in progress on both branches: [main run #50129236717](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129236717) and [feature branch run #50129260207](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129260207).
+**Unified MCP CI evidence:** The large-file sequential-read fallback and its regression test passed the full four-job matrix (Node 22.16 and 24.21 on Windows and Ubuntu) on the main branch. The corresponding tests also passed on the active `feature/searxng-private-search` branch. Follow-up runs with diagnostic assertions passed on [main run #50129236717](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129236717) and [feature branch run #50129260207](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50129260207). README-only follow-up runs on both branches also completed successfully.
 
 The new tests cover model-label persistence/reset and folder scoping, individual MCP approval states and config validation, chat-stream keep-alives during slow tool calls, the longer local read timeout, large-file streaming fallback, memory deletion against older Unified MCP stores, and continued management visibility for legacy-disabled tools.
 
