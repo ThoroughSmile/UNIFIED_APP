@@ -460,40 +460,22 @@ export default function App() {
     }
   }
 
-  async function setMcpToolApproval(server, tool, enabled) {
+  async function setMcpToolApproval(server, tool, approval) {
     setMcpBusy(server.id + ":" + tool.name);
     setMcpError("");
     setMcpMessage("");
     try {
       await apiJson(
         "/api/mcp/servers/" + encodeURIComponent(server.id)
-          + "/tools/" + encodeURIComponent(tool.name) + "/permission",
-        { method: "POST", body: JSON.stringify({ enabled }) },
+          + "/tools/" + encodeURIComponent(tool.name) + "/approval",
+        { method: "POST", body: JSON.stringify({ approval }) },
       );
       await refreshMcpData();
-      setMcpMessage(
-        tool.name + (enabled ? " is now available to chat." : " is no longer available to chat."),
-      );
+      const label = approval === "allow" ? "allowed automatically"
+        : approval === "ask" ? "set to ask every time" : "disabled";
+      setMcpMessage(tool.name + " is " + label + ".");
     } catch (error) {
       setMcpError("Could not update approval for " + tool.name + ": " + error.message);
-    } finally {
-      setMcpBusy("");
-    }
-  }
-
-  async function setMcpApprovalMode(server, approvalMode) {
-    setMcpBusy(server.id + ":mode");
-    setMcpError("");
-    setMcpMessage("");
-    try {
-      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/approval-mode", {
-        method: "POST",
-        body: JSON.stringify({ approval_mode: approvalMode }),
-      });
-      await refreshMcpData();
-      setMcpMessage("MCP approval mode updated.");
-    } catch (error) {
-      setMcpError("Could not change MCP approval mode: " + error.message);
     } finally {
       setMcpBusy("");
     }
@@ -936,6 +918,30 @@ export default function App() {
         reasoning_budget: Number(settings.reasoningBudget ?? -1),
       }),
     });
+  }
+
+  async function renameSelectedModel() {
+    if (!currentModel || modelBusy) return;
+    const currentLabel = currentModel.is_renamed ? currentModel.name : "";
+    const nextLabel = window.prompt(
+      "Model display name (leave empty to show its folder path)",
+      currentLabel,
+    );
+    if (nextLabel === null) return;
+    setModelBusy(true);
+    setStatusMessage("");
+    try {
+      await apiJson("/api/models/rename", {
+        method: "POST",
+        body: JSON.stringify({ model: currentModel.id, name: nextLabel }),
+      });
+      await refreshConnection();
+      setStatusMessage(nextLabel.trim() ? "Model display name updated." : "Original model path restored.");
+    } catch (error) {
+      setStatusMessage("Could not rename model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
   }
 
   async function loadSelectedModel() {
@@ -1495,9 +1501,13 @@ export default function App() {
                 <div className="settings-selected-model">
                   <div>
                     <strong>{currentModel.name}</strong>
+                    <small className="model-original-path">{currentModel.path || currentModel.id}</small>
                     <ModelMeta model={currentModel} />
                   </div>
                   <div className="settings-model-controls">
+                    <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
+                      {currentModel.is_renamed ? "Rename" : "Set display name"}
+                    </button>
                     <label className="load-context">
                       Context length
                       <input
@@ -1935,7 +1945,6 @@ export default function App() {
                     const connected = connectionState?.connected === true;
                     const tools = mcpTools[server.id] || [];
                     const busy = mcpBusy.startsWith(server.id + ":");
-                    const approvalMode = server.approval_mode || "per_tool";
                     const workspaceControls = server.workspace_controls;
                     return (
                       <article className="mcp-server-card" key={server.id}>
@@ -1977,23 +1986,7 @@ export default function App() {
                           </button>
                         </div>
                         <div className="mcp-permission-controls">
-                          <label className="form-field">
-                            Tool approval
-                            <select
-                              value={approvalMode}
-                              onChange={(event) => setMcpApprovalMode(server, event.target.value)}
-                              disabled={!server.enabled || Boolean(mcpBusy)}
-                            >
-                              <option value="per_tool">Allow approved tools only</option>
-                              <option value="allow_all">Allow all available tools</option>
-                              <option value="ask_each_call">Ask before every tool call</option>
-                            </select>
-                          </label>
-                          <p>{approvalMode === "allow_all"
-                            ? "All discovered tools on this server may run while the server is enabled."
-                            : approvalMode === "ask_each_call"
-                              ? "Workspace will request confirmation before each tool call."
-                              : "Only tools individually enabled below may run."}</p>
+                          <p>Set each discovered tool independently. Off tools are hidden from the model; Ask prompts before each execution; Allow runs automatically.</p>
                         </div>
 
                         {workspaceControls && (
@@ -2044,28 +2037,34 @@ export default function App() {
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
                             {tools.map((tool) => {
-                              const approved = (server.allowed_tools || []).includes(tool.name);
+                              const explicit = server.tool_approvals
+                                && Object.prototype.hasOwnProperty.call(server.tool_approvals, tool.name)
+                                ? server.tool_approvals[tool.name]
+                                : null;
+                              const legacyDefault = server.approval_mode === "allow_all"
+                                ? "allow"
+                                : server.approval_mode === "ask_each_call"
+                                  ? "ask"
+                                  : (server.allowed_tools || []).includes(tool.name) ? "allow" : "off";
+                              const approval = (server.disabled_tools || []).includes(tool.name)
+                                ? "off" : (explicit || legacyDefault);
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
                                   </div>
-                                  {approvalMode === "per_tool" ? (
-                                    <label className="mcp-approval mcp-tool-toggle">
-                                      <input
-                                        type="checkbox"
-                                        checked={approved}
-                                        disabled={!server.enabled || Boolean(mcpBusy)}
-                                        onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                      />
-                                      <span className="mcp-switch-track" aria-hidden="true" />
-                                      <span className="mcp-switch-label">{approved ? "Allowed" : "Off"}</span>
-                                    </label>
-                                  ) : (
-                                    <span className="mcp-approval-mode-label">
-                                      {approvalMode === "allow_all" ? "Automatic" : "Ask each time"}
-                                    </span>
-                                  )}
+                                  <label className="mcp-tool-approval">
+                                    <span className="sr-only">Approval for {tool.name}</span>
+                                    <select
+                                      value={approval}
+                                      disabled={!server.enabled || Boolean(mcpBusy)}
+                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.value)}
+                                    >
+                                      <option value="off">Off</option>
+                                      <option value="ask">Ask each time</option>
+                                      <option value="allow">Allow automatically</option>
+                                    </select>
+                                  </label>
                                 </div>
                               );
                             })}
