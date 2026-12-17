@@ -8,8 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "build:desktop": "vite build --mode desktop",
+    "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
-    "desktop:dev": "tauri dev",
+    "desktop:dev": "npm run build:sidecar && tauri dev",
     "desktop:build": "tauri build"
   },
   "dependencies": {
