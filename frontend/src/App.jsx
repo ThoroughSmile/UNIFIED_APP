@@ -237,6 +237,7 @@ export default function App() {
   const [connection, setConnection] = useState({
     connected: false, api_mode: "unavailable", models: [], message: "Checking Workspace runtime…",
   });
+  const [backendAvailable, setBackendAvailable] = useState(false);
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
@@ -461,10 +462,34 @@ export default function App() {
   }
 
   useEffect(() => {
+    let active = true;
+    let retryTimer = null;
+
+    const checkBackend = async () => {
+      try {
+        await apiJson("/api/health");
+        if (!active) return;
+        setBackendAvailable(true);
+        if (retryTimer !== null) window.clearInterval(retryTimer);
+      } catch {
+        if (active) setBackendAvailable(false);
+      }
+    };
+
+    checkBackend();
+    retryTimer = window.setInterval(checkBackend, 1500);
+    return () => {
+      active = false;
+      if (retryTimer !== null) window.clearInterval(retryTimer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!backendAvailable) return;
     refreshConnection();
     refreshConversations();
     refreshMcpData();
-  }, [refreshConnection, refreshConversations, refreshMcpData]);
+  }, [backendAvailable, refreshConnection, refreshConversations, refreshMcpData]);
 
   useEffect(() => {
     if (!initialConversationRestoreRef.current) return undefined;
@@ -1027,6 +1052,13 @@ export default function App() {
             <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
           </div>
         </header>
+
+        {!backendAvailable && (
+          <p className="inline-hint">
+            The local service is starting or unavailable. Workspace will reconnect automatically.
+            Startup details are saved to %LOCALAPPDATA%\\Local AI Workspace\\logs\\desktop-host.log.
+          </p>
+        )}
 
         {tab === "settings" ? (
           <div className="settings-page">
