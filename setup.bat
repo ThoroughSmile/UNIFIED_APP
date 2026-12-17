@@ -46,13 +46,22 @@ if not exist "backend\.venv\Scripts\python.exe" (
     if errorlevel 1 goto :failed
 )
 
-echo Installing Python dependencies...
-"backend\.venv\Scripts\python.exe" -m pip install -r backend\requirements.txt
+echo Installing Python and desktop packaging dependencies...
+"backend\.venv\Scripts\python.exe" -m pip install -r backend\requirements-build.txt
 if errorlevel 1 goto :failed
 
 echo Installing frontend dependencies...
 pushd frontend
 call npm install
+if errorlevel 1 (
+    popd
+    goto :failed
+)
+popd
+
+echo Building the desktop backend sidecar...
+pushd frontend
+call npm run build:sidecar
 if errorlevel 1 (
     popd
     goto :failed

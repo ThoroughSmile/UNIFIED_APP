@@ -61,10 +61,10 @@ Requirements:
 - Node.js 22.12 or newer.
 - Rust 1.94 or newer (install through [rustup](https://rustup.rs)).
 
-1. Run `setup.bat` to install or update Python and frontend dependencies.
+1. Run `setup.bat` to install or update Python, the desktop sidecar builder, and frontend dependencies.
 2. Ensure Rust 1.94+ is installed and available on PATH.
 3. Run `start.bat`.
-4. The Tauri desktop window opens. The Tauri host starts the backend automatically; do not start a second backend separately.
+4. Setup builds the local backend sidecar once. Subsequent runs of `start.bat` open the Tauri desktop window directly. Re-run `setup.bat` after updating the source or its dependencies so the sidecar is rebuilt. The Tauri host starts the backend automatically; do not start a second backend separately.
 
 ## Local data
 
@@ -80,8 +80,8 @@ The current milestone packages the Windows x64 desktop application. macOS/Linux 
 
 - `backend/` — FastAPI service, llama.cpp runtime/model management, MCP directory discovery and process management, SQLite persistence, and tests.
 - `frontend/` — React/Vite interface and Tauri 2 desktop host.
-- `setup.bat` — Python and frontend dependency setup.
-- `start.bat` — starts the Tauri desktop development host (which starts Vite and the backend).
+- `setup.bat` — Python, PyInstaller sidecar-build, and frontend dependency setup.
+- `start.bat` — builds the Python backend sidecar, then starts the Tauri desktop development host (which starts Vite and the backend).
 - `.github/workflows/ci.yml` — Windows and Ubuntu backend/frontend validation plus Windows NSIS installer packaging and release publishing.
 
 Backend tests from the repository root:
