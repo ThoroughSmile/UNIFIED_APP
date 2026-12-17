@@ -144,7 +144,7 @@ class MCPToolOrchestrator:
                 if not isinstance(tool_name, str):
                     continue
                 try:
-                    MCPToolPolicy.authorize_tool_call(server, tool_name, safe_tools)
+                    MCPToolPolicy.authorize_tool_call(server, tool_name, safe_tools, for_discovery=True)
                 except MCPToolPolicyError:
                     continue
 
@@ -215,6 +215,7 @@ class MCPToolOrchestrator:
         arguments: dict[str, Any],
         *,
         cancel_event: threading.Event | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         """Route a model function name to the registry's re-authorized tool call."""
         if not isinstance(catalog, MCPToolCatalog):
@@ -231,18 +232,21 @@ class MCPToolOrchestrator:
         if cancel_event is not None and cancel_event.is_set():
             raise MCPToolOrchestrationError("The MCP tool call was cancelled before dispatch.")
         try:
+            call_options = {"cancel_event": cancel_event}
+            if approved_for_call:
+                call_options["approved_for_call"] = True
             if target.transport == "http":
                 return self.discovery_service.call_tool(
                     target.server_id,
                     target.tool_name,
                     arguments,
-                    cancel_event=cancel_event,
+                    **call_options,
                 )
             return self.connection_registry.call_tool(
                 target.server_id,
                 target.tool_name,
                 arguments,
-                cancel_event=cancel_event,
+                **call_options,
             )
         except Exception:
             # Let the caller present a generic failure; do not pass transport or

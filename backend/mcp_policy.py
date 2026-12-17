@@ -104,6 +104,9 @@ class MCPToolPolicy:
         server: Mapping[str, Any],
         tool_name: str,
         available_tools: Any,
+        *,
+        approved_for_call: bool = False,
+        for_discovery: bool = False,
     ) -> bool:
         """Re-check approval, server state, deny rules, and live inventory per call."""
         enabled, disabled, allowed = cls._state(server)
@@ -121,6 +124,15 @@ class MCPToolPolicy:
             raise MCPToolPolicyError(f"The '{tool_name}' tool is disabled by MCP policy.")
         if tool_name not in cls._available_names(available_tools):
             raise MCPToolPolicyError("The requested tool is not in the current MCP inventory.")
+        approval_mode = server.get("approval_mode", "per_tool")
+        if not isinstance(approval_mode, str) or approval_mode not in {"per_tool", "allow_all", "ask_each_call"}:
+            raise MCPToolPolicyError("MCP approval mode is invalid; access is denied.")
+        if approval_mode == "allow_all":
+            return True
+        if approval_mode == "ask_each_call":
+            if for_discovery or approved_for_call:
+                return True
+            raise MCPToolPolicyError(f"The '{tool_name}' tool requires approval for this call.")
         if tool_name not in allowed:
             raise MCPToolPolicyError(
                 f"The '{tool_name}' tool has not been explicitly approved; tool calls are denied."

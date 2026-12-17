@@ -61,6 +61,7 @@ from mcp_orchestration import (
     MCPToolOrchestrator,
 )
 from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
+from unified_mcp_tools import memory_available, run_memory, save_workspace_controls, workspace_controls
 
 APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
@@ -84,6 +85,8 @@ mcp_tool_orchestrator = MCPToolOrchestrator(
     mcp_connection_registry,
     mcp_discovery_service,
 )
+pending_mcp_approvals: dict[str, dict[str, Any]] = {}
+
 DATABASE_PATH = Path(
     os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
 ).expanduser()
@@ -576,6 +579,19 @@ class ModelDownloadRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
 
 
+class ModelDirectoryRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class MCPApprovalModeRequest(BaseModel):
+    approval_mode: Literal["per_tool", "allow_all", "ask_each_call"]
+
+
+class MCPToolApprovalResolution(BaseModel):
+    approval_id: str = Field(min_length=1, max_length=64)
+    approved: bool
+
+
 class MCPDirectoryImportRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
 
@@ -681,6 +697,15 @@ async def status() -> dict:
 @app.get("/api/models")
 async def list_models() -> dict:
     return await get_runtime_snapshot()
+
+
+@app.post("/api/models/directory")
+async def set_models_directory(request: ModelDirectoryRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(llama_runtime_manager.set_models_directory, request.path)
+        return {"success": True, **result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/models/import")
@@ -1110,6 +1135,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                             elif data.get("progress") == 1:
                                 prompt_ended_at = perf_counter()
                         yield make_event({"type": "progress", **data})
+                    elif event.kind == "tool_approval_required":
+                        yield make_event({"type": "tool_approval_required", **data})
                     elif event.kind == "reasoning_delta":
                         fragment = data.get("content", "")
                         if isinstance(fragment, str) and fragment:
@@ -1350,14 +1377,61 @@ async def stream_chat_events_with_mcp_tools(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
                 executed_calls += 1
+                approval_mode = "per_tool"
+                try:
+                    config = orchestrator.config_service.repository.load()
+                    configured_servers = config.get("servers", []) if isinstance(config, dict) else []
+                    selected_server = next(
+                        (
+                            item for item in configured_servers
+                            if isinstance(item, dict) and target is not None
+                            and item.get("id") == target.server_id
+                        ),
+                        None,
+                    )
+                    if selected_server is not None:
+                        approval_mode = selected_server.get("approval_mode", "per_tool")
+                except Exception:
+                    selected_server = None
+
+                approved_for_call = False
+                if approval_mode == "ask_each_call":
+                    approval_id = uuid.uuid4().hex
+                    approval_future = asyncio.get_running_loop().create_future()
+                    pending_mcp_approvals[approval_id] = {
+                        "future": approval_future,
+                        "server_id": target.server_id if target is not None else "",
+                        "call_id": call_id,
+                    }
+                    yield RuntimeEvent("tool_approval_required", {
+                        "approval_id": approval_id,
+                        "call_id": call_id,
+                        "tool": display_name,
+                        "server": selected_server.get("name", "MCP server") if selected_server else "MCP server",
+                        "arguments": arguments,
+                    })
+                    try:
+                        approved_for_call = await asyncio.wait_for(approval_future, timeout=120.0)
+                    except asyncio.TimeoutError:
+                        approved_for_call = False
+                    finally:
+                        pending_mcp_approvals.pop(approval_id, None)
+                    if not approved_for_call:
+                        raise MCPToolOrchestrationError(
+                            "The user denied this MCP call or approval timed out; the tool was not executed."
+                        )
+
                 cancel_event = threading.Event()
+                tool_call_options = {"cancel_event": cancel_event}
+                if approved_for_call:
+                    tool_call_options["approved_for_call"] = True
                 tool_task = asyncio.create_task(
                     asyncio.to_thread(
                         orchestrator.execute,
                         catalog,
                         function_name,
                         arguments,
-                        cancel_event=cancel_event,
+                        **tool_call_options,
                     )
                 )
                 try:
@@ -1453,6 +1527,18 @@ def build_chat_request_body(request: ChatRequest, chat_messages: list[dict]) -> 
     return body
 
 
+@app.post("/api/chat/tool-approval")
+async def resolve_mcp_tool_approval(request: MCPToolApprovalResolution) -> dict:
+    pending = pending_mcp_approvals.get(request.approval_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="This MCP approval request has expired.")
+    future = pending.get("future")
+    if not isinstance(future, asyncio.Future) or future.done():
+        raise HTTPException(status_code=409, detail="This MCP approval request is no longer active.")
+    future.set_result(request.approved)
+    return {"success": True}
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest) -> StreamingResponse:
     snapshot = await get_runtime_snapshot()
@@ -1483,6 +1569,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 
     async def event_stream():
         request_started = perf_counter()
+        resource_tracking = start_resource_tracking()
         first_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
@@ -1502,6 +1589,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 mcp_tool_catalog,
                 mcp_tool_orchestrator,
             ):
+                sample_resource_tracking(resource_tracking)
                 if isinstance(event, RuntimeStreamError):
                     error_message = event.message
                     yield make_event({"type": "error", "message": error_message})
@@ -1516,6 +1604,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             prompt_started_at = perf_counter()
                         elif data.get("progress") == 1:
                             prompt_ended_at = perf_counter()
+                elif event.kind == "tool_approval_required":
+                    yield make_event({"type": "tool_approval_required", **data})
                 elif event.kind == "reasoning_delta":
                     fragment = data.get("content", "")
                     if isinstance(fragment, str) and fragment:
@@ -1607,38 +1697,87 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             error_message = "Runtime request failed: " + str(error)
             yield make_event({"type": "error", "message": error_message})
 
+        resource_metrics = finish_resource_tracking(resource_tracking)
         finished = perf_counter()
         elapsed = finished - request_started
         completion_tokens = usage.get("completion_tokens") if usage else None
         prompt_tokens = usage.get("prompt_tokens") if usage else None
-        tokens_per_second = (
-            round(completion_tokens / (finished - first_generated_at), 2)
-            if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
+        timing_details = usage.get("timings") or {}
+        if not isinstance(timing_details, dict):
+            timing_details = {}
+        token_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+        if not isinstance(token_details, dict):
+            token_details = {}
+        if prompt_tokens is None and isinstance(timing_details.get("prompt_n"), (int, float)):
+            prompt_tokens = timing_details["prompt_n"]
+        if completion_tokens is None and isinstance(timing_details.get("predicted_n"), (int, float)):
+            completion_tokens = timing_details["predicted_n"]
+        reasoning_tokens = (
+            usage.get("reasoning_output_tokens")
+            if usage.get("reasoning_output_tokens") is not None
+            else usage.get("reasoning_tokens", token_details.get("reasoning_tokens"))
+        )
+        visible_output_tokens = (
+            max(0, completion_tokens - reasoning_tokens)
+            if isinstance(completion_tokens, (int, float))
+            and isinstance(reasoning_tokens, (int, float))
             else None
+        )
+        reported_generation_rate = timing_details.get("predicted_per_second")
+        tokens_per_second = (
+            round(float(reported_generation_rate), 2)
+            if isinstance(reported_generation_rate, (int, float)) and reported_generation_rate > 0
+            else (
+                round(completion_tokens / (finished - first_generated_at), 2)
+                if isinstance(completion_tokens, (int, float)) and first_generated_at and finished > first_generated_at
+                else None
+            )
         )
         prompt_ms = (
             (prompt_ended_at - prompt_started_at) * 1000
             if prompt_ended_at is not None and prompt_started_at is not None
             else None
         )
+        if prompt_ms is None and isinstance(timing_details.get("prompt_ms"), (int, float)):
+            prompt_ms = float(timing_details["prompt_ms"])
         time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
         generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
+        if generation_ms is None and isinstance(timing_details.get("predicted_ms"), (int, float)):
+            generation_ms = round(float(timing_details["predicted_ms"]), 1)
 
+        reported_prompt_rate = timing_details.get("prompt_per_second")
+        prompt_tokens_per_second = (
+            round(float(reported_prompt_rate), 2)
+            if isinstance(reported_prompt_rate, (int, float)) and reported_prompt_rate > 0
+            else (
+                round(prompt_tokens / (prompt_ms / 1000), 2)
+                if isinstance(prompt_tokens, (int, float)) and prompt_ms is not None and prompt_ms > 0
+                else None
+            )
+        )
+        runtime_status = llama_runtime_manager.status()
+        integrations_available = len({
+            target.server_id for target in mcp_tool_catalog.targets.values()
+        })
         metrics = {
             "input_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_output_tokens": completion_tokens,
-            "reasoning_output_tokens": usage.get("reasoning_output_tokens"),
+            "reasoning_output_tokens": reasoning_tokens,
+            "visible_output_tokens": visible_output_tokens,
             "prompt_processing_ms": round(prompt_ms, 1) if prompt_ms is not None else None,
+            "prompt_tokens_per_second": prompt_tokens_per_second,
             "time_to_first_token_ms": time_to_first_ms,
             "generation_duration_ms": generation_ms,
             "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
+            "model_load_time_ms": runtime_status.get("model_load_time_ms"),
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
-            "integrations_available": len(mcp_tool_catalog.definitions),
+            "integrations_available": integrations_available,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
+            **resource_metrics,
         }
         yield make_event({"type": "metrics", "metrics": metrics})
         yield make_event({"type": "done", "error": error_message})
@@ -1649,13 +1788,167 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
+def _mcp_server_record(server_id: str) -> dict[str, Any]:
+    config = mcp_config_service.repository.load()
+    servers = config.get("servers") if isinstance(config, dict) else None
+    server = next(
+        (item for item in servers or [] if isinstance(item, dict) and item.get("id") == server_id),
+        None,
+    )
+    if server is None:
+        raise HTTPException(status_code=404, detail="MCP server not found.")
+    enriched = dict(server)
+    try:
+        credentials = mcp_config_service.get_credentials(server_id)
+        enriched["env"] = credentials.get("env", {})
+    except (CredentialStoreError, KeyError):
+        enriched["env"] = {}
+    return enriched
+
+
 @app.get("/api/mcp/servers")
 def list_mcp_servers() -> dict:
-    """List configured MCP servers without returning commands, arguments, URLs, or credentials."""
+    """List UI-safe MCP metadata plus supported Unified MCP controls."""
     try:
-        return {"servers": mcp_config_service.list_servers()}
+        raw_config = mcp_config_service.repository.load()
+        raw_servers = raw_config.get("servers", [])
+        by_id = {
+            str(item.get("id")): item for item in raw_servers
+            if isinstance(item, dict) and item.get("id")
+        }
+        visible_servers = mcp_config_service.list_servers()
+        for visible in visible_servers:
+            raw = dict(by_id.get(visible["id"], {}))
+            if raw:
+                try:
+                    credentials = mcp_config_service.get_credentials(visible["id"])
+                    raw["env"] = credentials.get("env", {})
+                except (CredentialStoreError, KeyError):
+                    raw["env"] = {}
+                try:
+                    controls = workspace_controls(raw)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    controls = None
+                if memory_available(raw) or controls is not None:
+                    visible["memory_supported"] = memory_available(raw)
+                    visible["workspace_controls"] = controls
+            else:
+                visible["memory_supported"] = False
+                visible["workspace_controls"] = None
+        return {"servers": visible_servers}
     except MCPConfigError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/mcp/servers/{server_id}/approval-mode")
+def set_mcp_approval_mode(server_id: str, payload: MCPApprovalModeRequest) -> dict:
+    try:
+        updated = mcp_config_service.update_server(server_id, {"approval_mode": payload.approval_mode})
+        connection = None
+        if mcp_connection_registry.config_service is mcp_config_service:
+            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        return {"server": updated, "connection": connection}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except MCPConfigError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/api/mcp/servers/{server_id}/workspace-controls")
+def get_mcp_workspace_controls(server_id: str) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        controls = workspace_controls(server)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if controls is None:
+        raise HTTPException(status_code=404, detail="This server is not a recognized Unified MCP installation.")
+    return {"workspace_controls": controls}
+
+
+@app.post("/api/mcp/servers/{server_id}/workspace-controls")
+def update_mcp_workspace_controls(server_id: str, payload: dict) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        return {"workspace_controls": save_workspace_controls(server, payload)}
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/memory/state")
+def get_memory_state(server_id: str) -> dict:
+    server = _mcp_server_record(server_id)
+    if not memory_available(server):
+        raise HTTPException(status_code=404, detail="The selected server does not expose the Unified MCP memory store.")
+    try:
+        return {"state": run_memory(server, "state", credential_env=server.get("env", {}))}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/memory/memories")
+def get_memories(server_id: str, fileName: str) -> dict:
+    server = _mcp_server_record(server_id)
+    try:
+        return run_memory(server, "memories", {"fileName": fileName}, credential_env=server.get("env", {}))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/active")
+def set_active_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "active", {"fileName": payload.get("fileName")}, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/files")
+def create_memory_file(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "create_file", {"label": payload.get("label")}, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/memories")
+def save_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "save", {
+            key: payload.get(key) for key in ("fileName", "id", "category", "scope", "title", "content", "source")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/memories/delete")
+def delete_memory(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "delete", {
+            "fileName": payload.get("fileName"), "id": payload.get("id")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/memory/copy")
+def copy_memories(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(server, "copy", {
+            key: payload.get(key) for key in ("sourceFileName", "targetFileName", "ids")
+        }, credential_env=server.get("env", {}))
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/mcp/servers")
@@ -1806,10 +2099,19 @@ def call_mcp_tool(
         if server.get("enabled") is not True:
             raise HTTPException(status_code=409, detail="This MCP server is disabled.")
 
+        call_options = (
+            {"approved_for_call": True}
+            if server.get("approval_mode", "per_tool") == "ask_each_call"
+            else {}
+        )
         if server.get("transport") == "http":
-            return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
+            return mcp_discovery_service.call_tool(
+                server_id, tool_name, payload.arguments, **call_options
+            )
 
-        return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
+        return mcp_connection_registry.call_tool(
+            server_id, tool_name, payload.arguments, **call_options
+        )
     except HTTPException:
         raise
     except MCPToolPolicyError as error:

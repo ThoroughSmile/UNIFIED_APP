@@ -1105,6 +1105,8 @@ class MCPHTTPProbe:
         credentials: Mapping[str, Any],
         tool_name: str,
         tools: list[dict[str, Any]],
+        *,
+        approved_for_call: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         current_server = self._load_server(server_id)
         if not self._same_runtime_definition(started_server, current_server):
@@ -1125,7 +1127,9 @@ class MCPHTTPProbe:
             )
 
         visible_tools = self._filter_http_tools(current_server, tools)
-        MCPToolPolicy.authorize_tool_call(current_server, tool_name, visible_tools)
+        MCPToolPolicy.authorize_tool_call(
+            current_server, tool_name, visible_tools, approved_for_call=approved_for_call
+        )
         selected = next((tool for tool in visible_tools if tool.get("name") == tool_name), None)
         if selected is None:
             raise MCPToolPolicyError("The requested remote MCP tool is not in the current inventory.")
@@ -1191,9 +1195,11 @@ class MCPHTTPProbe:
         tools: list[dict[str, Any]],
         page_count: int,
         cancel_event: Any | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         current_server, tool = self._authorize_tool_call(
-            server_id, started_server, credentials, tool_name, tools
+            server_id, started_server, credentials, tool_name, tools,
+            approved_for_call=approved_for_call,
         )
         try:
             validate_tool_arguments(tool.get("inputSchema"), arguments)
@@ -1271,6 +1277,7 @@ class MCPHTTPProbe:
         arguments: dict[str, Any],
         requested_version: str,
         cancel_event: Any | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         session_id: str | None = None
         negotiated = requested_version
@@ -1359,7 +1366,8 @@ class MCPHTTPProbe:
                 )
 
             current_server, tool = self._authorize_tool_call(
-                server_id, started_server, credentials, tool_name, tools
+                server_id, started_server, credentials, tool_name, tools,
+                approved_for_call=approved_for_call,
             )
             try:
                 validate_tool_arguments(tool.get("inputSchema"), arguments)
@@ -1406,6 +1414,7 @@ class MCPHTTPProbe:
         arguments: dict[str, Any] | None = None,
         *,
         cancel_event: Any | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         """Invoke an approved remote tool with cooperative chat-cancellation checks."""
         self._check_cancelled(cancel_event)
@@ -1466,6 +1475,7 @@ class MCPHTTPProbe:
                     arguments,
                     fallback.protocol_version or LEGACY_PROTOCOL_VERSIONS[0],
                     cancel_event=cancel_event,
+                    approved_for_call=approved_for_call,
                 )
             self._check_cancelled(cancel_event)
             filtered_tools = self._filter_http_tools(started_server, tools)
@@ -1481,6 +1491,7 @@ class MCPHTTPProbe:
                 filtered_tools,
                 page_count,
                 cancel_event=cancel_event,
+                approved_for_call=approved_for_call,
             )
         finally:
             connection.close()

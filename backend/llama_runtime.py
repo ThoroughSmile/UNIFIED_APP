@@ -285,7 +285,9 @@ class LlamaCppRuntimeManager:
     ):
         self.data_directory = Path(data_directory).expanduser().resolve()
         self.runtime_directory = self.data_directory / "runtime" / "llama.cpp"
-        self.models_directory = self.data_directory / "models"
+        self.default_models_directory = self.data_directory / "models"
+        self.models_directory_config_path = self.data_directory / "models-directory.json"
+        self.models_directory = self.default_models_directory
         self.logs_directory = self.data_directory / "logs"
         self.process_state_path = self.runtime_directory / "managed-process.json"
         self.startup_timeout = max(1.0, float(startup_timeout))
@@ -302,13 +304,74 @@ class LlamaCppRuntimeManager:
         self._base_url: str | None = None
         self._load_config: dict[str, Any] = {}
         self._load_started_at: float | None = None
+        self._last_model_load_time_ms: float | None = None
         self._last_error: str | None = None
 
-        for directory in (self.runtime_directory, self.models_directory, self.logs_directory):
+        for directory in (self.runtime_directory, self.default_models_directory, self.logs_directory):
             directory.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
                 directory.chmod(0o700)
+        self.models_directory = self._load_models_directory()
+        self.models_directory.mkdir(parents=True, exist_ok=True)
         self._recover_owned_process()
+
+    def _load_models_directory(self) -> Path:
+        """Restore the user's chosen GGUF folder, falling back safely to the default."""
+        try:
+            info = self.models_directory_config_path.lstat()
+            if self.models_directory_config_path.is_symlink() or not self.models_directory_config_path.is_file():
+                return self.default_models_directory.resolve()
+            if info.st_size > 16 * 1024:
+                return self.default_models_directory.resolve()
+            settings = json.loads(self.models_directory_config_path.read_text(encoding="utf-8"))
+            value = settings.get("path") if isinstance(settings, dict) else None
+            if not isinstance(value, str) or not value.strip():
+                return self.default_models_directory.resolve()
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute():
+                return self.default_models_directory.resolve()
+            candidate.mkdir(parents=True, exist_ok=True)
+            target_info = candidate.lstat()
+            if candidate.is_symlink() or not candidate.is_dir():
+                return self.default_models_directory.resolve()
+            return candidate.resolve()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return self.default_models_directory.resolve()
+
+    def set_models_directory(self, value: str | Path) -> dict[str, Any]:
+        """Select an existing local model folder without moving or deleting its files."""
+        if not isinstance(value, (str, Path)) or not str(value).strip():
+            raise LlamaRuntimeError("Choose a model folder.")
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            raise LlamaRuntimeError("The model folder must be an absolute path.")
+        with self._lock:
+            if self._is_process_running():
+                raise LlamaRuntimeError("Unload the active model before changing the model folder.")
+            try:
+                info = candidate.lstat()
+                if candidate.is_symlink() or not candidate.is_dir():
+                    raise LlamaRuntimeError("The selected model folder must be a real directory.")
+                resolved = candidate.resolve(strict=True)
+                if not resolved.is_dir():
+                    raise LlamaRuntimeError("The selected model folder is not a directory.")
+                temporary = self.models_directory_config_path.with_name(
+                    self.models_directory_config_path.name + f".{uuid.uuid4().hex}.tmp"
+                )
+                temporary.write_text(json.dumps({"path": str(resolved)}, indent=2), encoding="utf-8")
+                if os.name != "nt":
+                    temporary.chmod(0o600)
+                os.replace(temporary, self.models_directory_config_path)
+            except LlamaRuntimeError:
+                raise
+            except OSError as error:
+                raise LlamaRuntimeError(f"Could not save the model folder: {error}") from error
+            self.models_directory = resolved
+            free_bytes = shutil.disk_usage(self.models_directory).free
+            return {
+                "models_directory": str(self.models_directory),
+                "free_bytes": free_bytes,
+            }
 
     @property
     def runtime_manifest(self) -> dict[str, Any] | None:
@@ -794,6 +857,7 @@ class LlamaCppRuntimeManager:
                         )
                     if self._probe_health():
                         elapsed = time.monotonic() - (self._load_started_at or time.monotonic())
+                        self._last_model_load_time_ms = round(elapsed * 1000, 1)
                         return {
                             "model_id": model_id,
                             "load_time_seconds": round(elapsed, 3),
@@ -1003,6 +1067,12 @@ class LlamaCppRuntimeManager:
                 "base_url": self._base_url if running else None,
                 "pid": self._process_pid() if running else None,
                 "load_config": dict(self._load_config) if running else {},
+                "model_load_time_ms": self._last_model_load_time_ms,
+                "models_directory": str(self.models_directory),
+                "models_directory_free_bytes": (
+                    shutil.disk_usage(self.models_directory).free
+                    if self.models_directory.exists() else None
+                ),
                 "message": self._last_error,
             }
 

@@ -5,7 +5,7 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
 const DEFAULT_MODEL_SETTINGS = Object.freeze({
   contextLength: "10240",
-  reasoningBudget: "-1",
+  reasoningBudget: "256",
   maxOutputTokens: "2048",
   thinkingMode: "auto",
   temperature: "0.7",
@@ -111,24 +111,26 @@ function ResponseMetrics({ metrics, compact = false }) {
   ];
   return (
     <div className={"response-metrics" + (compact ? " compact" : "")}>
-      <div className="metrics-heading">PERFORMANCE</div>
-      <div className="metrics-grid">
-        {items.map(([label, value]) => (
-          <div className="metric" key={label}>
-            <span>{label}</span>
-            <strong>{value == null ? "—" : value}</strong>
-          </div>
-        ))}
-      </div>
-      {metrics.system_ram_peak_gb != null && (
-        <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
-      )}
-      {metrics.runtime_api === "openai_compatible" && (
-        <p className="metrics-note">This runtime does not expose all native timing measurements.</p>
-      )}
-      {metrics.unsupported_settings?.length > 0 && (
-        <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
-      )}
+      <details>
+        <summary>Performance · {formatDuration(metrics.total_duration_ms)}</summary>
+        <div className="metrics-grid">
+          {items.map(([label, value]) => (
+            <div className="metric" key={label}>
+              <span>{label}</span>
+              <strong>{value == null ? "—" : value}</strong>
+            </div>
+          ))}
+        </div>
+        {metrics.system_ram_peak_gb != null && (
+          <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
+        )}
+        {metrics.runtime_api === "openai_compatible" && (
+          <p className="metrics-note">Some native timing and token measurements are not exposed by this runtime.</p>
+        )}
+        {metrics.unsupported_settings?.length > 0 && (
+          <p className="metrics-note">Not applied by this runtime: {metrics.unsupported_settings.join(", ")}.</p>
+        )}
+      </details>
     </div>
   );
 }
@@ -257,6 +259,19 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState("");
   const [mcpError, setMcpError] = useState("");
   const [mcpMessage, setMcpMessage] = useState("");
+  const [memoryServerId, setMemoryServerId] = useState("");
+  const [memoryState, setMemoryState] = useState(null);
+  const [memoryFileName, setMemoryFileName] = useState("");
+  const [memoryEntries, setMemoryEntries] = useState([]);
+  const [memorySearch, setMemorySearch] = useState("");
+  const [memoryCategory, setMemoryCategory] = useState("all");
+  const [memorySelectedIds, setMemorySelectedIds] = useState([]);
+  const [memoryCopyTarget, setMemoryCopyTarget] = useState("");
+  const [memoryDraft, setMemoryDraft] = useState(null);
+  const [memoryNewFileLabel, setMemoryNewFileLabel] = useState("");
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState("");
+  const [memoryMessage, setMemoryMessage] = useState("");
   const chatAbortRef = useRef(null);
   const chatBottomRef = useRef(null);
   const chatInputRef = useRef(null);
@@ -461,6 +476,234 @@ export default function App() {
     }
   }
 
+  async function setMcpApprovalMode(server, approvalMode) {
+    setMcpBusy(server.id + ":mode");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/approval-mode", {
+        method: "POST",
+        body: JSON.stringify({ approval_mode: approvalMode }),
+      });
+      await refreshMcpData();
+      setMcpMessage("MCP approval mode updated.");
+    } catch (error) {
+      setMcpError("Could not change MCP approval mode: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function updateUnifiedWorkspaceControls(server, changes) {
+    const current = server.workspace_controls;
+    if (!current) return;
+    setMcpBusy(server.id + ":workspace");
+    setMcpError("");
+    setMcpMessage("");
+    try {
+      await apiJson("/api/mcp/servers/" + encodeURIComponent(server.id) + "/workspace-controls", {
+        method: "POST",
+        body: JSON.stringify({
+          permission_mode: current.permission_mode,
+          access_mode: current.access_mode,
+          workspace_root: current.workspace_root,
+          max_read_lines: current.max_read_lines,
+          max_read_chars: current.max_read_chars,
+          ...changes,
+        }),
+      });
+      await refreshMcpData();
+      setMcpMessage("Unified MCP workspace controls saved.");
+    } catch (error) {
+      setMcpError("Could not save workspace controls: " + error.message);
+    } finally {
+      setMcpBusy("");
+    }
+  }
+
+  async function chooseUnifiedMcpFolder(server) {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose the folder Unified MCP may access",
+      });
+      if (typeof selected !== "string" || !selected) return;
+      await updateUnifiedWorkspaceControls(server, {
+        workspace_root: selected,
+        access_mode: "restricted",
+      });
+    } catch (error) {
+      setMcpError("Could not choose the access folder: " + error.message);
+    }
+  }
+
+  async function refreshMemoryState(serverId = memoryServerId, preferredFile = "") {
+    if (!serverId) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      const response = await apiJson("/api/memory/state?server_id=" + encodeURIComponent(serverId));
+      const state = response.state || {};
+      setMemoryServerId(serverId);
+      setMemoryState({ ...state, server_id: serverId });
+      const files = state.files || [];
+      const selectedFile = (
+        preferredFile && files.some((item) => item.fileName === preferredFile)
+          ? preferredFile
+          : state.activeMemoryFile
+      );
+      setMemoryFileName(selectedFile || "");
+      if (selectedFile) {
+        const memories = await apiJson(
+          "/api/memory/memories?server_id=" + encodeURIComponent(serverId)
+            + "&fileName=" + encodeURIComponent(selectedFile),
+        );
+        setMemoryEntries(memories.memories || []);
+      } else {
+        setMemoryEntries([]);
+      }
+      setMemorySelectedIds([]);
+      return state;
+    } catch (error) {
+      setMemoryError("Could not load Unified MCP memory: " + error.message);
+      setMemoryState(null);
+      setMemoryEntries([]);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function refreshMemoryEntries(fileName = memoryFileName) {
+    if (!memoryServerId || !fileName) return;
+    try {
+      const response = await apiJson(
+        "/api/memory/memories?server_id=" + encodeURIComponent(memoryServerId)
+          + "&fileName=" + encodeURIComponent(fileName),
+      );
+      setMemoryEntries(response.memories || []);
+      setMemorySelectedIds([]);
+    } catch (error) {
+      setMemoryError("Could not load memories: " + error.message);
+    }
+  }
+
+  async function selectMemoryFile(fileName) {
+    if (!memoryServerId || !fileName || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      await apiJson("/api/memory/active", {
+        method: "POST",
+        body: JSON.stringify({ server_id: memoryServerId, fileName }),
+      });
+      await refreshMemoryState(memoryServerId, fileName);
+    } catch (error) {
+      setMemoryError("Could not change active memory file: " + error.message);
+      setMemoryBusy(false);
+    }
+  }
+
+  async function createMemoryFile() {
+    const label = memoryNewFileLabel.trim();
+    if (!label || !memoryServerId || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      const response = await apiJson("/api/memory/files", {
+        method: "POST",
+        body: JSON.stringify({ server_id: memoryServerId, label }),
+      });
+      const createdFileName = response.result?.fileName || "";
+      if (createdFileName) {
+        await apiJson("/api/memory/active", {
+          method: "POST",
+          body: JSON.stringify({ server_id: memoryServerId, fileName: createdFileName }),
+        });
+      }
+      setMemoryNewFileLabel("");
+      await refreshMemoryState(memoryServerId, createdFileName);
+      setMemoryMessage("Memory file created.");
+    } catch (error) {
+      setMemoryError("Could not create memory file: " + error.message);
+      setMemoryBusy(false);
+    }
+  }
+
+  async function saveMemoryDraft(event) {
+    event?.preventDefault();
+    if (!memoryDraft || !memoryServerId || !memoryFileName || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      await apiJson("/api/memory/memories", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          fileName: memoryFileName,
+          ...memoryDraft,
+        }),
+      });
+      setMemoryDraft(null);
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage("Memory saved.");
+    } catch (error) {
+      setMemoryError("Could not save memory: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function deleteMemoryEntry(memory) {
+    if (!window.confirm("Delete the memory \"" + memory.title + "\"?")) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    try {
+      await apiJson("/api/memory/memories/delete", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          fileName: memoryFileName,
+          id: memory.id,
+        }),
+      });
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage("Memory deleted.");
+    } catch (error) {
+      setMemoryError("Could not delete memory: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function copySelectedMemories() {
+    if (!memorySelectedIds.length || !memoryCopyTarget || memoryBusy) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      const response = await apiJson("/api/memory/copy", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          sourceFileName: memoryFileName,
+          targetFileName: memoryCopyTarget,
+          ids: memorySelectedIds,
+        }),
+      });
+      await refreshMemoryEntries(memoryFileName);
+      setMemoryMessage(
+        "Copied " + (response.result?.copied || 0) + " memories; "
+          + (response.result?.skipped || 0) + " duplicates skipped.",
+      );
+    } catch (error) {
+      setMemoryError("Could not copy memories: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
   useEffect(() => {
     let active = true;
     let retryTimer = null;
@@ -567,6 +810,31 @@ export default function App() {
       setStatusMessage("Could not set up the engine: " + error.message);
     } finally {
       setRuntimeBusy(false);
+    }
+  }
+
+  async function chooseModelDirectory() {
+    if (isLoaded || modelBusy || modelImportBusy) {
+      setStatusMessage("Unload the active model before changing the model folder.");
+      return;
+    }
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose model storage folder",
+      });
+      if (typeof selected !== "string" || !selected) return;
+      setStatusMessage("Changing model folder…");
+      const result = await apiJson("/api/models/directory", {
+        method: "POST",
+        body: JSON.stringify({ path: selected }),
+      });
+      await refreshConnection();
+      setStatusMessage("Model folder changed. Existing models in that folder are now available. "
+        + formatBytes(result.free_bytes) + " free.");
+    } catch (error) {
+      setStatusMessage("Could not change model folder: " + error.message);
     }
   }
 
@@ -767,9 +1035,9 @@ export default function App() {
     }
   }
 
-  async function deleteConversation(item) {
+  async function deleteConversation(item, event) {
     if (chatSending) return;
-    if (!window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
+    if (!event?.shiftKey && !window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
     try {
       await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (activeConversationId === item.id) {
@@ -905,7 +1173,7 @@ export default function App() {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      function processBlock(block) {
+      async function processBlock(block) {
         const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
@@ -921,6 +1189,16 @@ export default function App() {
           if (existing >= 0) toolCalls = toolCalls.map((item, index) => index === existing ? call : item);
           else toolCalls = [...toolCalls, call];
           updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
+        } else if (event.type === "tool_approval_required") {
+          const callArguments = JSON.stringify(event.arguments || {}, null, 2);
+          const approved = window.confirm(
+            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
+              + callArguments.slice(0, 1800),
+          );
+          await apiJson("/api/chat/tool-approval", {
+            method: "POST",
+            body: JSON.stringify({ approval_id: event.approval_id, approved }),
+          });
         } else if (event.type === "metrics") {
           metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
@@ -933,10 +1211,10 @@ export default function App() {
         buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
         const blocks = buffer.split(/\r?\n\r?\n/);
         buffer = blocks.pop() || "";
-        blocks.forEach(processBlock);
+        for (const block of blocks) await processBlock(block);
         if (done) break;
       }
-      if (buffer.trim()) processBlock(buffer);
+      if (buffer.trim()) await processBlock(buffer);
     } catch (error) {
       if (toolCalls.length) {
         toolCalls = toolCalls.map((call) => call.status === "running"
@@ -989,13 +1267,20 @@ export default function App() {
           <button className={tab === "mcp" ? "active" : ""} type="button" onClick={() => { setTab("mcp"); refreshMcpData(); }}>
             <span>⌘</span> MCP
           </button>
+          <button className={tab === "memory" ? "active" : ""} type="button" onClick={() => {
+            setTab("memory");
+            const server = mcpServers.find((item) => item.memory_supported);
+            if (server) refreshMemoryState(server.id);
+          }}>
+            <span>▣</span> Memory
+          </button>
           <button className={tab === "settings" ? "active" : ""} type="button" onClick={() => { setTab("settings"); refreshConnection(); }}>
             <span>⚙</span> Settings
           </button>
         </div>
 
         <div className="sidebar-section-head">
-          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : "SETTINGS"}</span>
+          <span>{tab === "chat" ? "CONVERSATIONS" : tab === "mcp" ? "MCP SERVERS" : tab === "memory" ? "MEMORY FILES" : "SETTINGS"}</span>
           {tab === "chat" && <button type="button" onClick={newConversation} title="New conversation">＋</button>}
           {tab === "mcp" && <button type="button" onClick={refreshMcpData} title="Refresh servers">↻</button>}
         </div>
@@ -1023,7 +1308,7 @@ export default function App() {
                 <div className="conversation-actions">
                   <button className="conversation-action" type="button" onClick={() => renameConversation(item)} disabled={chatSending} title="Rename conversation" aria-label={"Rename " + item.title}>✎</button>
                   <button className="conversation-action" type="button" onClick={() => exportConversation(item)} title="Export conversation as JSON" aria-label={"Export " + item.title}>↓</button>
-                  <button className="conversation-action danger" type="button" onClick={() => deleteConversation(item)} disabled={chatSending} title="Delete conversation" aria-label={"Delete " + item.title}>×</button>
+                  <button className="conversation-action danger" type="button" onClick={(event) => deleteConversation(item, event)} disabled={chatSending} title="Delete conversation (Shift-click to skip confirmation)" aria-label={"Delete " + item.title}>×</button>
                 </div>
               </div>
             ))}
@@ -1041,6 +1326,26 @@ export default function App() {
             ))}
             {!mcpServers.length && <p className="sidebar-empty">No servers added.</p>}
           </div>
+        ) : tab === "memory" ? (
+          <div className="sidebar-model-list">
+            {(memoryState?.files || []).map((file) => (
+              <button
+                className={"sidebar-model" + (memoryFileName === file.fileName ? " active" : "")}
+                key={file.fileName}
+                type="button"
+                onClick={() => selectMemoryFile(file.fileName)}
+                disabled={memoryBusy}
+                title={file.fileName}
+              >
+                <span className="model-dot" />
+                <span className="sidebar-model-text">
+                  <strong>{file.label}</strong>
+                  <small>{file.memoryCount} memories</small>
+                </span>
+              </button>
+            ))}
+            {!memoryState?.files?.length && <p className="sidebar-empty">Connect a Unified MCP server to view its memory files.</p>}
+          </div>
         ) : null}
 
       </aside>
@@ -1049,7 +1354,7 @@ export default function App() {
         <header className="workspace-topbar">
           <div>
             <div className="topbar-kicker">LOCAL AI WORKSPACE</div>
-            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : "MCP"}</h1>
+            <h1>{tab === "settings" ? "Settings" : tab === "chat" ? "Chat" : tab === "memory" ? "Memory" : "MCP"}</h1>
           </div>
           <div className="topbar-right">
             <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
@@ -1114,6 +1419,18 @@ export default function App() {
                   hidden
                 />
               </div>
+              <div className="model-storage-location">
+                <div>
+                  <strong>Model storage folder</strong>
+                  <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
+                  {connection.runtime?.models_directory_free_bytes != null && (
+                    <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
+                  )}
+                </div>
+                <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={isLoaded || modelBusy || modelImportBusy} title={isLoaded ? "Unload the active model to change folders" : "Change model storage folder"}>
+                  Change folder
+                </button>
+              </div>
 
               {connection.models.length ? (
                 <div className="settings-model-list">
@@ -1154,18 +1471,6 @@ export default function App() {
                         disabled={isLoaded || modelBusy}
                       />
                     </label>
-                    <label className="load-context">
-                      Reasoning token budget
-                      <input
-                        type="number"
-                        min="-1"
-                        max="32768"
-                        value={currentModelSettings.reasoningBudget}
-                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
-                        disabled={isLoaded || modelBusy}
-                      />
-                      <small>-1 = unlimited; applies when loaded.</small>
-                    </label>
                     {isLoaded ? (
                       <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
                         {modelBusy ? "Working…" : "Unload"}
@@ -1193,6 +1498,27 @@ export default function App() {
                     <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
                   </div>
                   <div className="generation-grid">
+                    <label className="reasoning-budget-control">
+                      <span>
+                        <input
+                          type="checkbox"
+                          checked={Number(currentModelSettings.reasoningBudget) >= 0}
+                          onChange={(event) => updateModelSettings({
+                            reasoningBudget: event.target.checked ? "256" : "-1",
+                          })}
+                          disabled={isLoaded || modelBusy}
+                        />
+                        Reasoning token limit
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="32768"
+                        value={Number(currentModelSettings.reasoningBudget) >= 0 ? currentModelSettings.reasoningBudget : "256"}
+                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
+                        disabled={isLoaded || modelBusy || Number(currentModelSettings.reasoningBudget) < 0}
+                      />
+                    </label>
                     <label>
                       Maximum response tokens
                       <input
@@ -1336,6 +1662,194 @@ export default function App() {
               </div>
             </form>
           </div>
+        ) : tab === "memory" ? (
+          <div className="memory-page">
+            {mcpServers.some((server) => server.memory_supported) ? (
+              <>
+                <section className="panel memory-toolbar">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Unified MCP memory</h2>
+                      <p>Manage the same memory files used by the recall and remember tools.</p>
+                    </div>
+                    {memoryState?.searchMode && <span className="model-count">{memoryState.searchMode}</span>}
+                  </div>
+                  <div className="memory-toolbar-grid">
+                    <label className="form-field">
+                      Memory source
+                      <select
+                        value={memoryServerId}
+                        onChange={(event) => refreshMemoryState(event.target.value)}
+                        disabled={memoryBusy}
+                      >
+                        {mcpServers.filter((server) => server.memory_supported).map((server) => (
+                          <option value={server.id} key={server.id}>{server.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      Active memory file
+                      <select
+                        value={memoryFileName}
+                        onChange={(event) => selectMemoryFile(event.target.value)}
+                        disabled={memoryBusy || !memoryState?.files?.length}
+                      >
+                        {(memoryState?.files || []).map((file) => (
+                          <option value={file.fileName} key={file.fileName}>
+                            {file.label} · {file.memoryCount}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="memory-create-file">
+                      <label className="form-field">
+                        New memory file
+                        <input
+                          value={memoryNewFileLabel}
+                          onChange={(event) => setMemoryNewFileLabel(event.target.value)}
+                          placeholder="File name"
+                          disabled={memoryBusy}
+                        />
+                      </label>
+                      <button className="button secondary" type="button" onClick={createMemoryFile} disabled={memoryBusy || !memoryNewFileLabel.trim()}>
+                        Create
+                      </button>
+                    </div>
+                  </div>
+                  {memoryError && <p className="status-message error">{memoryError}</p>}
+                  {memoryMessage && <p className="mcp-status-message">{memoryMessage}</p>}
+                </section>
+
+                <div className="memory-workspace">
+                  <section className="panel memory-list-panel">
+                    <div className="memory-list-heading">
+                      <div>
+                        <h2>Saved memories</h2>
+                        <span>{memoryEntries.length} entries in {memoryFileName || "no file selected"}</span>
+                      </div>
+                      <button className="button primary" type="button" onClick={() => setMemoryDraft({
+                        category: "general", scope: "", title: "", content: "", source: "manual",
+                      })} disabled={memoryBusy || !memoryFileName}>
+                        New memory
+                      </button>
+                    </div>
+                    <div className="memory-filters">
+                      <input
+                        type="search"
+                        value={memorySearch}
+                        onChange={(event) => setMemorySearch(event.target.value)}
+                        placeholder="Search memories…"
+                        aria-label="Search memories"
+                      />
+                      <select value={memoryCategory} onChange={(event) => setMemoryCategory(event.target.value)} aria-label="Filter memories by category">
+                        <option value="all">All categories</option>
+                        <option value="general">General</option>
+                        <option value="project">Project</option>
+                        <option value="progress">Progress</option>
+                      </select>
+                    </div>
+                    {memorySelectedIds.length > 0 && (
+                      <div className="memory-copy-bar">
+                        <span>{memorySelectedIds.length} selected</span>
+                        <select value={memoryCopyTarget} onChange={(event) => setMemoryCopyTarget(event.target.value)}>
+                          <option value="">Copy to…</option>
+                          {(memoryState?.files || []).filter((file) => file.fileName !== memoryFileName).map((file) => (
+                            <option value={file.fileName} key={file.fileName}>{file.label}</option>
+                          ))}
+                        </select>
+                        <button className="button secondary" type="button" onClick={copySelectedMemories} disabled={memoryBusy || !memoryCopyTarget}>
+                          Copy
+                        </button>
+                      </div>
+                    )}
+                    <div className="memory-entry-list">
+                      {memoryEntries.filter((entry) => (
+                        (memoryCategory === "all" || entry.category === memoryCategory)
+                        && [entry.title, entry.scope, entry.content].join(" ").toLowerCase().includes(memorySearch.trim().toLowerCase())
+                      )).map((entry) => (
+                        <article className={"memory-entry" + (memoryDraft?.id === entry.id ? " selected" : "")} key={entry.id}>
+                          <div className="memory-entry-top">
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={memorySelectedIds.includes(entry.id)}
+                                onChange={(event) => setMemorySelectedIds((current) => event.target.checked
+                                  ? [...current, entry.id]
+                                  : current.filter((id) => id !== entry.id))}
+                              />
+                              <strong>{entry.title}</strong>
+                            </label>
+                            <div>
+                              <button type="button" onClick={() => setMemoryDraft({ ...entry, source: entry.source || "manual" })}>Edit</button>
+                              <button type="button" className="danger" onClick={() => deleteMemoryEntry(entry)} disabled={memoryBusy}>Delete</button>
+                            </div>
+                          </div>
+                          <div className="memory-entry-meta">
+                            <span>{entry.category}</span>
+                            {entry.scope && <span>{entry.scope}</span>}
+                            <span>{entry.source === "automatic" ? "Auto-saved" : "Manual"}</span>
+                          </div>
+                          <p>{entry.content}</p>
+                        </article>
+                      ))}
+                      {!memoryEntries.length && <div className="empty-state">This memory file is empty.</div>}
+                    </div>
+                  </section>
+
+                  <section className="panel memory-editor-panel">
+                    <h2>{memoryDraft?.id ? "Edit memory" : memoryDraft ? "New memory" : "Memory editor"}</h2>
+                    {memoryDraft ? (
+                      <form className="memory-editor" onSubmit={saveMemoryDraft}>
+                        <label className="form-field">
+                          Category
+                          <select value={memoryDraft.category || "general"} onChange={(event) => setMemoryDraft((current) => ({ ...current, category: event.target.value }))}>
+                            <option value="general">General</option>
+                            <option value="project">Project</option>
+                            <option value="progress">Progress</option>
+                          </select>
+                        </label>
+                        <label className="form-field">
+                          Scope
+                          <input value={memoryDraft.scope || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, scope: event.target.value }))} placeholder="Optional project or topic" />
+                        </label>
+                        <label className="form-field">
+                          Title
+                          <input value={memoryDraft.title || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, title: event.target.value }))} maxLength={120} required />
+                        </label>
+                        <label className="form-field">
+                          Content
+                          <textarea value={memoryDraft.content || ""} onChange={(event) => setMemoryDraft((current) => ({ ...current, content: event.target.value }))} rows={12} maxLength={6000} required />
+                        </label>
+                        <label className="form-field">
+                          Memory source
+                          <select value={memoryDraft.source || "manual"} onChange={(event) => setMemoryDraft((current) => ({ ...current, source: event.target.value }))}>
+                            <option value="manual">Manual</option>
+                            <option value="automatic">Auto-saved</option>
+                          </select>
+                        </label>
+                        <div className="memory-editor-actions">
+                          <button className="button primary" type="submit" disabled={memoryBusy || !memoryDraft.title?.trim() || !memoryDraft.content?.trim()}>
+                            Save memory
+                          </button>
+                          <button className="button secondary" type="button" onClick={() => setMemoryDraft(null)} disabled={memoryBusy}>
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <p className="memory-editor-hint">Select a saved entry to edit it, or create a new memory. Changes are written directly to the active Unified MCP memory database.</p>
+                    )}
+                  </section>
+                </div>
+              </>
+            ) : (
+              <section className="panel">
+                <h2>Unified MCP memory is not connected</h2>
+                <p className="inline-hint">Add and connect your Unified MCP installation in the MCP section. This memory dashboard uses its existing memory database and does not create a separate copy.</p>
+                <button className="button secondary" type="button" onClick={() => setTab("mcp")}>Open MCP settings</button>
+              </section>
+            )}
+          </div>
         ) : (
           <div className="mcp-page">
             <section className="panel mcp-overview">
@@ -1359,6 +1873,8 @@ export default function App() {
                     const connected = connectionState?.connected === true;
                     const tools = mcpTools[server.id] || [];
                     const busy = mcpBusy.startsWith(server.id + ":");
+                    const approvalMode = server.approval_mode || "per_tool";
+                    const workspaceControls = server.workspace_controls;
                     return (
                       <article className="mcp-server-card" key={server.id}>
                         <div className="mcp-server-heading">
@@ -1388,26 +1904,104 @@ export default function App() {
                             Remove
                           </button>
                         </div>
+                        <div className="mcp-permission-controls">
+                          <label className="form-field">
+                            Tool approval
+                            <select
+                              value={approvalMode}
+                              onChange={(event) => setMcpApprovalMode(server, event.target.value)}
+                              disabled={!server.enabled || Boolean(mcpBusy)}
+                            >
+                              <option value="per_tool">Allow approved tools only</option>
+                              <option value="allow_all">Allow all available tools</option>
+                              <option value="ask_each_call">Ask before every tool call</option>
+                            </select>
+                          </label>
+                          <p>{approvalMode === "allow_all"
+                            ? "All discovered tools on this server may run while the server is enabled."
+                            : approvalMode === "ask_each_call"
+                              ? "Workspace will request confirmation before each tool call."
+                              : "Only tools individually enabled below may run."}</p>
+                        </div>
+
+                        {workspaceControls && (
+                          <details className="mcp-workspace-controls">
+                            <summary>Unified MCP workspace and safety controls</summary>
+                            <div className="workspace-controls-grid">
+                              <label className="form-field">
+                                Execution mode
+                                <select
+                                  value={workspaceControls.permission_mode}
+                                  onChange={(event) => updateUnifiedWorkspaceControls(server, { permission_mode: event.target.value })}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  <option value="safe">Safe</option>
+                                  <option value="operator">Operator</option>
+                                </select>
+                              </label>
+                              <label className="form-field">
+                                Directory access
+                                <select
+                                  value={workspaceControls.access_mode}
+                                  onChange={(event) => updateUnifiedWorkspaceControls(server, { access_mode: event.target.value })}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  <option value="restricted">Restricted to selected folder</option>
+                                  <option value="unrestricted">Unrestricted</option>
+                                </select>
+                              </label>
+                              <div className="workspace-root-field">
+                                <span>Workspace folder</span>
+                                <code>{workspaceControls.access_mode === "restricted"
+                                  ? workspaceControls.allowed_root || workspaceControls.workspace_root
+                                  : "All directories allowed"}</code>
+                                <button
+                                  className="button secondary"
+                                  type="button"
+                                  onClick={() => chooseUnifiedMcpFolder(server)}
+                                  disabled={Boolean(mcpBusy)}
+                                >
+                                  Choose allowed folder
+                                </button>
+                              </div>
+                            </div>
+                          </details>
+                        )}
+
                         {tools.length > 0 && (
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
                             {tools.map((tool) => {
                               const approved = (server.allowed_tools || []).includes(tool.name);
+                              const description = typeof tool.description === "string" ? tool.description.trim() : "";
+                              const brief = description.length > 260 ? description.slice(0, 260).trimEnd() + "…" : description;
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
-                                    {tool.description && <p>{tool.description}</p>}
+                                    {brief && <p>{brief}</p>}
+                                    {description.length > 260 && (
+                                      <details className="mcp-tool-description">
+                                        <summary>Full description</summary>
+                                        <p>{description}</p>
+                                      </details>
+                                    )}
                                   </div>
-                                  <label className="mcp-approval">
-                                    <input
-                                      type="checkbox"
-                                      checked={approved}
-                                      disabled={!server.enabled || Boolean(mcpBusy)}
-                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                    />
-                                    <span>{approved ? "Allow" : "Off"}</span>
-                                  </label>
+                                  {approvalMode === "per_tool" ? (
+                                    <label className="mcp-approval">
+                                      <input
+                                        type="checkbox"
+                                        checked={approved}
+                                        disabled={!server.enabled || Boolean(mcpBusy)}
+                                        onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                      />
+                                      <span>{approved ? "Allowed" : "Off"}</span>
+                                    </label>
+                                  ) : (
+                                    <span className="mcp-approval-mode-label">
+                                      {approvalMode === "allow_all" ? "Automatic" : "Ask each time"}
+                                    </span>
+                                  )}
                                 </div>
                               );
                             })}

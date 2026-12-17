@@ -295,6 +295,10 @@ class MCPServerValidator:
                 raise MCPConfigError("Allowed tool names cannot contain duplicates.")
             allowed_tools.append(tool_name)
 
+        approval_mode = merged.get("approval_mode", "per_tool")
+        if not isinstance(approval_mode, str) or approval_mode not in {"per_tool", "allow_all", "ask_each_call"}:
+            raise MCPConfigError("MCP approval mode must be per-tool, allow-all, or ask-each-call.")
+
         raw_id = merged.get("id") or (existing or {}).get("id") or name
         server_id = _ID_PATTERN.sub("-", str(raw_id).strip().lower()).strip("-_")[:64]
         if not server_id:
@@ -307,6 +311,7 @@ class MCPServerValidator:
             "enabled": enabled,
             "disabled_tools": disabled_tools,
             "allowed_tools": allowed_tools,
+            "approval_mode": approval_mode,
         }
 
         if transport == "stdio":
@@ -466,6 +471,10 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
             name for name in server.get("allowed_tools", [])
             if isinstance(name, str) and name and len(name) <= MAX_TOOL_NAME_LENGTH
         ] if isinstance(server.get("allowed_tools", []), list) else [],
+        "approval_mode": server.get("approval_mode", "per_tool")
+            if isinstance(server.get("approval_mode", "per_tool"), str)
+            and server.get("approval_mode", "per_tool") in {"per_tool", "allow_all", "ask_each_call"}
+            else "per_tool",
         "has_env": bool(env_refs) if transport == "stdio" and isinstance(env_refs, Mapping) else False,
         "has_headers": bool(header_refs) if transport == "http" and isinstance(header_refs, Mapping) else False,
     }
