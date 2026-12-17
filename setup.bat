@@ -59,6 +59,15 @@ if errorlevel 1 (
 )
 popd
 
+echo Building the desktop backend sidecar...
+pushd frontend
+call npm run build:sidecar
+if errorlevel 1 (
+    popd
+    goto :failed
+)
+popd
+
 echo.
 echo Setup completed. Double-click start.bat to open the workspace.
 pause
