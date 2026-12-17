@@ -1466,8 +1466,8 @@ export default function App() {
               </div>
               <div className="model-storage-location">
                 <div>
-                  <strong className="info-heading">
-                    Model storage folder
+                  <div className="info-heading">
+                    <strong>Model storage folder</strong>
                     <details className="info-help">
                       <summary aria-label="About model storage folders">?</summary>
                       <span>
@@ -1476,7 +1476,7 @@ export default function App() {
                         they are not copied or moved. Removing a model deletes its GGUF file from this folder.
                       </span>
                     </details>
-                  </strong>
+                  </div>
                   <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
                   {connection.runtime?.models_directory_free_bytes != null && (
                     <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
@@ -2063,6 +2063,7 @@ export default function App() {
                                       <input
                                         type="checkbox"
                                         checked={approved}
+                                        aria-label={"Enable " + tool.name}
                                         disabled={!server.enabled || Boolean(mcpBusy)}
                                         onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
                                       />
