@@ -1651,7 +1651,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 if event.kind == "heartbeat":
                     # SSE comments are ignored by the UI parser but keep
                     # intermediate HTTP transports from closing an idle stream.
-                    yield ": keep-alive\\n\\n"
+                    yield ": keep-alive\n\n"
                 elif event.kind == "progress":
                     if data.get("stage") == "prompt_processing":
                         if data.get("progress") == 0:
