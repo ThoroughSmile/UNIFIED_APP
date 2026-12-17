@@ -28,6 +28,7 @@ struct BackendState {
     child: Mutex<Option<CommandChild>>,
     exited: Arc<AtomicBool>,
     shutdown_token: Mutex<Option<String>>,
+    shutting_down: AtomicBool,
 }
 
 fn desktop_log_path() -> PathBuf {
@@ -153,6 +154,10 @@ fn wait_for_backend(exited: &AtomicBool) -> io::Result<()> {
 }
 
 fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
+    let state = app.state::<BackendState>();
+    if state.shutting_down.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if backend_health_check() {
         log_desktop("An existing Local AI Workspace backend is already healthy; reusing it.");
         return Ok(());
@@ -160,7 +165,6 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
     ensure_api_port_is_available()?;
 
     let shutdown_token = create_shutdown_token()?;
-    let state = app.state::<BackendState>();
     *state
         .shutdown_token
         .lock()
@@ -209,6 +213,10 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.shutting_down.load(Ordering::Acquire) {
+            let _ = child.kill();
+            return Ok(());
+        }
         *child_slot = Some(child);
     }
 
@@ -247,6 +255,7 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
 
 fn stop_backend(app: &tauri::AppHandle) {
     let state = app.state::<BackendState>();
+    state.shutting_down.store(true, Ordering::Release);
     let mut child_slot = state
         .child
         .lock()
@@ -286,6 +295,7 @@ pub fn run() {
                 child: Mutex::new(None),
                 exited: Arc::new(AtomicBool::new(false)),
                 shutdown_token: Mutex::new(None),
+                shutting_down: AtomicBool::new(false),
             });
 
             let handle = app.handle().clone();
