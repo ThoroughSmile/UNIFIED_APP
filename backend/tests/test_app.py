@@ -1076,7 +1076,7 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["approved"])
         self.assertEqual(response.json()["server"]["allowed_tools"], ["fixture_read"])
-        self.assertEqual(self.registry.disconnected, [server["id"]])
+        self.assertEqual(self.registry.disconnected, [])
         self.assertEqual(self.registry.connected, [server["id"], server["id"]])
         self.assertTrue(self.registry.status(server["id"]).connected)
         self.assertTrue(response.json()["connection"]["connected"])
@@ -1147,13 +1147,13 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertEqual(updated.json()["server"]["name"], "Updated stdio fixture")
         self.assertTrue(updated.json()["connection"]["connected"])
         self.assertEqual(self.registry.connected, [server["id"], server["id"]])
-        self.assertEqual(self.registry.disconnected, [server["id"]])
+        self.assertEqual(self.registry.disconnected, [])
         self.assertTrue(self.registry.status(server["id"]).connected)
 
         deleted = self.client.delete(f"/api/mcp/servers/{server['id']}")
 
         self.assertEqual(deleted.status_code, 200)
-        self.assertEqual(self.registry.disconnected, [server["id"], server["id"]])
+        self.assertEqual(self.registry.disconnected, [server["id"]])
         self.assertFalse(self.registry.status(server["id"]).connected)
 
 
