@@ -1712,8 +1712,6 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             prompt_tokens = timing_details["prompt_n"]
         if completion_tokens is None and isinstance(timing_details.get("predicted_n"), (int, float)):
             completion_tokens = timing_details["predicted_n"]
-        if prompt_ms is None and isinstance(timing_details.get("prompt_ms"), (int, float)):
-            prompt_ms = float(timing_details["prompt_ms"])
         reasoning_tokens = (
             usage.get("reasoning_output_tokens")
             if usage.get("reasoning_output_tokens") is not None
@@ -1740,6 +1738,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             if prompt_ended_at is not None and prompt_started_at is not None
             else None
         )
+        if prompt_ms is None and isinstance(timing_details.get("prompt_ms"), (int, float)):
+            prompt_ms = float(timing_details["prompt_ms"])
         time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
         generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
         if generation_ms is None and isinstance(timing_details.get("predicted_ms"), (int, float)):
