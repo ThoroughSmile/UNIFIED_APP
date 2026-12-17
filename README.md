@@ -32,7 +32,7 @@ Only one model can be loaded at a time. The Chat selector can switch between sav
 
 Select **Add server** and choose the folder containing a local MCP server project. Workspace looks for common Python and Node.js project layouts and prepares launch details automatically. The folder name is used as the server name; users do not enter command lines, transport settings, or environment variables.
 
-Python server folders should contain a recognizable entry file such as `mcp_server.py`, `server.py`, or `main.py`. A local `.venv` is used when present. Node.js server folders should contain a `package.json` with a start script or a recognizable entry point. Required language runtimes and project dependencies must already be available.
+Python server folders should contain a recognizable entry file such as `mcp_server.py`, `server.py`, or `main.py`. A local `.venv` is used when present, and Python project dependencies must already be installed. Node.js server folders should contain a `package.json` with a start script or a recognizable entry point. On the first connection, Workspace automatically installs Node.js dependencies when the project has no `node_modules` folder: it uses `npm ci` when a `package-lock.json` or `npm-shrinkwrap.json` is present, and `npm install` otherwise. Node.js and npm must be available on PATH. This setup step can download packages and run the project's normal npm lifecycle scripts; it is limited to five minutes, and installation errors are reported instead of silently failing.
 
 The native folder picker is available in the installed desktop app and in the Tauri desktop development build. A browser-only Vite preview cannot access native folder selection.
 
