@@ -29,6 +29,7 @@ from mcp_stdio import (
 MAX_TOOL_ARGUMENT_BYTES = 256 * 1024
 MAX_TOOL_RESULT_BYTES = 512 * 1024
 MCP_TOOL_CALL_TIMEOUT = 60.0
+MCP_READ_TOOL_CALL_TIMEOUT = 120.0
 
 
 class MCPConnectionRegistryError(RuntimeError):
@@ -400,7 +401,11 @@ class MCPConnectionRegistry:
             result = connection.request(
                 "tools/call",
                 {"name": tool_name, "arguments": arguments},
-                timeout=MCP_TOOL_CALL_TIMEOUT,
+                timeout=(
+                    MCP_READ_TOOL_CALL_TIMEOUT
+                    if tool_name == "read"
+                    else MCP_TOOL_CALL_TIMEOUT
+                ),
                 cancel_event=cancel_event,
             )
             latest_server = self._load_server(server_id)
