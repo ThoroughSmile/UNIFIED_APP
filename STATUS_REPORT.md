@@ -2,6 +2,7 @@
 
 **Snapshot:** 17 December 2026  
 **Branch:** `main`  
+**Latest code snapshot:** `f34164d1f2a662607a895d321a404768a032f07e`  
 **Release state:** Pre-release stabilization; not signed off  
 **Previous main commit before this report:** `3a32b7c2211783b740eaa2539222e2eb89bf764c`
 
@@ -20,9 +21,11 @@
 
 The changes above have been committed directly to `main`. The existing CI workflow runs Python tests, Linux and Windows runtime smoke tests, frontend builds, Tauri host checks, and Windows NSIS installer packaging.
 
-**Current CI for this stabilization segment:** Pending verification. A previously successful run predates these commits and is not evidence that this segment passes.
+**CI evidence:** On commit `ac29f586ceafb91434e245cf36056db9179056fb`, both Windows and Ubuntu test jobs completed successfully. Those jobs included backend compilation/tests, the managed llama.cpp smoke test, and frontend build. On an earlier commit containing the current frontend and model-alias implementation, the Windows Tauri development-host check also passed. The Windows NSIS installer build has been observed in progress but has not yet produced a verified artifact.
 
-The new tests cover model-label persistence/reset and folder scoping, independent MCP approval states, MCP approval configuration validation, the longer stdio tool-call timeout, and memory deletion against a legacy store without the newer deletion export.
+**Latest compatibility update:** The most recent legacy-disabled-tool inventory tests are queued in GitHub Actions run [#50109603431](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50109603431). Until that run completes, the final change set is not fully CI-verified.
+
+The added tests cover model-label persistence/reset and folder scoping, individual MCP approval states and config validation, the longer stdio tool-call timeout, memory deletion against an older store without the newer deletion export, and continued management visibility of tools disabled by older configuration.
 
 ## Remaining release blockers
 
