@@ -41,10 +41,27 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if not defined LOCALAPPDATA set "LOCALAPPDATA=%TEMP%"
+set "LOG_DIR=%LOCALAPPDATA%\Local AI Workspace\logs"
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
+set "WORKSPACE_DESKTOP_LOG=%LOG_DIR%\desktop-dev.log"
+
 echo Launching the Local AI Workspace desktop app...
-echo The Tauri host starts the backend and opens the native desktop window.
+echo Startup output is also being saved to:
+echo %WORKSPACE_DESKTOP_LOG%
+echo.
 pushd "%~dp0frontend"
-call npm run desktop:dev
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& { npm run desktop:dev 2>&1 | Tee-Object -FilePath $env:WORKSPACE_DESKTOP_LOG; exit $LASTEXITCODE }"
 set "RESULT=%ERRORLEVEL%"
 popd
+
+echo.
+if "%RESULT%"=="0" (
+    echo The desktop app session ended.
+) else (
+    echo The desktop app stopped with exit code %RESULT%.
+)
+echo Startup log: %WORKSPACE_DESKTOP_LOG%
+echo This window will remain open so startup errors are not lost.
+pause
 exit /b %RESULT%
