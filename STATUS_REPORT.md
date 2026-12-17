@@ -2,7 +2,7 @@
 
 **Snapshot:** 17 December 2026  
 **Branch:** `main`  
-**Latest code snapshot:** `2129b3753276676da12b763648480b1ddab9bea8`  
+**Latest functional code snapshot:** `f80f57bba6c0463f34f385439c25c59701381ab9`  
 **Release state:** Pre-release stabilization; not signed off  
 **Previous status report commit:** `9d7c88b2069c8bf2aa531a083111722bbf9c113f`
 
@@ -18,11 +18,18 @@
 | Memory files | Added a compatibility deletion path for older Unified MCP versions that do not export `deleteMemoryFile`. It reuses the store's filename/path/database guards, protects the three default profiles, and removes SQLite sidecar files safely. |
 | Model management | Added persistent, per-model display names, scoped to the selected model folder. The actual GGUF path remains the stable ID and is still shown in Settings. |
 | MCP permissions | Added an independent Off / Ask each time / Allow automatically selection for each discovered tool, with persisted settings and execution-time enforcement. Off tools are excluded from the model's tool catalog. |
+| MCP settings lifecycle | Previously active local stdio sessions now reconnect after server-definition, approval-mode, or per-tool permission changes. Previously inactive servers remain inactive. |
+| Chat retry and stream diagnostics | Added Retry for the latest interrupted assistant response, preserving the original prompt and preceding context. The client now detects missing stream-completion events; unexpected backend stream exceptions are returned to chat and logged. |
+| Search behavior rollback | Removed the unverified time, file-count, and byte-budget search restrictions from Unified MCP. Restored `workspace.mjs`, its search tests, and README to their pre-limit behavior on `UNIFIED_MCP/main`. |
 | Documentation | Updated the README for model labels and individual tool approvals. Added regression coverage for the new behavior and legacy memory-store compatibility. |
 
 ## Validation status
 
 The changes above have been committed directly to `main`. The existing CI workflow runs Python tests, Linux and Windows runtime smoke tests, frontend builds, Tauri host checks, and Windows NSIS installer packaging.
+
+**Current app fix validation:** On functional code snapshot `f80f57bba6c0463f34f385439c25c59701381ab9`, Windows and Ubuntu backend compilation, all backend tests, and frontend production builds have completed successfully in [Actions run #50168790049](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50168790049). The Windows Tauri development-host check is still running; Windows installer packaging, packaged-sidecar smoke testing, and artifact publication are not yet confirmed.
+
+**Search rollback validation:** The restored Unified MCP search files passed the main-branch test workflow in [Actions run #50167697017](https://github.com/ThoroughSmile/UNIFIED_MCP/actions/runs/50167697017). This confirms the restored baseline implementation and tests pass; it does not establish the root cause of the app's interrupted chat stream.
 
 **Workspace CI evidence:** On code commit `f0b9c7fdd4d21531d567a47421ab6cc7944b7980`, both Windows and Ubuntu test jobs completed successfully. This includes backend tests for MCP SSE heartbeats and the 120-second local read timeout, backend compilation, the managed llama.cpp smoke test, and the frontend production build. The Windows Tauri development-host check also passed. A subsequent report-only commit triggered another full run; its Windows and Ubuntu checks also completed successfully in [Actions run #50129381353](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50129381353). The Windows NSIS installer build is still running in [Actions run #50128543391](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50128543391), with newer report-triggered packaging checks also in progress. The packaged installer sidecar smoke test, artifact upload, and final installer result are not yet confirmed.
 
