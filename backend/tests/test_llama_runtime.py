@@ -195,6 +195,32 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             with self.subTest(model_id=model_id), self.assertRaises(LlamaRuntimeError):
                 self.manager.resolve_model(model_id)
 
+    def test_nested_model_folders_are_discovered_with_unique_route_safe_ids(self):
+        first_path = self.manager.models_directory / "LM Studio" / "Community" / "Qwen" / "model.gguf"
+        second_path = self.manager.models_directory / "Other" / "Qwen" / "model.gguf"
+        first_path.parent.mkdir(parents=True)
+        second_path.parent.mkdir(parents=True)
+        first_payload = b"GGUF" + (b"first" * 32)
+        second_payload = b"GGUF" + (b"second" * 32)
+        first_path.write_bytes(first_payload)
+        second_path.write_bytes(second_payload)
+
+        models = self.manager.list_models()
+        nested = [item for item in models if item["name"].endswith("model")]
+        self.assertEqual(len(nested), 2)
+        self.assertNotEqual(nested[0]["id"], nested[1]["id"])
+        self.assertTrue(all("/" not in item["id"] and "\\\\" not in item["id"] for item in nested))
+        self.assertIn("LM Studio / Community / Qwen / model", {item["name"] for item in nested})
+        self.assertEqual(
+            {self.manager.resolve_model(item["id"]) for item in nested},
+            {first_path.resolve(), second_path.resolve()},
+        )
+
+        first_model = next(item for item in nested if "LM Studio" in item["name"])
+        self.manager.remove_model(first_model["id"])
+        self.assertFalse(first_path.exists())
+        self.assertTrue(second_path.exists())
+
     def test_removing_active_model_is_rejected(self):
         payload = b"GGUF" + (b"\x02" * 128)
         model = self.manager.import_model(io.BytesIO(payload), "active.gguf")

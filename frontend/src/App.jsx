@@ -98,6 +98,8 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
     ["MCP integrations", metrics.integrations_available],
+    ["MCP tools available", metrics.mcp_tools_available],
+    ["MCP catalog", metrics.mcp_catalog_error || (metrics.mcp_tools_available > 0 ? "Tools supplied" : "No tools supplied")],
     ["Tool calls", metrics.tool_calls?.length],
     ["Model load", formatDuration(metrics.model_load_time_ms)],
     ["System RAM before", formatGb(metrics.system_ram_before_gb)],
@@ -273,7 +275,8 @@ export default function App() {
   const [memoryError, setMemoryError] = useState("");
   const [memoryMessage, setMemoryMessage] = useState("");
   const chatAbortRef = useRef(null);
-  const chatBottomRef = useRef(null);
+  const chatAreaRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
   const chatInputRef = useRef(null);
   const initialConversationRestoreRef = useRef(false);
 
@@ -630,6 +633,35 @@ export default function App() {
     }
   }
 
+  async function deleteMemoryFile() {
+    const selectedFile = activeMemoryFileRecord;
+    if (!selectedFile || !canDeleteActiveMemoryFile || !memoryServerId || memoryBusy) return;
+    if (!window.confirm(
+      "Delete the memory file \"" + selectedFile.label + "\" and all "
+        + selectedFile.memoryCount + " memories it contains? This cannot be undone.",
+    )) return;
+    setMemoryBusy(true);
+    setMemoryError("");
+    setMemoryMessage("");
+    try {
+      const response = await apiJson("/api/memory/files/delete", {
+        method: "POST",
+        body: JSON.stringify({
+          server_id: memoryServerId,
+          fileName: memoryFileName,
+        }),
+      });
+      setMemoryDraft(null);
+      const nextFile = response.result?.activeMemoryFile || "Save File 1.sqlite";
+      await refreshMemoryState(memoryServerId, nextFile);
+      setMemoryMessage("Deleted " + selectedFile.label + ". The active memory file was updated.");
+    } catch (error) {
+      setMemoryError("Could not delete memory file: " + error.message);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
   async function saveMemoryDraft(event) {
     event?.preventDefault();
     if (!memoryDraft || !memoryServerId || !memoryFileName || memoryBusy) return;
@@ -759,8 +791,13 @@ export default function App() {
   }, [conversationSearch]);
 
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    const area = chatAreaRef.current;
+    if (!area || !shouldAutoScrollRef.current) return;
+    area.scrollTo({
+      top: area.scrollHeight,
+      behavior: chatSending ? "auto" : "smooth",
+    });
+  }, [messages, chatSending]);
 
   const currentModel = useMemo(
     () => connection.models.find((item) => item.id === selectedModel) || null,
@@ -774,6 +811,12 @@ export default function App() {
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
   const llmModels = connection.models.filter((item) => item.type === "llm");
   const activeChatModel = loadedModels[0] || null;
+  const activeMemoryFileRecord = memoryState?.files?.find((item) => item.fileName === memoryFileName);
+  const canDeleteActiveMemoryFile = Boolean(
+    activeMemoryFileRecord
+    && !activeMemoryFileRecord.isDefault
+    && !["Save File 1.sqlite", "Save File 2.sqlite", "Save File 3.sqlite"].includes(memoryFileName),
+  );
 
   function updateModelSettings(changes, modelId = selectedModel) {
     if (!modelId) return;
@@ -1000,6 +1043,7 @@ export default function App() {
     if (chatSending) return;
     try {
       const data = await apiJson("/api/conversations/" + encodeURIComponent(conversationId));
+      shouldAutoScrollRef.current = true;
       setActiveConversationId(data.conversation.id);
       setMessages((data.messages || []).map((item) => ({
         id: item.id,
@@ -1125,6 +1169,7 @@ export default function App() {
     const userMessage = { id: "user-" + Date.now(), role: "user", content };
     const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null, tool_calls: [] };
     const previousMessages = messages;
+    shouldAutoScrollRef.current = true;
     setMessages([...previousMessages, userMessage, assistantMessage]);
     setChatDraft("");
     setChatSending(true);
@@ -1248,6 +1293,7 @@ export default function App() {
 
   function newConversation() {
     if (chatSending) return;
+    shouldAutoScrollRef.current = true;
     setActiveConversationId(null);
     setMessages([]);
     setChatDraft("");
@@ -1421,7 +1467,17 @@ export default function App() {
               </div>
               <div className="model-storage-location">
                 <div>
-                  <strong>Model storage folder</strong>
+                  <div className="info-heading">
+                    <strong>Model storage folder</strong>
+                    <details className="info-help">
+                      <summary aria-label="About model storage folders">?</summary>
+                      <span>
+                        Workspace searches this folder and its subfolders for existing GGUF models.
+                        New imports and downloads are saved here. Existing models are used in place;
+                        they are not copied or moved. Removing a model deletes its GGUF file from this folder.
+                      </span>
+                    </details>
+                  </div>
                   <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
                   {connection.runtime?.models_directory_free_bytes != null && (
                     <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
@@ -1498,18 +1554,24 @@ export default function App() {
                     <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
                   </div>
                   <div className="generation-grid">
-                    <label className="reasoning-budget-control">
-                      <span>
-                        <input
-                          type="checkbox"
-                          checked={Number(currentModelSettings.reasoningBudget) >= 0}
-                          onChange={(event) => updateModelSettings({
-                            reasoningBudget: event.target.checked ? "256" : "-1",
-                          })}
-                          disabled={isLoaded || modelBusy}
-                        />
-                        Reasoning token limit
-                      </span>
+                    <div className="reasoning-budget-control">
+                      <div className="reasoning-budget-heading">
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={Number(currentModelSettings.reasoningBudget) >= 0}
+                            onChange={(event) => updateModelSettings({
+                              reasoningBudget: event.target.checked ? "256" : "-1",
+                            })}
+                            disabled={isLoaded || modelBusy}
+                          />
+                          Reasoning token limit
+                        </label>
+                        <details className="info-help">
+                          <summary aria-label="Reasoning token limit help">?</summary>
+                          <span>0 = none, unchecked = unlimited.</span>
+                        </details>
+                      </div>
                       <input
                         type="number"
                         min="0"
@@ -1518,7 +1580,7 @@ export default function App() {
                         onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
                         disabled={isLoaded || modelBusy || Number(currentModelSettings.reasoningBudget) < 0}
                       />
-                    </label>
+                    </div>
                     <label>
                       Maximum response tokens
                       <input
@@ -1606,7 +1668,16 @@ export default function App() {
               )}
               <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
             </div>
-            <section className="chat-area">
+            <section
+              className="chat-area"
+              ref={chatAreaRef}
+              onScroll={(event) => {
+                const area = event.currentTarget;
+                shouldAutoScrollRef.current = (
+                  area.scrollHeight - area.scrollTop - area.clientHeight
+                ) < 80;
+              }}
+            >
               {messages.length === 0 ? (
                 <div className="chat-welcome">
                   <div className="brand-mark">◈</div>
@@ -1630,7 +1701,6 @@ export default function App() {
                       </div>
                     </article>
                   ))}
-                  <div ref={chatBottomRef} />
                 </div>
               )}
             </section>
@@ -1687,20 +1757,31 @@ export default function App() {
                         ))}
                       </select>
                     </label>
-                    <label className="form-field">
-                      Active memory file
-                      <select
-                        value={memoryFileName}
-                        onChange={(event) => selectMemoryFile(event.target.value)}
-                        disabled={memoryBusy || !memoryState?.files?.length}
+                    <div className="memory-active-file">
+                      <label className="form-field">
+                        Active memory file
+                        <select
+                          value={memoryFileName}
+                          onChange={(event) => selectMemoryFile(event.target.value)}
+                          disabled={memoryBusy || !memoryState?.files?.length}
+                        >
+                          {(memoryState?.files || []).map((file) => (
+                            <option value={file.fileName} key={file.fileName}>
+                              {file.label} · {file.memoryCount}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        className="button secondary memory-delete-file"
+                        type="button"
+                        onClick={deleteMemoryFile}
+                        disabled={memoryBusy || !canDeleteActiveMemoryFile}
+                        title={canDeleteActiveMemoryFile ? "Delete this custom memory file" : "The three default memory files are protected"}
                       >
-                        {(memoryState?.files || []).map((file) => (
-                          <option value={file.fileName} key={file.fileName}>
-                            {file.label} · {file.memoryCount}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        Delete file
+                      </button>
+                    </div>
                     <div className="memory-create-file">
                       <label className="form-field">
                         New memory file
@@ -1971,37 +2052,29 @@ export default function App() {
                         {tools.length > 0 && (
                           <div className="mcp-tools">
                             <div className="mcp-tools-heading">Available tools</div>
+                            <p className="mcp-tools-note">
+                              Turn tools off to hide them from the model. Enabled tools follow the approval mode above.
+                            </p>
                             {tools.map((tool) => {
+                              const disabled = (server.disabled_tools || []).includes(tool.name);
                               const approved = (server.allowed_tools || []).includes(tool.name);
-                              const description = typeof tool.description === "string" ? tool.description.trim() : "";
-                              const brief = description.length > 260 ? description.slice(0, 260).trimEnd() + "…" : description;
+                              const enabled = !disabled && (approvalMode !== "per_tool" || approved);
                               return (
                                 <div className="mcp-tool-row" key={tool.name}>
                                   <div className="mcp-tool-main">
                                     <strong>{tool.name}</strong>
-                                    {brief && <p>{brief}</p>}
-                                    {description.length > 260 && (
-                                      <details className="mcp-tool-description">
-                                        <summary>Full description</summary>
-                                        <p>{description}</p>
-                                      </details>
-                                    )}
                                   </div>
-                                  {approvalMode === "per_tool" ? (
-                                    <label className="mcp-approval">
-                                      <input
-                                        type="checkbox"
-                                        checked={approved}
-                                        disabled={!server.enabled || Boolean(mcpBusy)}
-                                        onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
-                                      />
-                                      <span>{approved ? "Allowed" : "Off"}</span>
-                                    </label>
-                                  ) : (
-                                    <span className="mcp-approval-mode-label">
-                                      {approvalMode === "allow_all" ? "Automatic" : "Ask each time"}
-                                    </span>
-                                  )}
+                                  <label className="mcp-approval-switch">
+                                    <input
+                                      type="checkbox"
+                                      checked={enabled}
+                                      aria-label={"Enable " + tool.name}
+                                      disabled={!server.enabled || Boolean(mcpBusy)}
+                                      onChange={(event) => setMcpToolApproval(server, tool, event.target.checked)}
+                                    />
+                                    <span className="mcp-switch-track" aria-hidden="true" />
+                                    <span className="mcp-switch-label">{enabled ? "On" : "Off"}</span>
+                                  </label>
                                 </div>
                               );
                             })}

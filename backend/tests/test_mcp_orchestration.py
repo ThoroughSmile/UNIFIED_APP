@@ -157,6 +157,105 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         asyncio.run(collect())
         self.assertEqual(events, ["text_delta", "finished"])
 
+    def test_explicit_mcp_requests_require_a_tool_call_and_include_usage_instructions(self):
+        import asyncio
+        from app import stream_chat_events_with_mcp_tools
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+        captured = []
+
+        class CapturingAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, payload):
+                captured.append(payload)
+                yield RuntimeEvent("finished", {})
+
+        async def collect():
+            async for _event in stream_chat_events_with_mcp_tools(
+                CapturingAdapter(),
+                {"messages": [{"role": "user", "content": "Use your MCP to find this file."}]},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                pass
+
+        asyncio.run(collect())
+        self.assertEqual(captured[0]["tool_choice"], "required")
+        self.assertEqual(len(captured[0]["tools"]), 1)
+        system = next(item for item in captured[0]["messages"] if item["role"] == "system")
+        self.assertIn("must call the most relevant supplied tool", system["content"])
+
+    def test_explicit_file_read_requests_are_recognized_and_tool_opt_out_is_respected(self):
+        from app import _should_require_mcp_tool_call
+
+        file_catalog = self.orchestrator.build_catalog()
+        self.assertTrue(_should_require_mcp_tool_call([
+            {"role": "user", "content": "Can you find the bot.py.txt file?"}
+        ], file_catalog))
+        self.assertFalse(_should_require_mcp_tool_call([
+            {"role": "user", "content": "Do not use MCP; answer from the conversation only."}
+        ], file_catalog))
+
+    def test_web_request_does_not_force_an_unrelated_local_file_tool(self):
+        from app import _should_require_mcp_tool_call
+        from mcp_orchestration import MCPToolCatalog
+
+        file_catalog = self.orchestrator.build_catalog()
+        messages = [{
+            "role": "user",
+            "content": "Use your MCP to pull me the YouTube link for Rick Astley.",
+        }]
+        self.assertFalse(_should_require_mcp_tool_call(messages, file_catalog))
+
+        web_catalog = MCPToolCatalog(
+            definitions=[{
+                "type": "function",
+                "function": {
+                    "name": "mcp_web_search",
+                    "description": "Search the web for URLs and public information.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }],
+            targets={
+                "mcp_web_search": SimpleNamespace(
+                    tool_name="web_search",
+                    server_name="Browser MCP",
+                ),
+            },
+        )
+        self.assertTrue(_should_require_mcp_tool_call(messages, web_catalog))
+
+    def test_non_explicit_requests_keep_automatic_tool_selection(self):
+        import asyncio
+        from app import stream_chat_events_with_mcp_tools
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+        captured = []
+
+        class CapturingAdapter:
+            api_mode = "openai_compatible"
+
+            async def stream_chat(self, payload):
+                captured.append(payload)
+                yield RuntimeEvent("finished", {})
+
+        async def collect():
+            async for _event in stream_chat_events_with_mcp_tools(
+                CapturingAdapter(),
+                {"messages": [{"role": "user", "content": "Explain what MCP is."}]},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                pass
+
+        asyncio.run(collect())
+        self.assertEqual(captured[0]["tool_choice"], "auto")
+
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))
 

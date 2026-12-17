@@ -129,5 +129,24 @@ class MCPToolPolicyTests(unittest.TestCase):
             )
         )
 
+    def test_individual_disable_switch_overrides_every_global_approval_mode(self):
+        for mode in ("per_tool", "allow_all", "ask_each_call"):
+            server = dict(
+                self.server,
+                approval_mode=mode,
+                disabled_tools=["read_file"],
+                allowed_tools=["read_file"],
+            )
+            with self.subTest(mode=mode), self.assertRaisesRegex(
+                MCPToolPolicyError, "disabled by MCP policy"
+            ):
+                MCPToolPolicy.authorize_tool_call(
+                    server,
+                    "read_file",
+                    self.tools,
+                    approved_for_call=True,
+                    for_discovery=True,
+                )
+
 if __name__ == "__main__":
     unittest.main()

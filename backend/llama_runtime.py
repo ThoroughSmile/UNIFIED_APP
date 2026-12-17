@@ -684,37 +684,83 @@ class LlamaCppRuntimeManager:
                 temporary.unlink(missing_ok=True)
             raise LlamaRuntimeError(f"Could not download the model: {error}") from error
 
-    def list_models(self) -> list[dict[str, Any]]:
-        models = []
-        active = self._model_id if self._is_process_running() else None
+    def _iter_model_files(self):
+        """Yield safe GGUF files with stable, route-safe IDs, including nested models."""
+        root = self.models_directory.resolve()
         try:
-            entries = list(self.models_directory.iterdir())
+            paths = sorted(
+                root.rglob("*"),
+                key=lambda item: item.relative_to(root).as_posix().casefold(),
+            )
         except OSError:
-            return []
-        for path in sorted(entries, key=lambda item: item.name.casefold()):
+            return
+        top_level_ids = {
+            path.name.casefold()
+            for path in paths
+            if path.parent == root and path.suffix.casefold() == ".gguf"
+        }
+        used_ids: set[str] = set()
+        for path in paths:
             try:
                 if path.is_symlink() or not path.is_file() or path.suffix.casefold() != ".gguf":
                     continue
-                models.append(self._model_entry(path, loaded=(path.name == active)))
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                relative = resolved.relative_to(root)
+                if len(relative.parts) == 1:
+                    model_id = path.name
+                else:
+                    digest = hashlib.sha256(relative.as_posix().casefold().encode("utf-8")).hexdigest()[:20]
+                    model_id = f"nested-{digest}.gguf"
+                    suffix = 2
+                    while model_id.casefold() in used_ids or model_id.casefold() in top_level_ids:
+                        model_id = f"nested-{digest}-{suffix}.gguf"
+                        suffix += 1
+                used_ids.add(model_id.casefold())
+                yield resolved, model_id
+            except OSError:
+                continue
+
+    def list_models(self) -> list[dict[str, Any]]:
+        models = []
+        active = self._model_id if self._is_process_running() else None
+        root = self.models_directory.resolve()
+        for path, model_id in self._iter_model_files():
+            try:
+                relative_label = path.relative_to(root).with_suffix("").as_posix().replace("/", " / ")
+                models.append(self._model_entry(
+                    path,
+                    loaded=(model_id == active),
+                    model_id=model_id,
+                    display_name=relative_label,
+                ))
             except OSError:
                 continue
         return models
 
     @staticmethod
-    def _model_entry(path: Path, *, loaded: bool = False) -> dict[str, Any]:
+    def _model_entry(
+        path: Path,
+        *,
+        loaded: bool = False,
+        model_id: str | None = None,
+        display_name: str | None = None,
+    ) -> dict[str, Any]:
         match = re.search(r"(Q[0-9]+(?:_[A-Z0-9]+)+)", path.stem, re.IGNORECASE)
         quantization = match.group(1).upper() if match else None
+        identifier = model_id or path.name
         return {
-            "id": path.name,
-            "key": path.name,
-            "name": path.stem,
+            "id": identifier,
+            "key": identifier,
+            "name": display_name or path.stem,
             "publisher": "Local model",
             "type": "llm",
             "size_bytes": path.stat().st_size,
             "quantization": quantization,
             "is_loaded": loaded,
             "loaded_instances": (
-                [{"id": path.name, "config": {}}] if loaded else []
+                [{"id": identifier, "config": {}}] if loaded else []
             ),
             "capabilities": {},
             "capabilities_reported": False,
@@ -726,10 +772,10 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError("The selected model ID is invalid.")
         if not model_id.casefold().endswith(".gguf"):
             raise LlamaRuntimeError("The selected model is not a GGUF file.")
-        path = (self.models_directory / model_id).resolve()
-        if not path.is_relative_to(self.models_directory.resolve()) or not path.is_file() or path.is_symlink():
-            raise LlamaRuntimeError("The selected model is not present in Workspace storage.")
-        return path
+        for path, candidate_id in self._iter_model_files():
+            if candidate_id == model_id:
+                return path
+        raise LlamaRuntimeError("The selected model is not present in Workspace storage.")
 
     def remove_model(self, model_id: str) -> None:
         with self._lock:

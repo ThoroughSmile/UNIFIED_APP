@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import stat
@@ -1254,7 +1255,84 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 3
+MCP_CHAT_SYSTEM_INSTRUCTION = (
+    "Connected MCP tools are available to you through the function definitions in this request. "
+    "When the user explicitly asks you to use MCP, search the web, or read/find a file, you must "
+    "call the most relevant supplied tool before answering. Do not claim that MCP, internet, or "
+    "filesystem access is unavailable while a relevant tool is listed. Never pretend a tool was "
+    "called and never invent its result. If a tool call fails or no relevant tool is supplied, "
+    "explain that limitation accurately."
+)
 
+
+def _should_require_mcp_tool_call(
+    messages: list[dict[str, Any]],
+    catalog: MCPToolCatalog,
+) -> bool:
+    """Require a call only when an explicitly requested capability is actually offered."""
+    latest_user = next(
+        (
+            str(message.get("content") or "")
+            for message in reversed(messages)
+            if isinstance(message, dict) and message.get("role") == "user"
+        ),
+        "",
+    )
+    text = latest_user.casefold()
+    if re.search(
+        r"\b(?:do not|don't|never|without|avoid)\b.{0,50}\b(?:mcp|tools?|web|internet)\b",
+        text,
+    ):
+        return False
+
+    explicit_request = re.search(
+        r"\b(?:use|using|via|through|with)\s+(?:(?:your|the)\s+)?mcp\b"
+        r"|\bmcp\b.{0,80}\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b",
+        text,
+    ) or re.search(
+        r"\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch|locate|get)\b"
+        r".{0,80}\b(?:file|document|folder|path|online|internet|youtube|web)\b",
+        text,
+    )
+    if not explicit_request:
+        return False
+
+    is_web_request = bool(re.search(
+        r"\b(?:web|internet|online|youtube|video|url|link|website|browser|google|bing)\b",
+        text,
+    ))
+    is_file_request = bool(re.search(
+        r"\b(?:file|document|folder|directory|path|filename|read)\b",
+        text,
+    ))
+
+    if is_web_request:
+        relevant_terms = (
+            "web", "browser", "internet", "online", "youtube", "video",
+            "url", "link", "website", "google", "bing", "search engine",
+        )
+    elif is_file_request:
+        relevant_terms = (
+            "file", "document", "folder", "directory", "path",
+            "read", "workspace", "filesystem", "file system",
+        )
+    else:
+        relevant_terms = ("search", "lookup", "fetch", "find", "retrieve", "get")
+
+    descriptions = {
+        item.get("function", {}).get("name"): str(item.get("function", {}).get("description") or "")
+        for item in catalog.definitions
+        if isinstance(item, dict) and isinstance(item.get("function"), dict)
+    }
+    for alias, target in catalog.targets.items():
+        descriptor = " ".join((
+            target.tool_name,
+            target.server_name,
+            descriptions.get(alias, ""),
+        )).casefold()
+        if any(term in descriptor for term in relevant_terms):
+            return True
+    return False
 
 async def stream_chat_events_with_mcp_tools(
     runtime_adapter: Any,
@@ -1277,6 +1355,19 @@ async def stream_chat_events_with_mcp_tools(
         return
 
     messages = [dict(message) for message in body.get("messages", [])]
+    system_message = next(
+        (message for message in messages if message.get("role") == "system"),
+        None,
+    )
+    if system_message is None:
+        messages.insert(0, {"role": "system", "content": MCP_CHAT_SYSTEM_INSTRUCTION})
+    else:
+        existing_instruction = str(system_message.get("content") or "").strip()
+        system_message["content"] = (
+            existing_instruction + "\n\n" + MCP_CHAT_SYSTEM_INSTRUCTION
+            if existing_instruction else MCP_CHAT_SYSTEM_INSTRUCTION
+        )
+    require_tool_call = _should_require_mcp_tool_call(messages, catalog)
     executed_calls = 0
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
@@ -1284,7 +1375,9 @@ async def stream_chat_events_with_mcp_tools(
         request_body["messages"] = messages
         if tool_round < MAX_MCP_TOOL_ROUNDS:
             request_body["tools"] = catalog.definitions
-            request_body["tool_choice"] = "auto"
+            request_body["tool_choice"] = (
+                "required" if require_tool_call and tool_round == 0 else "auto"
+            )
         else:
             request_body.pop("tools", None)
             request_body.pop("tool_choice", None)
@@ -1546,6 +1639,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=503, detail="No model is loaded. Open Settings and load a model before chatting.")
 
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
+    mcp_tool_catalog_error = None
     if (
         mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
@@ -1554,9 +1648,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             mcp_tool_catalog = await asyncio.to_thread(
                 mcp_tool_orchestrator.build_catalog
             )
-        except MCPToolOrchestrationError:
+        except MCPToolOrchestrationError as error:
             # Chat remains available when MCP configuration is unavailable;
-            # in that case no MCP functions are sent to the model.
+            # report the reason in response metrics because no functions are sent.
+            mcp_tool_catalog_error = str(error)[:500]
             mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
 
     effective_api_mode = "openai_compatible"
@@ -1775,6 +1870,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
             "integrations_available": integrations_available,
+            "mcp_tools_available": len(mcp_tool_catalog.definitions),
+            "mcp_catalog_error": mcp_tool_catalog_error,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
             **resource_metrics,
@@ -1915,6 +2012,21 @@ def create_memory_file(payload: dict) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.post("/api/memory/files/delete")
+def delete_memory_file(payload: dict) -> dict:
+    server = _mcp_server_record(str(payload.get("server_id", "")))
+    try:
+        result = run_memory(
+            server,
+            "delete_file",
+            {"fileName": payload.get("fileName")},
+            credential_env=server.get("env", {}),
+        )
+        return {"result": result}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/memory/memories")
 def save_memory(payload: dict) -> dict:
     server = _mcp_server_record(str(payload.get("server_id", "")))
@@ -2027,7 +2139,7 @@ def set_mcp_tool_permission(
     tool_name: str,
     payload: MCPToolPermissionRequest,
 ) -> dict:
-    """Persist or revoke explicit user approval for one currently discovered tool."""
+    """Enable or disable one discovered tool independently of global approval mode."""
     try:
         cached_discovery = None
         if mcp_connection_registry.config_service is mcp_discovery_service.config_service:
@@ -2048,12 +2160,20 @@ def set_mcp_tool_permission(
         if current is None:
             raise HTTPException(status_code=404, detail="MCP server not found.")
         allowed = list(current.get("allowed_tools", []))
-        if payload.enabled and tool_name not in allowed:
-            allowed.append(tool_name)
-        elif not payload.enabled:
+        disabled = list(current.get("disabled_tools", []))
+        if payload.enabled:
+            if tool_name not in allowed:
+                allowed.append(tool_name)
+            disabled = [name for name in disabled if name != tool_name]
+        else:
             allowed = [name for name in allowed if name != tool_name]
+            if tool_name not in disabled:
+                disabled.append(tool_name)
 
-        updated = mcp_config_service.update_server(server_id, {"allowed_tools": allowed})
+        updated = mcp_config_service.update_server(
+            server_id,
+            {"allowed_tools": allowed, "disabled_tools": disabled},
+        )
         connection = None
         if mcp_connection_registry.config_service is mcp_config_service:
             connection = mcp_connection_registry.disconnect(server_id).as_dict()
