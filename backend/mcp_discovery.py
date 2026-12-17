@@ -247,10 +247,12 @@ class MCPDiscoveryService:
         server = self._load_server(server_id)
         if server.get("transport") != "http":
             raise MCPDiscoveryError("This invocation path supports remote HTTP MCP servers only.")
+        call_options = {"cancel_event": cancel_event}
+        if approved_for_call:
+            call_options["approved_for_call"] = True
         return self.http_probe.call_tool(
             server_id,
             tool_name,
             arguments,
-            cancel_event=cancel_event,
-            approved_for_call=approved_for_call,
+            **call_options,
         )
