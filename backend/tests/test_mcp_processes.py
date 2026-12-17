@@ -2,15 +2,95 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from mcp_processes import MCPProcessError, MCPProcessSupervisor, build_process_args
+from mcp_processes import (
+    MCPProcessError,
+    MCPProcessSupervisor,
+    _ensure_node_dependencies,
+    build_process_args,
+)
 
 
 class MCPProcessSupervisorTests(unittest.TestCase):
+    def _node_project(self, *, lockfile=True, node_modules=False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "package.json").write_text(
+            '{"name":"fixture-mcp","dependencies":{"example":"1.0.0"}}',
+            encoding="utf-8",
+        )
+        if lockfile:
+            (root / "package-lock.json").write_text("{}", encoding="utf-8")
+        if node_modules:
+            (root / "node_modules").mkdir()
+        return root
+
+    def test_node_dependencies_use_npm_ci_when_lockfile_exists(self):
+        root = self._node_project(lockfile=True)
+        completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with (
+            patch("mcp_processes.shutil.which", return_value="npm"),
+            patch("mcp_processes.subprocess.run", return_value=completed) as run,
+        ):
+            _ensure_node_dependencies("node", str(root))
+
+        args = run.call_args.args[0]
+        command = args if isinstance(args, str) else " ".join(args)
+        self.assertIn("ci", command)
+        self.assertNotIn("install", command)
+        self.assertEqual(run.call_args.kwargs["cwd"], str(root))
+        self.assertEqual(run.call_args.kwargs["timeout"], 300)
+
+    def test_node_dependencies_use_npm_install_without_lockfile(self):
+        root = self._node_project(lockfile=False)
+        completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with (
+            patch("mcp_processes.shutil.which", return_value="npm"),
+            patch("mcp_processes.subprocess.run", return_value=completed) as run,
+        ):
+            _ensure_node_dependencies("node.exe", str(root))
+
+        args = run.call_args.args[0]
+        command = args if isinstance(args, str) else " ".join(args)
+        self.assertIn("install", command)
+        self.assertNotIn(" ci ", f" {command} ")
+
+    def test_node_dependencies_are_skipped_when_modules_exist(self):
+        root = self._node_project(node_modules=True)
+        with patch("mcp_processes.subprocess.run") as run:
+            _ensure_node_dependencies("node", str(root))
+        run.assert_not_called()
+
+    def test_non_node_servers_do_not_trigger_npm_install(self):
+        root = self._node_project()
+        with patch("mcp_processes.subprocess.run") as run:
+            _ensure_node_dependencies(sys.executable, str(root))
+        run.assert_not_called()
+
+    def test_node_dependency_install_failure_is_reported(self):
+        root = self._node_project()
+        failed = SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="npm error missing package",
+        )
+        with (
+            patch("mcp_processes.shutil.which", return_value="npm"),
+            patch("mcp_processes.subprocess.run", return_value=failed),
+        ):
+            with self.assertRaisesRegex(
+                MCPProcessError,
+                "Automatic Node.js dependency setup failed.*npm error missing package",
+            ):
+                _ensure_node_dependencies("node", str(root))
+
     def _server(self, script, **overrides):
         record = {
             "id": "local-test",
