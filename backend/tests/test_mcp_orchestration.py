@@ -191,12 +191,42 @@ class MCPToolOrchestratorTests(unittest.TestCase):
     def test_explicit_file_read_requests_are_recognized_and_tool_opt_out_is_respected(self):
         from app import _should_require_mcp_tool_call
 
+        file_catalog = self.orchestrator.build_catalog()
         self.assertTrue(_should_require_mcp_tool_call([
             {"role": "user", "content": "Can you find the bot.py.txt file?"}
-        ]))
+        ], file_catalog))
         self.assertFalse(_should_require_mcp_tool_call([
             {"role": "user", "content": "Do not use MCP; answer from the conversation only."}
-        ]))
+        ], file_catalog))
+
+    def test_web_request_does_not_force_an_unrelated_local_file_tool(self):
+        from app import _should_require_mcp_tool_call
+        from mcp_orchestration import MCPToolCatalog
+
+        file_catalog = self.orchestrator.build_catalog()
+        messages = [{
+            "role": "user",
+            "content": "Use your MCP to pull me the YouTube link for Rick Astley.",
+        }]
+        self.assertFalse(_should_require_mcp_tool_call(messages, file_catalog))
+
+        web_catalog = MCPToolCatalog(
+            definitions=[{
+                "type": "function",
+                "function": {
+                    "name": "mcp_web_search",
+                    "description": "Search the web for URLs and public information.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }],
+            targets={
+                "mcp_web_search": SimpleNamespace(
+                    tool_name="web_search",
+                    server_name="Browser MCP",
+                ),
+            },
+        )
+        self.assertTrue(_should_require_mcp_tool_call(messages, web_catalog))
 
     def test_non_explicit_requests_keep_automatic_tool_selection(self):
         import asyncio
