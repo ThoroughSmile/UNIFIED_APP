@@ -99,5 +99,43 @@ class UnifiedMCPBridgeTests(unittest.TestCase):
         self.assertEqual(result, {"deleted": True, "fileName": "Custom.sqlite"})
 
 
+    def test_memory_file_deletion_fallback_supports_older_store_exports(self):
+        memory_dir = self.project / "MemoryFiles"
+        memory_dir.mkdir()
+        target = memory_dir / "Custom.sqlite"
+        target.write_text("database fixture", encoding="utf-8")
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(str(target) + suffix).write_text("sidecar fixture", encoding="utf-8")
+        (self.project / "memory-store.mjs").write_text(
+            """
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), 'MemoryFiles');
+let activeMemoryFile = 'Custom.sqlite';
+export const DEFAULT_MEMORY_FILES = [
+  { fileName: 'Save File 1.sqlite' },
+  { fileName: 'Save File 2.sqlite' },
+  { fileName: 'Save File 3.sqlite' },
+];
+export function validateMemoryFileName(name) {
+  if (typeof name !== 'string' || !/^[A-Za-z0-9 ._-]+\\.sqlite$/i.test(name)) throw new Error('Invalid file name');
+  return name;
+}
+export function resolveMemoryFile(name) { return path.join(root, validateMemoryFileName(name)); }
+export function openMemoryDatabase(filePath) { return { close() {} }; }
+export function readSettings() { return { activeMemoryFile }; }
+export function writeSettings(settings) { activeMemoryFile = settings.activeMemoryFile; return settings; }
+""",
+            encoding="utf-8",
+        )
+        from unified_mcp_tools import run_memory
+        result = run_memory(self.server, "delete_file", {"fileName": "Custom.sqlite"})
+        self.assertTrue(result["deleted"])
+        self.assertEqual(result["activeMemoryFile"], "Save File 1.sqlite")
+        self.assertFalse(target.exists())
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.assertFalse(Path(str(target) + suffix).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
