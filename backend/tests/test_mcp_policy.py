@@ -129,5 +129,30 @@ class MCPToolPolicyTests(unittest.TestCase):
             )
         )
 
+    def test_off_tool_stays_in_management_inventory_but_is_not_authorized(self):
+        server = dict(self.server, tool_approvals={"read_file": "off"})
+        visible = MCPToolPolicy.filter_discoverable_tools(server, self.tools)
+        self.assertIn("read_file", [item["name"] for item in visible])
+        with self.assertRaisesRegex(MCPToolPolicyError, "not been explicitly approved"):
+            MCPToolPolicy.authorize_tool_call(server, "read_file", self.tools)
+
+    def test_per_tool_approval_map_overrides_legacy_server_defaults(self):
+        server = {
+            "enabled": True,
+            "approval_mode": "allow_all",
+            "tool_approvals": {"read_file": "off", "delete_file": "ask", "search_files": "allow"},
+        }
+        self.assertEqual(MCPToolPolicy.get_tool_approval(server, "read_file"), "off")
+        self.assertEqual(MCPToolPolicy.get_tool_approval(server, "delete_file"), "ask")
+        self.assertEqual(MCPToolPolicy.get_tool_approval(server, "search_files"), "allow")
+        with self.assertRaisesRegex(MCPToolPolicyError, "not been explicitly approved"):
+            MCPToolPolicy.authorize_tool_call(server, "read_file", self.tools)
+        with self.assertRaisesRegex(MCPToolPolicyError, "requires approval"):
+            MCPToolPolicy.authorize_tool_call(server, "delete_file", self.tools)
+        self.assertTrue(MCPToolPolicy.authorize_tool_call(
+            server, "delete_file", self.tools, approved_for_call=True
+        ))
+        self.assertTrue(MCPToolPolicy.authorize_tool_call(server, "search_files", self.tools))
+
 if __name__ == "__main__":
     unittest.main()
