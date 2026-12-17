@@ -244,7 +244,7 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
             }
         }
         log_desktop("[backend] process event stream ended.");
-        exited.store(true, Ordering::Release);
+        monitor_exited.store(true, Ordering::Release);
     });
 
     log_desktop("Backend process started; checking health.");
