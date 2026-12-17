@@ -1896,16 +1896,40 @@ def list_mcp_servers() -> dict:
         raise HTTPException(status_code=500, detail=str(error)) from error
 
 
+def _was_mcp_connection_active(server_id: str) -> bool:
+    if mcp_connection_registry.config_service is not mcp_config_service:
+        return False
+    return mcp_connection_registry.status(server_id).connected
+
+
+def _refresh_mcp_connection_after_update(
+    server_id: str,
+    was_connected: bool,
+    updated: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Keep a previously active local stdio server active after config changes."""
+    if mcp_connection_registry.config_service is not mcp_config_service:
+        return None
+    if was_connected and updated.get("enabled") is True and updated.get("transport") == "stdio":
+        return mcp_connection_registry.connect(server_id).as_dict()
+    return mcp_connection_registry.status(server_id).as_dict()
+
+
 @app.post("/api/mcp/servers/{server_id}/approval-mode")
 def set_mcp_approval_mode(server_id: str, payload: MCPApprovalModeRequest) -> dict:
     try:
+        was_connected = _was_mcp_connection_active(server_id)
         updated = mcp_config_service.update_server(server_id, {"approval_mode": payload.approval_mode})
-        connection = None
-        if mcp_connection_registry.config_service is mcp_config_service:
-            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        connection = _refresh_mcp_connection_after_update(server_id, was_connected, updated)
         return {"server": updated, "connection": connection}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except CredentialStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPStdioProbeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
     except MCPConfigError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -2054,10 +2078,11 @@ def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
 def update_mcp_server(server_id: str, payload: dict) -> dict:
     """Update an MCP definition while retaining secret fields omitted from the patch."""
     try:
+        was_connected = _was_mcp_connection_active(server_id)
         updated = mcp_config_service.update_server(server_id, payload)
-        connection_payload = None
-        if mcp_connection_registry.config_service is mcp_config_service:
-            connection_payload = mcp_connection_registry.disconnect(server_id).as_dict()
+        connection_payload = _refresh_mcp_connection_after_update(
+            server_id, was_connected, updated
+        )
         return {"server": updated, "connection": connection_payload}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -2065,6 +2090,10 @@ def update_mcp_server(server_id: str, payload: dict) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except CredentialStoreError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except MCPStdioProbeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
     except MCPConfigError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -2124,10 +2153,9 @@ def set_mcp_tool_permission(
         elif not payload.enabled:
             allowed = [name for name in allowed if name != tool_name]
 
+        was_connected = _was_mcp_connection_active(server_id)
         updated = mcp_config_service.update_server(server_id, {"allowed_tools": allowed})
-        connection = None
-        if mcp_connection_registry.config_service is mcp_config_service:
-            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        connection = _refresh_mcp_connection_after_update(server_id, was_connected, updated)
         return {
             "server": updated,
             "tool": tool_name,
@@ -2144,6 +2172,8 @@ def set_mcp_tool_permission(
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (MCPConfigConflictError, MCPConfigError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
     except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
@@ -2176,14 +2206,13 @@ def set_mcp_tool_approval(
         approvals[tool_name] = payload.approval
         allowed = [name for name in current.get("allowed_tools", []) if name != tool_name]
         disabled = [name for name in current.get("disabled_tools", []) if name != tool_name]
+        was_connected = _was_mcp_connection_active(server_id)
         updated = mcp_config_service.update_server(server_id, {
             "tool_approvals": approvals,
             "allowed_tools": allowed,
             "disabled_tools": disabled,
         })
-        connection = None
-        if mcp_connection_registry.config_service is mcp_config_service:
-            connection = mcp_connection_registry.disconnect(server_id).as_dict()
+        connection = _refresh_mcp_connection_after_update(server_id, was_connected, updated)
         return {"server": updated, "tool": tool_name, "approval": payload.approval, "connection": connection}
     except HTTPException:
         raise
@@ -2195,6 +2224,8 @@ def set_mcp_tool_approval(
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (MCPConfigConflictError, MCPConfigError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except MCPConnectionRegistryError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
     except (MCPStdioProbeError, MCPHTTPProbeError, MCPDiscoveryError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
