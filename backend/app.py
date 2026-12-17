@@ -1802,11 +1802,13 @@ def list_mcp_servers() -> dict:
                     raw["env"] = credentials.get("env", {})
                 except (CredentialStoreError, KeyError):
                     raw["env"] = {}
-                visible["memory_supported"] = memory_available(raw)
                 try:
-                    visible["workspace_controls"] = workspace_controls(raw)
+                    controls = workspace_controls(raw)
                 except (OSError, ValueError, json.JSONDecodeError):
-                    visible["workspace_controls"] = None
+                    controls = None
+                if memory_available(raw) or controls is not None:
+                    visible["memory_supported"] = memory_available(raw)
+                    visible["workspace_controls"] = controls
             else:
                 visible["memory_supported"] = False
                 visible["workspace_controls"] = None
@@ -2074,13 +2076,18 @@ def call_mcp_tool(
         if server.get("enabled") is not True:
             raise HTTPException(status_code=409, detail="This MCP server is disabled.")
 
+        call_options = (
+            {"approved_for_call": True}
+            if server.get("approval_mode", "per_tool") == "ask_each_call"
+            else {}
+        )
         if server.get("transport") == "http":
             return mcp_discovery_service.call_tool(
-                server_id, tool_name, payload.arguments, approved_for_call=True
+                server_id, tool_name, payload.arguments, **call_options
             )
 
         return mcp_connection_registry.call_tool(
-            server_id, tool_name, payload.arguments, approved_for_call=True
+            server_id, tool_name, payload.arguments, **call_options
         )
     except HTTPException:
         raise
