@@ -1491,6 +1491,7 @@ class MCPHTTPProbe:
                 filtered_tools,
                 page_count,
                 cancel_event=cancel_event,
+                approved_for_call=approved_for_call,
             )
         finally:
             connection.close()
