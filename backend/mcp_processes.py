@@ -50,6 +50,79 @@ def build_process_args(
     return f'"{command_processor}" /d /s /c "{command}"'
 
 
+_NODE_DEPENDENCY_INSTALL_LOCK = threading.Lock()
+_NODE_DEPENDENCY_INSTALL_TIMEOUT_SECONDS = 300
+_NODE_COMMAND_NAMES = {"node", "node.exe", "npm", "npm.cmd", "npm.exe", "npx", "npx.cmd"}
+
+
+def _ensure_node_dependencies(command: str, cwd: str | None) -> None:
+    """Install a selected Node MCP project's dependencies once before launch."""
+    command_name = command.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    if not cwd or command_name not in _NODE_COMMAND_NAMES:
+        return
+
+    project_root = Path(cwd)
+    package_file = project_root / "package.json"
+    if not package_file.is_file():
+        return
+
+    node_modules = project_root / "node_modules"
+    if node_modules.is_dir():
+        return
+
+    # Only the first connector needs to install. Other server starts are not
+    # blocked by this lock while npm is running.
+    with _NODE_DEPENDENCY_INSTALL_LOCK:
+        if node_modules.is_dir():
+            return
+
+        npm = shutil.which("npm") or shutil.which("npm.cmd")
+        if not npm:
+            raise MCPProcessError(
+                "Node.js dependencies are missing. Install Node.js with npm, then reconnect this MCP server."
+            )
+
+        lock_file = project_root / "package-lock.json"
+        shrinkwrap_file = project_root / "npm-shrinkwrap.json"
+        operation = "ci" if lock_file.is_file() or shrinkwrap_file.is_file() else "install"
+        install_args = [npm, operation, "--no-audit", "--no-fund"]
+        try:
+            result = subprocess.run(
+                build_process_args(install_args),
+                cwd=str(project_root),
+                env=os.environ.copy(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_NODE_DEPENDENCY_INSTALL_TIMEOUT_SECONDS,
+                check=False,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise MCPProcessError(
+                "Automatic Node.js dependency setup timed out after "
+                f"{_NODE_DEPENDENCY_INSTALL_TIMEOUT_SECONDS} seconds. Check the MCP project and reconnect."
+            ) from error
+        except (OSError, ValueError) as error:
+            raise MCPProcessError(
+                "Workspace could not run npm to install this MCP server's dependencies."
+            ) from error
+
+        if result.returncode != 0:
+            output = "\n".join(
+                line for line in (result.stderr + "\n" + result.stdout).splitlines()
+                if line.strip()
+            )
+            detail = "\n".join(output.splitlines()[-8:])
+            detail = _redact_diagnostic(detail, set())[-1_200:]
+            suffix = f"\n{detail}" if detail else ""
+            raise MCPProcessError(
+                f"Automatic Node.js dependency setup failed (npm {operation}, "
+                f"exit code {result.returncode}).{suffix}"
+            )
+
+
 def _redact_diagnostic(value: str, secrets: set[str]) -> str:
     result = str(value)
     for secret in sorted((item for item in secrets if item), key=len, reverse=True):
@@ -331,6 +404,7 @@ class MCPProcessSupervisor:
     ) -> ManagedMCPProcess:
         """Start an enabled local stdio server using credentials resolved by the caller."""
         server_id, command, args, secret_env, cwd, secrets = self._prepare_launch(server, credentials)
+        _ensure_node_dependencies(command, cwd)
 
         with self._lock:
             existing = self._processes.get(server_id)
