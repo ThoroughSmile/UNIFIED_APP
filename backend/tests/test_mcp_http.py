@@ -641,6 +641,40 @@ class MCPHTTPProbeTests(unittest.TestCase):
 
         self.assertEqual(calls, [])
 
+    def test_modern_tool_call_accepts_per_call_approval(self):
+        invoked = []
+
+        def handler(request):
+            payload = json.loads(request.content)
+            method = payload.get("method")
+            if method == "tools/list":
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                    },
+                })
+            if method == "tools/call":
+                invoked.append(payload)
+                return httpx.Response(200, json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": "approved"}]},
+                })
+            return httpx.Response(404)
+
+        service, probe, server = self._fixture("https://mcp.example.test/mcp", handler)
+        service.update_server(server["id"], {"approval_mode": "ask_each_call"})
+        with patch("mcp_http.socket.getaddrinfo", return_value=resolve_to("93.184.216.34")):
+            result = probe.call_tool(
+                server["id"], "lookup", {}, approved_for_call=True
+            )
+
+        self.assertEqual(len(invoked), 1)
+        self.assertEqual(result["result"]["content"][0]["text"], "approved")
+
     def test_legacy_tool_call_uses_and_deletes_request_scoped_session(self):
         observed_methods = []
         observed_call_headers = []
