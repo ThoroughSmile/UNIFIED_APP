@@ -86,7 +86,7 @@ class UnifiedMCPBridgeTests(unittest.TestCase):
 
     def test_memory_is_available_only_when_store_file_exists(self):
         self.assertFalse(memory_available(self.server))
-        (self.project / "memory-store.mjs").write_text("// memory store\n", encoding="utf-8"))
+        (self.project / "memory-store.mjs").write_text("// memory store\n", encoding="utf-8")
         self.assertTrue(memory_available(self.server))
 
 
