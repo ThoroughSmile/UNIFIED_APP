@@ -7,6 +7,10 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    watch: {
+      // Tauri writes locked Rust build artifacts here; Vite must not watch them.
+      ignored: ["**/src-tauri/**"],
+    },
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8000",
