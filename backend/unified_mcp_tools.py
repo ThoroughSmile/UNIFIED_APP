@@ -34,6 +34,7 @@ async function main() {
     case 'memories': result = { fileName: payload.fileName, memories: store.listMemories(payload.fileName) }; break;
     case 'active': result = store.setActiveMemoryFile(payload.fileName); break;
     case 'create_file': result = store.createMemoryFile(payload.label); break;
+    case 'delete_file': result = store.deleteMemoryFile(payload.fileName); break;
     case 'save': result = store.saveMemory(payload); break;
     case 'delete': result = store.deleteMemory(payload.fileName, payload.id); break;
     case 'copy': result = store.copyMemories(payload.sourceFileName, payload.targetFileName, payload.ids); break;
