@@ -1324,7 +1324,7 @@ async def stream_chat_events_with_mcp_tools(
     else:
         existing_instruction = str(system_message.get("content") or "").strip()
         system_message["content"] = (
-            existing_instruction + "\\n\\n" + MCP_CHAT_SYSTEM_INSTRUCTION
+            existing_instruction + "\n\n" + MCP_CHAT_SYSTEM_INSTRUCTION
             if existing_instruction else MCP_CHAT_SYSTEM_INSTRUCTION
         )
     require_tool_call = _should_require_mcp_tool_call(messages)
