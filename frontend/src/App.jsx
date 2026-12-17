@@ -1163,7 +1163,7 @@ export default function App() {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      function processBlock(block) {
+      async function processBlock(block) {
         const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
@@ -1179,6 +1179,16 @@ export default function App() {
           if (existing >= 0) toolCalls = toolCalls.map((item, index) => index === existing ? call : item);
           else toolCalls = [...toolCalls, call];
           updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
+        } else if (event.type === "tool_approval_required") {
+          const callArguments = JSON.stringify(event.arguments || {}, null, 2);
+          const approved = window.confirm(
+            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
+              + callArguments.slice(0, 1800),
+          );
+          await apiJson("/api/chat/tool-approval", {
+            method: "POST",
+            body: JSON.stringify({ approval_id: event.approval_id, approved }),
+          });
         } else if (event.type === "metrics") {
           metrics = { ...event.metrics, tool_calls: toolCalls };
           updateChatMessage(assistantMessage.id, { metrics });
@@ -1191,10 +1201,10 @@ export default function App() {
         buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
         const blocks = buffer.split(/\r?\n\r?\n/);
         buffer = blocks.pop() || "";
-        blocks.forEach(processBlock);
+        for (const block of blocks) await processBlock(block);
         if (done) break;
       }
-      if (buffer.trim()) processBlock(buffer);
+      if (buffer.trim()) await processBlock(buffer);
     } catch (error) {
       if (toolCalls.length) {
         toolCalls = toolCalls.map((call) => call.status === "running"
