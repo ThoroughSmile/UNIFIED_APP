@@ -52,6 +52,27 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         with self.assertRaisesRegex(LlamaRuntimeError, "Hugging Face"):
             normalize_huggingface_model_url("https://example.com/model.gguf")
 
+    def test_model_directory_selection_persists_and_lists_existing_gguf_files(self):
+        selected = Path(self.temp.name) / "lmstudio-models"
+        selected.mkdir()
+        (selected / "existing-Q4_K_M.gguf").write_bytes(b"GGUF" + (b"\\x00" * 128))
+
+        result = self.manager.set_models_directory(selected)
+
+        self.assertEqual(Path(result["models_directory"]), selected.resolve())
+        self.assertGreaterEqual(result["free_bytes"], 0)
+        self.assertEqual(
+            [model["id"] for model in self.manager.list_models()],
+            ["existing-Q4_K_M.gguf"],
+        )
+
+        restored = LlamaCppRuntimeManager(self.temp.name)
+        self.assertEqual(restored.models_directory, selected.resolve())
+        self.assertEqual(
+            [model["id"] for model in restored.list_models()],
+            ["existing-Q4_K_M.gguf"],
+        )
+
     def test_download_model_stores_valid_gguf(self):
         payload = b"GGUF" + (b"\\x00" * 128)
 
