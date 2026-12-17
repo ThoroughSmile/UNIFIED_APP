@@ -1156,6 +1156,19 @@ class MCPConnectionApiTests(unittest.TestCase):
         self.assertEqual(self.registry.disconnected, [server["id"]])
         self.assertFalse(self.registry.status(server["id"]).connected)
 
+    def test_server_update_does_not_start_an_inactive_session(self):
+        server = self._create_server()
+
+        updated = self.client.patch(
+            f"/api/mcp/servers/{server['id']}",
+            json={"name": "Updated inactive fixture"},
+        )
+
+        self.assertEqual(updated.status_code, 200)
+        self.assertFalse(updated.json()["connection"]["connected"])
+        self.assertEqual(self.registry.connected, [])
+        self.assertEqual(self.registry.disconnected, [])
+
 
 
 class MCPChatOrchestrationTests(unittest.TestCase):
