@@ -88,12 +88,24 @@ class _StdoutReader:
         self.events: queue.Queue[dict[str, Any] | _ReaderFailure | None] = queue.Queue(maxsize=8)
         self._expected_id: int | None = None
         self._expected_lock = threading.Lock()
+        # The 8 MiB cap protects the initial handshake/tools-list exchange.
+        # This reader is retained for the lifetime of a connected MCP process,
+        # so counting every later tool result against the same cap would
+        # eventually kill the reader while leaving the child process alive.
+        self._discovery_output_chars = 0
+        self._discovery_output_active = True
+        self._discovery_output_lock = threading.Lock()
         self.thread = threading.Thread(
             target=self._read,
             name=f"mcp-jsonrpc-stdout-{managed_process.server_id[:32]}",
             daemon=True,
         )
         self.thread.start()
+
+    def finish_discovery(self) -> None:
+        """Stop applying the aggregate discovery cap to later tool responses."""
+        with self._discovery_output_lock:
+            self._discovery_output_active = False
 
     def expect(self, request_id: int | None) -> None:
         with self._expected_lock:
@@ -122,7 +134,6 @@ class _StdoutReader:
 
     def _read(self) -> None:
         stream = self.managed_process.process.stdout
-        total_chars = 0
         if stream is None:
             self._emit_failure("The MCP process has no readable stdout stream.")
             return
@@ -139,8 +150,13 @@ class _StdoutReader:
                 if len(line) > MAX_JSONRPC_LINE_CHARS:
                     self._emit_failure("The MCP server sent an oversized JSON-RPC message.")
                     return
-                total_chars += len(line)
-                if total_chars > 8 * 1024 * 1024:
+                with self._discovery_output_lock:
+                    if self._discovery_output_active:
+                        self._discovery_output_chars += len(line)
+                        discovery_limit_exceeded = self._discovery_output_chars > 8 * 1024 * 1024
+                    else:
+                        discovery_limit_exceeded = False
+                if discovery_limit_exceeded:
                     self._emit_failure("The MCP server exceeded the 8 MiB discovery output limit.")
                     return
                 if not line.strip():
@@ -573,6 +589,11 @@ class MCPStdioProbe:
                     request_id_start=request_id_start,
                 )
                 next_request_id = request_id_start + page_count
+
+            # Discovery is complete. This reader remains attached to the
+            # persistent connection, so later tools/call responses must not
+            # consume the one-time discovery output budget.
+            reader.finish_discovery()
 
             try:
                 current_server = self._load_server(server_id)
