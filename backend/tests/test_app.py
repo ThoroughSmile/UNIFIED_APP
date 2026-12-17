@@ -685,6 +685,26 @@ class WorkspaceApiTests(unittest.TestCase):
             discover.assert_called_once_with(selected_folder)
             create.assert_called_once_with(definition)
 
+    def test_model_rename_endpoint_updates_display_name_without_changing_model_id(self):
+        renamed = {
+            "id": "nested/model.gguf",
+            "name": "Friendly model",
+            "path": "nested/model.gguf",
+            "is_renamed": True,
+        }
+        with patch.object(
+            workspace_module.llama_runtime_manager,
+            "rename_model",
+            return_value=renamed,
+        ) as rename:
+            response = self.client.post(
+                "/api/models/rename",
+                json={"model": "nested/model.gguf", "name": "Friendly model"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["model"], renamed)
+        rename.assert_called_once_with("nested/model.gguf", "Friendly model")
+
     def test_model_import_endpoint_adds_gguf_to_workspace_library(self):
         model = {
             "id": "qwen-test.gguf",
