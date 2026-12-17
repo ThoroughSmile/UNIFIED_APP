@@ -1135,7 +1135,9 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                             elif data.get("progress") == 1:
                                 prompt_ended_at = perf_counter()
                         yield make_event({"type": "progress", **data})
-                    elif event.kind == "reasoning_delta":
+                    elif event.kind == "tool_approval_required":
+                    yield make_event({"type": "tool_approval_required", **data})
+                elif event.kind == "reasoning_delta":
                         fragment = data.get("content", "")
                         if isinstance(fragment, str) and fragment:
                             if first_output_at is None:
@@ -1375,6 +1377,50 @@ async def stream_chat_events_with_mcp_tools(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
                 executed_calls += 1
+                approval_mode = "per_tool"
+                try:
+                    config = orchestrator.config_service.repository.load()
+                    configured_servers = config.get("servers", []) if isinstance(config, dict) else []
+                    selected_server = next(
+                        (
+                            item for item in configured_servers
+                            if isinstance(item, dict) and target is not None
+                            and item.get("id") == target.server_id
+                        ),
+                        None,
+                    )
+                    if selected_server is not None:
+                        approval_mode = selected_server.get("approval_mode", "per_tool")
+                except Exception:
+                    selected_server = None
+
+                approved_for_call = False
+                if approval_mode == "ask_each_call":
+                    approval_id = uuid.uuid4().hex
+                    approval_future = asyncio.get_running_loop().create_future()
+                    pending_mcp_approvals[approval_id] = {
+                        "future": approval_future,
+                        "server_id": target.server_id if target is not None else "",
+                        "call_id": call_id,
+                    }
+                    yield RuntimeEvent("tool_approval_required", {
+                        "approval_id": approval_id,
+                        "call_id": call_id,
+                        "tool": display_name,
+                        "server": selected_server.get("name", "MCP server") if selected_server else "MCP server",
+                        "arguments": arguments,
+                    })
+                    try:
+                        approved_for_call = await asyncio.wait_for(approval_future, timeout=120.0)
+                    except asyncio.TimeoutError:
+                        approved_for_call = False
+                    finally:
+                        pending_mcp_approvals.pop(approval_id, None)
+                    if not approved_for_call:
+                        raise MCPToolOrchestrationError(
+                            "The user denied this MCP call or approval timed out; the tool was not executed."
+                        )
+
                 cancel_event = threading.Event()
                 tool_task = asyncio.create_task(
                     asyncio.to_thread(
@@ -1383,6 +1429,7 @@ async def stream_chat_events_with_mcp_tools(
                         function_name,
                         arguments,
                         cancel_event=cancel_event,
+                        approved_for_call=approved_for_call,
                     )
                 )
                 try:
@@ -1520,6 +1567,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 
     async def event_stream():
         request_started = perf_counter()
+        resource_tracking = start_resource_tracking()
         first_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
@@ -1539,6 +1587,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 mcp_tool_catalog,
                 mcp_tool_orchestrator,
             ):
+                sample_resource_tracking(resource_tracking)
                 if isinstance(event, RuntimeStreamError):
                     error_message = event.message
                     yield make_event({"type": "error", "message": error_message})
@@ -1644,10 +1693,25 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             error_message = "Runtime request failed: " + str(error)
             yield make_event({"type": "error", "message": error_message})
 
+        resource_metrics = finish_resource_tracking(resource_tracking)
         finished = perf_counter()
         elapsed = finished - request_started
         completion_tokens = usage.get("completion_tokens") if usage else None
         prompt_tokens = usage.get("prompt_tokens") if usage else None
+        token_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+        if not isinstance(token_details, dict):
+            token_details = {}
+        reasoning_tokens = (
+            usage.get("reasoning_output_tokens")
+            if usage.get("reasoning_output_tokens") is not None
+            else usage.get("reasoning_tokens", token_details.get("reasoning_tokens"))
+        )
+        visible_output_tokens = (
+            max(0, completion_tokens - reasoning_tokens)
+            if isinstance(completion_tokens, (int, float))
+            and isinstance(reasoning_tokens, (int, float))
+            else None
+        )
         tokens_per_second = (
             round(completion_tokens / (finished - first_generated_at), 2)
             if isinstance(completion_tokens, int) and first_generated_at and finished > first_generated_at
@@ -1661,21 +1725,34 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
         generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
 
+        prompt_tokens_per_second = (
+            round(prompt_tokens / (prompt_ms / 1000), 2)
+            if isinstance(prompt_tokens, (int, float)) and prompt_ms is not None and prompt_ms > 0
+            else None
+        )
+        runtime_status = llama_runtime_manager.status()
+        integrations_available = len({
+            target.server_id for target in mcp_tool_catalog.targets.values()
+        })
         metrics = {
             "input_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_output_tokens": completion_tokens,
-            "reasoning_output_tokens": usage.get("reasoning_output_tokens"),
+            "reasoning_output_tokens": reasoning_tokens,
+            "visible_output_tokens": visible_output_tokens,
             "prompt_processing_ms": round(prompt_ms, 1) if prompt_ms is not None else None,
+            "prompt_tokens_per_second": prompt_tokens_per_second,
             "time_to_first_token_ms": time_to_first_ms,
             "generation_duration_ms": generation_ms,
             "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
+            "model_load_time_ms": runtime_status.get("model_load_time_ms"),
             "total_duration_ms": round(elapsed * 1000, 1),
             "runtime_api": effective_api_mode,
-            "integrations_available": len(mcp_tool_catalog.definitions),
+            "integrations_available": integrations_available,
             "tool_calls": tool_calls,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
+            **resource_metrics,
         }
         yield make_event({"type": "metrics", "metrics": metrics})
         yield make_event({"type": "done", "error": error_message})
@@ -1993,9 +2070,13 @@ def call_mcp_tool(
             raise HTTPException(status_code=409, detail="This MCP server is disabled.")
 
         if server.get("transport") == "http":
-            return mcp_discovery_service.call_tool(server_id, tool_name, payload.arguments)
+            return mcp_discovery_service.call_tool(
+                server_id, tool_name, payload.arguments, approved_for_call=True
+            )
 
-        return mcp_connection_registry.call_tool(server_id, tool_name, payload.arguments)
+        return mcp_connection_registry.call_tool(
+            server_id, tool_name, payload.arguments, approved_for_call=True
+        )
     except HTTPException:
         raise
     except MCPToolPolicyError as error:
