@@ -64,7 +64,7 @@ Requirements:
 1. Run `setup.bat` to install or update Python, the desktop sidecar builder, and frontend dependencies.
 2. Ensure Rust 1.94+ is installed and available on PATH.
 3. Run `start.bat`.
-4. On first desktop startup, Workspace builds its local backend sidecar, then opens the Tauri desktop window. Later launches reuse the build unless the source or dependencies change. The Tauri host starts the backend automatically; do not start a second backend separately.
+4. Setup builds the local backend sidecar once. Subsequent runs of `start.bat` open the Tauri desktop window directly. Re-run `setup.bat` after updating the source or its dependencies so the sidecar is rebuilt. The Tauri host starts the backend automatically; do not start a second backend separately.
 
 ## Local data
 
