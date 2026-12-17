@@ -340,6 +340,33 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             self.assertIn(RUNTIME_RELEASE, asset["url"])
 
 
+    def test_model_display_name_is_persisted_resettable_and_scoped_to_folder(self):
+        first_folder = Path(self.temp.name) / "models-one"
+        (first_folder / "qwen").mkdir(parents=True)
+        (first_folder / "qwen" / "model-Q4_K_M.gguf").write_bytes(b"GGUF" + bytes(128))
+        self.manager.set_models_directory(first_folder)
+
+        renamed = self.manager.rename_model("qwen/model-Q4_K_M.gguf", "Fast Qwen")
+        self.assertEqual(renamed["name"], "Fast Qwen")
+        model = self.manager.list_models()[0]
+        self.assertEqual(model["name"], "Fast Qwen")
+        self.assertTrue(model["is_renamed"])
+        self.assertEqual(model["path"], "qwen/model-Q4_K_M.gguf")
+
+        restored = LlamaCppRuntimeManager(self.temp.name)
+        self.assertEqual(restored.list_models()[0]["name"], "Fast Qwen")
+
+        second_folder = Path(self.temp.name) / "models-two"
+        (second_folder / "qwen").mkdir(parents=True)
+        (second_folder / "qwen" / "model-Q4_K_M.gguf").write_bytes(b"GGUF" + bytes(128))
+        restored.set_models_directory(second_folder)
+        self.assertEqual(restored.list_models()[0]["name"], "qwen/model-Q4_K_M")
+
+        restored.rename_model("qwen/model-Q4_K_M.gguf", "")
+        self.assertFalse(restored.list_models()[0]["is_renamed"])
+        self.assertEqual(restored.list_models()[0]["name"], "qwen/model-Q4_K_M")
+
+
 class LlamaRuntimeOwnershipTests(unittest.TestCase):
     def test_status_does_not_claim_an_unrelated_external_runtime(self):
         with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
