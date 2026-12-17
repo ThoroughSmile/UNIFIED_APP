@@ -307,12 +307,17 @@ textarea { line-height: 1.6; resize: vertical; }
 .mcp-connected-note, .mcp-limitation { margin: 9px 0 0; color: #89899a; font-size: 10px; line-height: 1.5; }
 .mcp-tools { margin-top: 14px; border-top: 1px solid #30313b; padding-top: 12px; }
 .mcp-tools-heading { margin-bottom: 5px; color: #888798; font-size: 9px; font-weight: 700; letter-spacing: .12em; }
-.mcp-tool-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 11px 2px; border-top: 1px solid #292a34; }
+.mcp-tool-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 11px 2px; border-top: 1px solid #292a34; }
 .mcp-tool-main { min-width: 0; flex: 1; }
 .mcp-tool-main > strong { color: #e0deea; font-size: 11px; overflow-wrap: anywhere; }
-.mcp-tool-main > p { margin: 4px 0 0; color: #9998a7; font-size: 10px; line-height: 1.5; }
-.mcp-approval { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; color: #aaa9b8; font-size: 10px; white-space: nowrap; cursor: pointer; }
-.mcp-approval input { accent-color: #9a8cff; width: 14px; height: 14px; margin: 0; }
+.mcp-approval-switch { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; color: #aaa9b8; font-size: 10px; white-space: nowrap; cursor: pointer; }
+.mcp-approval-switch input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.mcp-switch-track { position: relative; width: 31px; height: 17px; border: 1px solid #555563; border-radius: 99px; background: #30313b; transition: background .15s, border-color .15s; }
+.mcp-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #a3a2af; transition: transform .15s, background .15s; }
+.mcp-approval-switch input:checked + .mcp-switch-track { border-color: #8b7fda; background: #6b60ae; }
+.mcp-approval-switch input:checked + .mcp-switch-track::after { transform: translateX(14px); background: #fff; }
+.mcp-approval-switch input:focus-visible + .mcp-switch-track { outline: 2px solid #b5aaff; outline-offset: 3px; }
+.mcp-switch-label { min-width: 20px; }
 .mcp-tool-schema { margin-top: 6px; color: #89899a; font-size: 9px; }
 .mcp-tool-schema summary { cursor: pointer; }
 .mcp-tool-schema pre { max-height: 180px; overflow: auto; padding: 8px; border-radius: 5px; background: #13141a; color: #aeadbc; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -487,8 +492,42 @@ textarea { line-height: 1.6; resize: vertical; }
 .model-storage-location strong { color: #dcd9e8; font-size: 11px; }
 .model-storage-location span { color: #aaa8b8; font-size: 10px; overflow-wrap: anywhere; }
 .model-storage-location small { color: #858594; font-size: 9px; }
-.reasoning-budget-control > span { display: flex; align-items: center; gap: 8px; min-height: 30px; }
-.reasoning-budget-control input[type="checkbox"] {
+.info-heading { display: inline-flex; align-items: center; gap: 7px; }
+.info-help { position: relative; display: inline-block; flex: 0 0 auto; font-weight: 400; }
+.info-help > summary {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid #77758d;
+  border-radius: 50%;
+  color: #bcb8d4;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  list-style: none;
+}
+.info-help > summary::-webkit-details-marker { display: none; }
+.info-help > span {
+  position: absolute;
+  z-index: 30;
+  top: 22px;
+  left: 0;
+  width: min(270px, 70vw);
+  padding: 9px 10px;
+  border: 1px solid #484657;
+  border-radius: 7px;
+  background: #20212b;
+  color: #d2d0df;
+  box-shadow: 0 8px 24px #0008;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.reasoning-budget-control { display: grid; gap: 5px; min-width: 0; }
+.reasoning-budget-heading { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+.reasoning-budget-heading > label { display: flex; align-items: center; gap: 8px; min-height: 30px; color: #a9a8b5; font-size: 10px; font-weight: 600; }
+.reasoning-budget-heading input[type="checkbox"] {
   width: 15px;
   height: 15px;
   margin: 0;
@@ -610,6 +649,9 @@ textarea { line-height: 1.6; resize: vertical; }
 }
 .memory-create-file { display: flex; align-items: end; gap: 8px; min-width: 0; }
 .memory-create-file .form-field { flex: 1; min-width: 0; }
+.memory-active-file { display: flex; align-items: end; gap: 8px; min-width: 0; }
+.memory-active-file .form-field { flex: 1; min-width: 0; margin-bottom: 13px; }
+.memory-delete-file { flex: 0 0 auto; margin-bottom: 13px; }
 .memory-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1.25fr) minmax(280px, .85fr);
