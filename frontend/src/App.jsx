@@ -1150,9 +1150,9 @@ export default function App() {
     setMessages((current) => current.map((item) => item.id === id ? { ...item, ...changes } : item));
   }
 
-  async function sendChatMessage(event) {
+  async function sendChatMessage(event, retry = null) {
     event?.preventDefault();
-    const content = chatDraft.trim();
+    const content = (retry?.content ?? chatDraft).trim();
     if (!content || !loadedModels.length || chatSending) return;
     const chatModel = selectedModel && loadedModels.some((item) => item.id === selectedModel)
       ? selectedModel : loadedModels[0].id;
@@ -1160,12 +1160,24 @@ export default function App() {
       ...DEFAULT_MODEL_SETTINGS,
       ...(modelSettingsById[chatModel] || {}),
     };
-    const userMessage = { id: "user-" + Date.now(), role: "user", content };
-    const assistantMessage = { id: "assistant-" + Date.now(), role: "assistant", content: "", reasoning: "", metrics: null, tool_calls: [] };
-    const previousMessages = messages;
+    const previousMessages = retry?.previousMessages ?? messages;
+    const userMessage = retry ? null : { id: "user-" + Date.now(), role: "user", content };
+    const assistantMessage = {
+      id: "assistant-" + Date.now(),
+      role: "assistant",
+      content: "",
+      reasoning: "",
+      metrics: null,
+      tool_calls: [],
+      interrupted: false,
+    };
     shouldAutoScrollChatRef.current = true;
-    setMessages([...previousMessages, userMessage, assistantMessage]);
-    setChatDraft("");
+    setMessages([
+      ...previousMessages,
+      ...(userMessage ? [userMessage] : []),
+      assistantMessage,
+    ]);
+    if (!retry) setChatDraft("");
     setChatSending(true);
     setChatError("");
 
@@ -1176,6 +1188,7 @@ export default function App() {
     let thought = "";
     let metrics = null;
     let toolCalls = [];
+    let streamCompleted = false;
 
     try {
       if (!targetConversationId) {
@@ -1186,18 +1199,24 @@ export default function App() {
         targetConversationId = created.id;
         setActiveConversationId(created.id);
       }
-      await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
-        method: "POST",
-        body: JSON.stringify({ role: "user", content }),
-      });
+      if (userMessage) {
+        await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
+          method: "POST",
+          body: JSON.stringify({ role: "user", content }),
+        });
+      }
 
+      const responseMessages = [
+        ...previousMessages,
+        ...(userMessage ? [userMessage] : []),
+      ];
       const response = await fetch(apiUrl("/api/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: chatModel,
           conversation_id: targetConversationId,
-          messages: [...previousMessages, userMessage].map(({ role, content: text }) => ({ role, content: text })),
+          messages: responseMessages.map(({ role, content: text }) => ({ role, content: text })),
           max_output_tokens: Number(chatSettings.maxOutputTokens),
           thinking_mode: chatSettings.thinkingMode,
           temperature: Number(chatSettings.temperature),
@@ -1209,11 +1228,12 @@ export default function App() {
         signal: controller.signal,
       });
       if (!response.ok) throw new Error(await response.text());
+      if (!response.body) throw new Error("The chat response did not include a readable stream.");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       async function processBlock(block) {
-        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
+        const line = block.split(/\\r?\\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
         if (event.type === "delta") {
@@ -1231,7 +1251,7 @@ export default function App() {
         } else if (event.type === "tool_approval_required") {
           const callArguments = JSON.stringify(event.arguments || {}, null, 2);
           const approved = window.confirm(
-            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
+            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\\n\\n"
               + callArguments.slice(0, 1800),
           );
           await apiJson("/api/chat/tool-approval", {
@@ -1243,27 +1263,40 @@ export default function App() {
           updateChatMessage(assistantMessage.id, { metrics });
         } else if (event.type === "error") {
           throw new Error(event.message || "Model error.");
+        } else if (event.type === "done") {
+          if (event.error) throw new Error(event.error);
+          streamCompleted = true;
         }
       }
       while (true) {
         const { value, done } = await reader.read();
         buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const blocks = buffer.split(/\r?\n\r?\n/);
+        const blocks = buffer.split(/\\r?\\n\\r?\\n/);
         buffer = blocks.pop() || "";
         for (const block of blocks) await processBlock(block);
         if (done) break;
       }
       if (buffer.trim()) await processBlock(buffer);
+      if (!streamCompleted) {
+        throw new Error("The chat stream closed before the server sent its completion event.");
+      }
     } catch (error) {
       if (toolCalls.length) {
         toolCalls = toolCalls.map((call) => call.status === "running"
           ? { ...call, status: "interrupted", reason: call.reason || "The response ended before this tool call returned." }
           : call);
-        updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
       }
+      updateChatMessage(assistantMessage.id, {
+        tool_calls: toolCalls,
+        interrupted: !streamCompleted,
+        metrics: metrics ? { ...metrics, tool_calls: toolCalls, interrupted: !streamCompleted } : {
+          tool_calls: toolCalls,
+          interrupted: !streamCompleted,
+        },
+      });
       if (error.name !== "AbortError") setChatError(error.message);
     } finally {
-      if (targetConversationId && (answer || thought || toolCalls.length)) {
+      if (targetConversationId) {
         try {
           await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
             method: "POST",
@@ -1271,7 +1304,9 @@ export default function App() {
               role: "assistant",
               content: answer || "(No visible response)",
               reasoning: thought,
-              metrics: metrics ? { ...metrics, tool_calls: toolCalls } : { tool_calls: toolCalls },
+              metrics: metrics
+                ? { ...metrics, tool_calls: toolCalls, interrupted: !streamCompleted }
+                : { tool_calls: toolCalls, interrupted: !streamCompleted },
             }),
           });
           await refreshConversations(conversationSearch);
@@ -1283,6 +1318,19 @@ export default function App() {
       setChatSending(false);
       chatInputRef.current?.focus();
     }
+  }
+
+  function retryChatMessage(assistantMessageId) {
+    if (chatSending) return;
+    const assistantIndex = messages.findIndex((item) => item.id === assistantMessageId);
+    if (assistantIndex < 0 || assistantIndex !== messages.length - 1) return;
+    const previousMessages = messages.slice(0, assistantIndex);
+    const lastUserMessage = [...previousMessages].reverse().find((item) => item.role === "user");
+    if (!lastUserMessage?.content) return;
+    void sendChatMessage(null, {
+      content: lastUserMessage.content,
+      previousMessages,
+    });
   }
 
   function newConversation() {
@@ -1674,13 +1722,29 @@ export default function App() {
                 </div>
               ) : (
                 <div className="chat-message-list">
-                  {messages.map((item) => (
+                  {messages.map((item) => {
+                    const canRetry = item.role === "assistant" && (
+                      item.interrupted
+                      || item.metrics?.interrupted
+                      || (item.tool_calls || item.metrics?.tool_calls || []).some((call) => call.status === "interrupted")
+                    );
+                    return (
                     <article className={"message " + item.role} key={item.id}>
                       <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
                       <div className="message-body">
                         <div className="message-heading">
                           <div className="message-author">{item.role === "user" ? "You" : "Assistant"}</div>
-                          <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
+                          <div className="message-actions">
+                            {canRetry && (
+                              <button
+                                className="copy-button retry-button"
+                                type="button"
+                                onClick={() => retryChatMessage(item.id)}
+                                disabled={chatSending}
+                              >Retry</button>
+                            )}
+                            <button className="copy-button" type="button" onClick={() => copyText(item.content)} disabled={!item.content}>Copy</button>
+                          </div>
                         </div>
                         <div className="message-content">{item.content}</div>
                         <ReasoningPanel text={item.reasoning} />
@@ -1688,7 +1752,8 @@ export default function App() {
                         {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
                       </div>
                     </article>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
