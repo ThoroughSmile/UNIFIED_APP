@@ -722,7 +722,7 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError("The model display-name settings file is not a regular file.")
         temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
         try:
-            temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+            temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             if os.name != "nt":
                 temporary.chmod(0o600)
             os.replace(temporary, path)
@@ -746,7 +746,7 @@ class LlamaCppRuntimeManager:
             else:
                 names.pop(model_id, None)
             self._write_model_display_names(names)
-            default_name = str(Path(model_id).with_suffix("")).replace("\\\\", "/")
+            default_name = str(Path(model_id).with_suffix("")).replace("\\", "/")
             return {"id": model_id, "name": name or default_name, "path": model_id, "is_renamed": bool(name)}
 
     def list_models(self) -> list[dict[str, Any]]:
