@@ -239,6 +239,7 @@ class MCPDiscoveryService:
         arguments: dict[str, Any] | None = None,
         *,
         cancel_event: Any | None = None,
+        approved_for_call: bool = False,
     ) -> dict[str, Any]:
         """Invoke an approved remote HTTP tool with cooperative cancellation checks."""
         if cancel_event is not None and cancel_event.is_set():
@@ -251,4 +252,5 @@ class MCPDiscoveryService:
             tool_name,
             arguments,
             cancel_event=cancel_event,
+            approved_for_call=approved_for_call,
         )
