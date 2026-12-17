@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from unified_mcp_tools import (
     memory_available,
+    run_memory,
     save_workspace_controls,
     unified_workspace_location,
     workspace_controls,
@@ -88,6 +90,21 @@ class UnifiedMCPBridgeTests(unittest.TestCase):
         self.assertFalse(memory_available(self.server))
         (self.project / "memory-store.mjs").write_text("// memory store\n", encoding="utf-8")
         self.assertTrue(memory_available(self.server))
+
+    def test_memory_bridge_dispatches_custom_file_deletion(self):
+        if not shutil.which("node"):
+            self.skipTest("Node.js is unavailable.")
+        (self.project / "memory-store.mjs").write_text(
+            "export function deleteMemoryFile(fileName) { "
+            "return { deleted: true, fileName, activeMemoryFile: 'Save File 1.sqlite' }; }\n",
+            encoding="utf-8",
+        )
+        result = run_memory(self.server, "delete_file", {"fileName": "Custom.sqlite"})
+        self.assertEqual(result, {
+            "deleted": True,
+            "fileName": "Custom.sqlite",
+            "activeMemoryFile": "Save File 1.sqlite",
+        })
 
 
 if __name__ == "__main__":
