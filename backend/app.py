@@ -1602,6 +1602,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             prompt_started_at = perf_counter()
                         elif data.get("progress") == 1:
                             prompt_ended_at = perf_counter()
+                elif event.kind == "tool_approval_required":
+                    yield make_event({"type": "tool_approval_required", **data})
                 elif event.kind == "reasoning_delta":
                     fragment = data.get("content", "")
                     if isinstance(fragment, str) and fragment:
@@ -1801,7 +1803,10 @@ def list_mcp_servers() -> dict:
                 except (CredentialStoreError, KeyError):
                     raw["env"] = {}
                 visible["memory_supported"] = memory_available(raw)
-                visible["workspace_controls"] = workspace_controls(raw)
+                try:
+                    visible["workspace_controls"] = workspace_controls(raw)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    visible["workspace_controls"] = None
             else:
                 visible["memory_supported"] = False
                 visible["workspace_controls"] = None
