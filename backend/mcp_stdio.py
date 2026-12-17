@@ -707,7 +707,11 @@ class MCPStdioConnection:
 
     @property
     def is_running(self) -> bool:
-        return not self.closed and self.managed.is_running
+        return (
+            not self.closed
+            and self.managed.is_running
+            and self.reader.thread.is_alive()
+        )
 
     def request(
         self,
