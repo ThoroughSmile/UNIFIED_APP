@@ -3,7 +3,7 @@
 **Date:** 17 December 2026  
 **Current phase:** Foundation implementation and stabilization (Checkpoint 6)  
 **UNIFIED_APP functional code:** `f80f57bba6c0463f34f385439c25c59701381ab9`  
-**UNIFIED_APP status/report commit:** `95481730e0c1d4ca8c93e666425b96523e525bd9`  
+**Status report:** current handoff on `main`  
 **UNIFIED_MCP/main restored baseline:** `0b43e10cdfc4964b155545473b111a7a9e3f0d1c` content restored through three follow-up commits.
 
 ## Project direction
