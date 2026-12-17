@@ -69,9 +69,11 @@ jobs:
         run: npm run build
 
   desktop-windows-package:
-    name: Windows desktop installer prototype
+    name: Windows desktop installer and release
     runs-on: windows-latest
     timeout-minutes: 40
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -162,17 +164,42 @@ jobs:
             Remove-Item Env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN -ErrorAction SilentlyContinue
           }
 
-      - name: Verify installer output
+      - name: Prepare stable Windows installer
         shell: pwsh
         run: |
           $installers = Get-ChildItem "frontend/src-tauri/target/release/bundle/nsis/*.exe"
           if (-not $installers) {
             throw "The Tauri build did not produce a Windows NSIS installer."
           }
-      - name: Upload Windows installer prototype
+          $installer = $installers | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          Copy-Item -LiteralPath $installer.FullName -Destination "Local-AI-Workspace-Setup.exe" -Force
+          $publishedInstaller = Get-Item "Local-AI-Workspace-Setup.exe"
+          if ($publishedInstaller.Length -lt 1000000) {
+            throw "The prepared Windows installer is unexpectedly small."
+          }
+          Get-FileHash -LiteralPath $publishedInstaller.FullName -Algorithm SHA256
+
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: local-ai-workspace-windows-installer
-          path: frontend/src-tauri/target/release/bundle/nsis/*.exe
+          path: Local-AI-Workspace-Setup.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
+
+      - name: Publish latest Windows installer release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: windows-latest
+          target_commitish: main
+          name: Latest Windows Installer
+          body: |
+            Automatically updated Windows x64 test installer built from the latest successful main-branch workflow.
+            Download **Local-AI-Workspace-Setup.exe** below.
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: Local-AI-Workspace-Setup.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1362,6 +1362,72 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
         self.assertTrue(response.json()["managed_by_workspace"])
         self.assertTrue(response.json()["can_stop"])
 
+    def test_chat_request_maps_generation_settings_to_runtime_options(self):
+        request = workspace_module.ChatRequest(
+            model="fixture-model",
+            messages=[workspace_module.ChatMessage(role="user", content="hello")],
+            temperature=0.4,
+            top_p=0.8,
+            top_k=32,
+            min_p=0.1,
+            repeat_penalty=1.15,
+            max_output_tokens=1536,
+            thinking_mode="off",
+        )
+        body = workspace_module.build_chat_request_body(
+            request, [{"role": "user", "content": "hello"}]
+        )
+        self.assertEqual(body["max_tokens"], 1536)
+        self.assertEqual(body["temperature"], 0.4)
+        self.assertEqual(body["top_p"], 0.8)
+        self.assertEqual(body["top_k"], 32)
+        self.assertEqual(body["min_p"], 0.1)
+        self.assertEqual(body["repeat_penalty"], 1.15)
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_chat_thinking_on_and_auto_modes(self):
+        messages = [{"role": "user", "content": "hello"}]
+        enabled = workspace_module.build_chat_request_body(
+            workspace_module.ChatRequest(
+                model="fixture-model", messages=messages, thinking_mode="on"
+            ),
+            messages,
+        )
+        self.assertEqual(enabled["chat_template_kwargs"], {"enable_thinking": True})
+        automatic = workspace_module.build_chat_request_body(
+            workspace_module.ChatRequest(model="fixture-model", messages=messages),
+            messages,
+        )
+        self.assertNotIn("chat_template_kwargs", automatic)
+        self.assertNotIn("reasoning_effort", automatic)
+
+    def test_model_load_passes_reasoning_budget_to_runtime_manager(self):
+        with (
+            patch.object(
+                workspace_module.llama_runtime_manager,
+                "status",
+                return_value={"installed": True},
+            ),
+            patch.object(
+                workspace_module.llama_runtime_manager,
+                "start_model",
+                return_value={"model_id": "fixture.gguf", "load_time_seconds": 1.0},
+            ) as start_model,
+        ):
+            response = self.client.post(
+                "/api/models/load",
+                json={
+                    "model": "fixture.gguf",
+                    "context_length": 8192,
+                    "reasoning_budget": 512,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        start_model.assert_called_once_with(
+            "fixture.gguf", context_length=8192, reasoning_budget=512
+        )
+
     def test_runtime_stop_dispatches_to_workspace_manager(self):
         status = {
             "provider": "llama.cpp", "runtime_version": "b13382",

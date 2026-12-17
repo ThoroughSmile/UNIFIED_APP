@@ -20,15 +20,31 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "Local AI Workspace - Backend" "%~dp0run-backend.bat"
-start "Local AI Workspace - Frontend" "%~dp0run-frontend.bat"
-
-echo Waiting for the backend and frontend to become ready...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$deadline=(Get-Date).AddSeconds(45); do { try { $b=Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/api/health -TimeoutSec 2; $f=Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5173 -TimeoutSec 2; if ($b.StatusCode -eq 200 -and $f.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline); exit 1"
+where cargo >nul 2>nul
 if errorlevel 1 (
-    echo The workspace services did not become ready in time.
-    echo Check the Backend and Frontend windows for startup errors.
+    echo Rust 1.94 or newer is required to run the desktop app from source.
+    echo Install Rust from https://rustup.rs, then run start.bat again.
     pause
     exit /b 1
 )
-start "" "http://127.0.0.1:5173"
+where rustc >nul 2>nul
+if errorlevel 1 (
+    echo The Rust compiler was not found. Install Rust 1.94 or newer from https://rustup.rs.
+    pause
+    exit /b 1
+)
+for /f "tokens=2" %%v in ('rustc --version') do set "RUST_VERSION=%%v"
+powershell -NoProfile -Command "$version=[version]('%RUST_VERSION%'.Split('-')[0]); if ($version -lt [version]'1.94.0') { exit 1 }"
+if errorlevel 1 (
+    echo Rust 1.94 or newer is required. Update Rust with rustup, then run start.bat again.
+    pause
+    exit /b 1
+)
+
+echo Launching the Local AI Workspace desktop app...
+echo The Tauri host starts the backend and opens the native desktop window.
+pushd "%~dp0frontend"
+call npm run desktop:dev
+set "RESULT=%ERRORLEVEL%"
+popd
+exit /b %RESULT%
