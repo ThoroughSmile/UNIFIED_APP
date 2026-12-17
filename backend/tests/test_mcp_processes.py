@@ -85,11 +85,10 @@ class MCPProcessSupervisorTests(unittest.TestCase):
             patch("mcp_processes.shutil.which", return_value="npm"),
             patch("mcp_processes.subprocess.run", return_value=failed),
         ):
-            with self.assertRaisesRegex(
-                MCPProcessError,
-                "Automatic Node.js dependency setup failed.*npm error missing package",
-            ):
+            with self.assertRaises(MCPProcessError) as raised:
                 _ensure_node_dependencies("node", str(root))
+        self.assertIn("Automatic Node.js dependency setup failed", str(raised.exception))
+        self.assertIn("npm error missing package", str(raised.exception))
 
     def _server(self, script, **overrides):
         record = {
