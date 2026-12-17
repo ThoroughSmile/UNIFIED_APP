@@ -1265,8 +1265,11 @@ MCP_CHAT_SYSTEM_INSTRUCTION = (
 )
 
 
-def _should_require_mcp_tool_call(messages: list[dict[str, Any]]) -> bool:
-    """Require a tool call when the latest user request clearly asks for external/tool work."""
+def _should_require_mcp_tool_call(
+    messages: list[dict[str, Any]],
+    catalog: MCPToolCatalog,
+) -> bool:
+    """Require a call only when an explicitly requested capability is actually offered."""
     latest_user = next(
         (
             str(message.get("content") or "")
@@ -1281,18 +1284,55 @@ def _should_require_mcp_tool_call(messages: list[dict[str, Any]]) -> bool:
         text,
     ):
         return False
-    explicit_mcp = re.search(
+
+    explicit_request = re.search(
         r"\b(?:use|using|via|through|with)\s+(?:(?:your|the)\s+)?mcp\b"
         r"|\bmcp\b.{0,80}\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b",
         text,
-    )
-    explicit_lookup = re.search(
+    ) or re.search(
         r"\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch|locate|get)\b"
         r".{0,80}\b(?:file|document|folder|path|online|internet|youtube|web)\b",
         text,
     )
-    return bool(explicit_mcp or explicit_lookup)
+    if not explicit_request:
+        return False
 
+    is_web_request = bool(re.search(
+        r"\b(?:web|internet|online|youtube|video|url|link|website|browser|google|bing)\b",
+        text,
+    ))
+    is_file_request = bool(re.search(
+        r"\b(?:file|document|folder|directory|path|filename|read)\b",
+        text,
+    ))
+
+    if is_web_request:
+        relevant_terms = (
+            "web", "browser", "internet", "online", "youtube", "video",
+            "url", "link", "website", "google", "bing", "search engine",
+        )
+    elif is_file_request:
+        relevant_terms = (
+            "file", "document", "folder", "directory", "path",
+            "read", "workspace", "filesystem", "file system",
+        )
+    else:
+        relevant_terms = ("search", "lookup", "fetch", "find", "retrieve", "get")
+
+    descriptions = {
+        item.get("function", {}).get("name"): str(item.get("function", {}).get("description") or "")
+        for item in catalog.definitions
+        if isinstance(item, dict) and isinstance(item.get("function"), dict)
+    }
+    for alias, target in catalog.targets.items():
+        descriptor = " ".join((
+            target.tool_name,
+            target.server_name,
+            descriptions.get(alias, ""),
+        )).casefold()
+        if any(term in descriptor for term in relevant_terms):
+            return True
+    return False
 
 async def stream_chat_events_with_mcp_tools(
     runtime_adapter: Any,
@@ -1327,7 +1367,7 @@ async def stream_chat_events_with_mcp_tools(
             existing_instruction + "\n\n" + MCP_CHAT_SYSTEM_INSTRUCTION
             if existing_instruction else MCP_CHAT_SYSTEM_INSTRUCTION
         )
-    require_tool_call = _should_require_mcp_tool_call(messages)
+    require_tool_call = _should_require_mcp_tool_call(messages, catalog)
     executed_calls = 0
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
