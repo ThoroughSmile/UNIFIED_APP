@@ -1282,12 +1282,12 @@ def _should_require_mcp_tool_call(messages: list[dict[str, Any]]) -> bool:
     ):
         return False
     explicit_mcp = re.search(
-        r"\b(?:use|using|via|through|with)\s+(?:your\s+)?mcp\b"
+        r"\b(?:use|using|via|through|with)\s+(?:(?:your|the)\s+)?mcp\b"
         r"|\bmcp\b.{0,80}\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b",
         text,
     )
     explicit_lookup = re.search(
-        r"\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch)\b"
+        r"\b(?:search|find|read|retrieve|pull|open|look\s+up|fetch|locate|get)\b"
         r".{0,80}\b(?:file|document|folder|path|online|internet|youtube|web)\b",
         text,
     )
