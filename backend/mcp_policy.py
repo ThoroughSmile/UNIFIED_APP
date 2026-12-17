@@ -125,7 +125,7 @@ class MCPToolPolicy:
         if tool_name not in cls._available_names(available_tools):
             raise MCPToolPolicyError("The requested tool is not in the current MCP inventory.")
         approval_mode = server.get("approval_mode", "per_tool")
-        if approval_mode not in {"per_tool", "allow_all", "ask_each_call"}:
+        if not isinstance(approval_mode, str) or approval_mode not in {"per_tool", "allow_all", "ask_each_call"}:
             raise MCPToolPolicyError("MCP approval mode is invalid; access is denied.")
         if approval_mode == "allow_all":
             return True
