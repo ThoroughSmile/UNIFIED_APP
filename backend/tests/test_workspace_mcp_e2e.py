@@ -48,7 +48,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
             workspace.mkdir()
             app_data.mkdir()
 
-            for index in range(300):
+            for index in range(1200):
                 (workspace / f"project-{index:04d}.txt").write_text(
                     f"ordinary project documentation {index}\\n",
                     encoding="utf-8",
@@ -115,7 +115,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                     "zz-final-search-target.txt:1: end to end search sentinel",
                     output,
                 )
-                self.assertIn("Searched 301 files.", output)
+                self.assertIn("Searched 1201 files.", output)
                 self.assertTrue(registry.status(server["id"]).connected)
             finally:
                 registry.disconnect_all()
