@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -92,6 +93,8 @@ class MemoryStoreTests(unittest.TestCase):
         )
         state = self.store.initialize()
         self.assertEqual(state["activeMemoryFile"], "Save File 2.sqlite")
+        saved_settings = json.loads(self.store.settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_settings["activeMemoryFile"], "Save File 2.sqlite")
         entries = self.store.list_memories("Save File 2.sqlite")["memories"]
         self.assertEqual(entries[0]["title"], "Existing project")
 
