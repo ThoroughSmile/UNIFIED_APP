@@ -52,7 +52,7 @@ A final protocol audit caught and fixed a real server issue: Workspace's `tools/
 **AI Workspace app:** [Run 50202353700](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202353700) passed on Windows and Ubuntu. This includes backend tests, frontend production builds, managed llama.cpp smoke tests, the Windows Tauri installer build, and the packaged-backend sidecar smoke test. The workflow also uploaded the installer and published the `windows-latest` release.
 
 **Latest Windows installer:** [Download Local-AI-Workspace-Setup.exe](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)  
-<text>SHA-256: `c6ec4a5113361d148e721e38945db47900d5b37fb90c01ac1e6e420e0e027892`</text>
+SHA-256: `c6ec4a5113361d148e721e38945db47900d5b37fb90c01ac1e6e420e0e027892`
 
 The installer was built from the functional app checkpoint `ad14b979...`. The subsequent app commits only changed `STATUS_REPORT.md`; the installer therefore contains the current functional code.
 
