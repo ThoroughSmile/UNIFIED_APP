@@ -7,6 +7,7 @@ the operating-system credential store.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -64,6 +65,19 @@ def _ensure_node_dependencies(command: str, cwd: str | None) -> None:
     project_root = Path(cwd)
     package_file = project_root / "package.json"
     if not package_file.is_file():
+        return
+    try:
+        package = json.loads(package_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(package, Mapping):
+        return
+    dependency_groups = (
+        package.get("dependencies"),
+        package.get("devDependencies"),
+        package.get("optionalDependencies"),
+    )
+    if not any(isinstance(group, Mapping) and group for group in dependency_groups):
         return
 
     node_modules = project_root / "node_modules"
