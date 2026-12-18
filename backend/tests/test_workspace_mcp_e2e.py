@@ -23,7 +23,6 @@ from mcp_stdio import MCPStdioProbe
 from runtime_adapters import RuntimeEvent
 
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = BACKEND_ROOT / "tests" / "fixtures" / "workspace_mcp"
 
 
@@ -40,7 +39,7 @@ class EmptyCredentialStore:
 
 @unittest.skipUnless(shutil.which("node") or shutil.which("node.exe"), "Node.js is required for the Workspace MCP integration test.")
 class WorkspaceMcpEndToEndTests(unittest.TestCase):
-    def test_search_runs_through_app_supervisor_stdio_registry_and_workspace_server(self):
+    def test_search_and_model_tool_roundtrip_through_app_supervisor_stdio_registry_and_workspace_server(self):
         node = shutil.which("node") or shutil.which("node.exe")
         self.assertTrue((FIXTURE_ROOT / "server.mjs").is_file())
         self.assertTrue((FIXTURE_ROOT / "workspace.mjs").is_file())
