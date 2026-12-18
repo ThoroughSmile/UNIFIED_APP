@@ -65,6 +65,33 @@ class MCPDirectoryDiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(MCPDirectoryError, "Select a folder"):
                 discover_mcp_server_directory(str(file_path))
 
+    def test_detects_first_party_integration_role_from_package_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "package.json").write_text(json.dumps({
+                "name": "ai-workspace-memory-mcp",
+                "main": "server.mjs",
+                "aiWorkspace": {"integration": "memory"},
+            }), encoding="utf-8")
+            (root / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+            with patch("mcp_directory.shutil.which", return_value="/usr/bin/node"):
+                result = discover_mcp_server_directory(str(root))
+            self.assertEqual(result["integration_role"], "memory")
+            self.assertEqual(result["args"], [str((root / "server.mjs").resolve())])
+
+    def test_ignores_unknown_first_party_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "package.json").write_text(json.dumps({
+                "name": "third-party-mcp",
+                "main": "server.mjs",
+                "aiWorkspace": {"integration": "unknown"},
+            }), encoding="utf-8")
+            (root / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+            with patch("mcp_directory.shutil.which", return_value="/usr/bin/node"):
+                result = discover_mcp_server_directory(str(root))
+            self.assertNotIn("integration_role", result)
+
 
 if __name__ == "__main__":
     unittest.main()

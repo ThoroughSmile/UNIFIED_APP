@@ -264,6 +264,51 @@ for line in sys.stdin:
         self.assertEqual(managed.calls, 2)
         self.assertIsNone(supervisor.get("retryable"))
 
+    def test_first_party_processes_receive_shared_app_data_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app_data = Path(temporary) / "workspace-data"
+            supervisor = MCPProcessSupervisor(app_data_dir=app_data)
+            script = (
+                "import json, os, sys; "
+                "print(json.dumps({k: os.environ.get(k) for k in "
+                "('AI_WORKSPACE_DATA_DIR','AI_WORKSPACE_MEMORY_DIR','WORKSPACE_MCP_SETTINGS_PATH')}), flush=True); "
+                "sys.stdin.read()"
+            )
+            memory = supervisor.start(self._server(script, integration_role="memory"))
+            self.addCleanup(supervisor.stop_all)
+            memory_env = json.loads(memory.process.stdout.readline())
+            self.assertEqual(memory_env["AI_WORKSPACE_DATA_DIR"], str(app_data.resolve()))
+            self.assertEqual(memory_env["AI_WORKSPACE_MEMORY_DIR"], str((app_data / "memory").resolve()))
+            self.assertIsNone(memory_env["WORKSPACE_MCP_SETTINGS_PATH"])
+
+            workspace = supervisor.start(self._server(
+                script, id="workspace-integration", integration_role="workspace"
+            ))
+            workspace_env = json.loads(workspace.process.stdout.readline())
+            self.assertEqual(workspace_env["AI_WORKSPACE_DATA_DIR"], str(app_data.resolve()))
+            self.assertTrue(workspace_env["WORKSPACE_MCP_SETTINGS_PATH"].endswith(
+                str(Path("mcp-workspace") / "workspace-integration" / "workspace-settings.json")
+            ))
+            self.assertIsNone(workspace_env["AI_WORKSPACE_MEMORY_DIR"])
+
+    def test_generic_process_environment_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            supervisor = MCPProcessSupervisor(app_data_dir=Path(temporary) / "workspace-data")
+            script = "import os, sys; print(os.environ.get('AI_WORKSPACE_DATA_DIR') or 'none', flush=True); sys.stdin.read()"
+            process = supervisor.start(self._server(script))
+            self.addCleanup(supervisor.stop_all)
+            self.assertEqual(process.process.stdout.readline().strip(), "none")
+
+    def test_dependency_free_node_projects_skip_npm_install(self):
+        root = self._node_project()
+        (root / "package.json").write_text(
+            '{"name":"no-deps","scripts":{"start":"node server.mjs"}}',
+            encoding="utf-8",
+        )
+        with patch("mcp_processes.subprocess.run") as run:
+            _ensure_node_dependencies("node", str(root))
+        run.assert_not_called()
+
     def test_windows_batch_files_use_cmd_wrapper_without_shell_true(self):
         result = build_process_args(
             [r"C:\Program Files\MCP\server.cmd", "--mode", "safe"],

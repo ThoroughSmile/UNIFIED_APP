@@ -325,6 +325,26 @@ class MCPServerValidatorTests(unittest.TestCase):
                     "disabled_tools": invalid,
                 })
 
+    def test_first_party_integration_roles_are_validated_and_public(self):
+        memory = MCPServerValidator.normalize({
+            "name": "Memory MCP", "transport": "stdio", "command": "node",
+            "args": ["server.mjs"], "integration_role": "memory",
+        })
+        self.assertEqual(memory["integration_role"], "memory")
+        self.assertEqual(MCPConfigService(
+            MCPConfigRepository(Path(tempfile.gettempdir()) / "unused-server-config.json"),
+            MemoryCredentialStore(),
+        )._validator.public_server_record(memory)["integration_role"], "memory")
+        with self.assertRaisesRegex(MCPConfigError, "must be memory or workspace"):
+            MCPServerValidator.normalize({
+                "name": "Invalid", "command": "node", "integration_role": "combined",
+            })
+        with self.assertRaisesRegex(MCPConfigError, "must use local stdio"):
+            MCPServerValidator.normalize({
+                "name": "Remote Memory", "transport": "http",
+                "url": "https://example.com/mcp", "integration_role": "memory",
+            })
+
 
 class MCPConfigRepositoryTests(unittest.TestCase):
     def test_load_missing_file_returns_empty_configuration(self):
