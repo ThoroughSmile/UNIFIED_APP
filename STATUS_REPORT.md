@@ -1,52 +1,69 @@
 # AI Workspace — Current Status & Handoff
 
 **Date:** 17 December 2026  
-**Phase:** First-party Memory and Workspace MCP split; app integration and validation  
-**App code checkpoint:** `ad14b979a70b398fc3ede8a268a42101891c209d`  
-**Memory MCP:** [NEW-TEST-1](https://github.com/ThoroughSmile/NEW-TEST-1)  
-**Workspace MCP:** [NEW-TEST-2](https://github.com/ThoroughSmile/NEW-TEST-2)  
-**Legacy combined MCP:** [UNIFIED_MCP](https://github.com/ThoroughSmile/UNIFIED_MCP) remains preserved as the old reference/rollback project.
+**Phase:** First-party MCP split implemented; app and installer validated  
+**Current app branch head:** `0039b4c6599fc5f956209ea786b9df3301e5a1d3`  
+**Functional app checkpoint:** `ad14b979a70b398fc3ede8a268a42101891c209d`
 
-## Architecture decision
+## Repositories
 
-The app is now the owner of the first-party integration contract. The two local MCPs are separate, ordinary stdio MCP servers, each responsible only for its own tool domain. The app still supports generic third-party MCPs through the existing discovery, approval, connection and execution pipeline.
+- **AI Workspace app:** [UNIFIED_APP](https://github.com/ThoroughSmile/UNIFIED_APP)
+- **Memory MCP:** [NEW-TEST-1](https://github.com/ThoroughSmile/NEW-TEST-1)
+- **Workspace MCP:** [NEW-TEST-2](https://github.com/ThoroughSmile/NEW-TEST-2)
+- **Legacy combined reference:** [UNIFIED_MCP](https://github.com/ThoroughSmile/UNIFIED_MCP) — preserved and not modified.
+- AdventureBot was not touched.
 
-The application identifies its own integrations through explicit `aiWorkspace.integration` package metadata, not by assuming every local MCP is the old combined project. First-party processes receive only the app-owned storage/settings environment they require. Third-party MCP environments and tool handling remain on the generic path.
+## Architecture
 
-## New MCP responsibilities
+The app now owns the first-party MCP integration contract. Memory and Workspace are separate ordinary MCP stdio servers, each with its own tools and repository. The app recognizes these first-party integrations through explicit `aiWorkspace.integration` package metadata and supplies their shared app-data/settings paths when launching them.
 
-**Memory MCP** — `recall` and `remember`. It uses the existing categories, explicit/automatic capture modes, and three default profiles (`Save File 1/2/3`). Its Node SQLite store and the app's Memory screen share the same SQLite files. The app owns profile creation, selection, copy, delete and dashboard operations; model-facing recall/save calls go through the Memory MCP.
+Third-party MCPs remain on the generic discovery, permission, connection, and execution path. No app-wide tool caps or blanket restrictions were introduced.
 
-**Workspace MCP** — `read`, `search`, `edit`, and `web_search`. The tool names and core call shapes remain familiar. The rewrite retains compact 100-line/8,000-character default reads, indexed line-range reads with a sequential fallback for very large files, query-focused excerpts, repeated-call guards, bounded recursive search, generated/binary-folder exclusions, and bounded results. Safe Mode omits `edit` from the advertised tool list; Operator Mode exposes it. Edit operations invalidate cached file indexes. Workspace settings are re-read for each operation.
+### Memory MCP
 
-Both servers use standard MCP JSON-RPC over stdio, log diagnostics to stderr rather than stdout, and have no third-party npm dependencies. They target Node 22.16 or newer.
+Tools: `recall`, `remember`.
 
-## App integration completed in code
+The Memory MCP and the app Memory screen use the same SQLite profile files. The existing categories, explicit/automatic save modes, and three default profiles (`Save File 1/2/3`) are retained. The app owns profile selection, creation, copying, deletion, and dashboard operations; the MCP handles model-facing recall and saves.
 
-- Added an explicit integration role to MCP configuration and local-folder discovery.
-- Injected the shared app data directory into first-party MCP processes only. Memory receives its memory path; Workspace receives its own settings-file path and initial workspace root.
-- Replaced the old package-specific Memory dashboard bridge with an app-owned Python SQLite service. The API routes and existing Memory UI response shapes remain in place.
-- Removed the retired `backend/unified_mcp_tools.py` bridge. The old combined MCP repository itself was not modified.
-- Workspace controls now write the settings file consumed by the new Workspace MCP. Changing Safe/Operator mode reconnects an active server so the advertised `edit` tool list updates.
-- Preserved one-time Workspace settings migration from an existing configured combined MCP.
-- Added one-time Memory database migration from an existing configured combined MCP. It uses SQLite's backup API to copy profile data and active-profile selection into the app-owned store without changing the original files. It does not overwrite a destination that already contains profiles; an import warning is surfaced if migration fails.
-- Generic third-party MCPs remain on the ordinary protocol/permission path; no app-wide tool caps or new restrictions were added.
+When the new Memory MCP is imported, the app checks any configured legacy combined MCP and safely copies its profile databases using SQLite's backup API. It preserves the selected profile, leaves the old source databases untouched, and does not overwrite a destination that already contains data. Migration failures are surfaced rather than silently discarding the old data.
 
-## Validation
+### Workspace MCP
 
-**Memory MCP:** [CI run 50202164234](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50202164234) passed on Windows and Ubuntu with Node 22.16 and 24.21. This includes profile operations, persistence, and legacy active-profile migration.
+Tools: `read`, `search`, `edit`, `web_search`.
 
-**Workspace MCP:** [Cross-platform validation run 50201908807](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50201908807) passed on Windows and Ubuntu with Node 22.16 and 24.21 using the exact Workspace source, core and tests. The temporary validation mirror has since been removed from the Memory repository. The Workspace repository's own Actions runner could not start its jobs under its current private-repository runner permissions, so the passing mirror matrix is the available validation evidence; it is not being presented as a successful run inside the Workspace repository itself.
+The Workspace server was rewritten around the app's settings contract. It retains compact default reads, indexed line-range reads with sequential fallback for very large files, focused query excerpts, repeated-call guards, bounded recursive search, binary/generated-folder exclusions, precise edit operations, and web search.
 
-**App backend and frontend:** [Run 50202426002](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202426002), built from the report commit (the same functional code as app checkpoint `ad14b979a70b398fc3ede8a268a42101891c209d`), completed both Windows and Ubuntu app test/build jobs successfully. This includes the latest import-time Memory migration test, frontend production build and managed llama.cpp runtime smoke test.
+Safe Mode does not advertise `edit`; Operator Mode does. The app reconnects a live Workspace MCP after a mode change so its discovered tool list updates. Restricted mode checks canonical paths to prevent traversal and symlink escapes. Existing access mode, permission mode, workspace root, and read limits are migrated from a configured legacy combined MCP.
 
-**Windows installer:** The installer job in run 50202426002 is still at **Check Tauri development host**. Installer build, packaged-backend smoke test, and release publication have not been confirmed. The release asset currently visible on the `windows-latest` tag was not produced by a completed job in this run, so it must not be treated as the new installer.
+A final protocol audit caught and fixed a real server issue: Workspace's `tools/list` handler still referenced the pre-split static list instead of the new Safe/Operator-aware tool-list function. The actual stdio server is now covered by a protocol test, not only function-level tests.
 
-## Remaining verification
+## App integration
 
-1. Confirm run 50202353700 completes, including Windows backend tests, frontend build, Tauri host check, installer build and packaged-backend smoke test.
-2. Install/import both new MCP folders in the built app. Confirm the tool lists show Memory and Workspace separately, test `read`/search and `recall`/remember, toggle Safe/Operator and verify `edit` appears/disappears.
-3. Confirm any existing legacy profiles/settings are migrated and visible before removing or disabling the old combined server.
-4. Repeat the exact user-reported read/search request in the installed app. CI validates the app's stdio reader fix separately; live behavior still needs confirmation in the user's installation.
+- Added and persisted explicit first-party integration roles during local-folder discovery.
+- Injected app-owned storage/settings paths only into the two first-party MCP processes. Generic third-party MCP process environments are unchanged.
+- Replaced the old package-specific Memory dashboard bridge with the app-owned Python SQLite store, preserving the existing Memory API/UI response shape.
+- Removed the retired `backend/unified_mcp_tools.py` bridge from the app.
+- Added one-time legacy Memory database and Workspace settings migration.
+- Added tests for app Memory routes, old-profile import, active-profile preservation, Workspace settings migration, process environment isolation, and Workspace tool-list refresh.
+- The app still starts local MCPs using ordinary stdio JSON-RPC. Both new projects have no third-party npm dependencies and are launched directly through Node so npm output cannot contaminate the protocol stream.
 
-Do not delete the legacy `UNIFIED_MCP` repository or alter AdventureBot. Do not restore the old single-server app coupling. Keep any remaining fixes tied to a reproduced app/MCP failure.
+## Validation — passing
+
+**AI Workspace app:** [Run 50202353700](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202353700) passed on Windows and Ubuntu. This includes backend tests, frontend production builds, managed llama.cpp smoke tests, the Windows Tauri installer build, and the packaged-backend sidecar smoke test. The workflow also uploaded the installer and published the `windows-latest` release.
+
+**Latest Windows installer:** [Download Local-AI-Workspace-Setup.exe](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)  
+<text>SHA-256: `c6ec4a5113361d148e721e38945db47900d5b37fb90c01ac1e6e420e0e027892`</text>
+
+The installer was built from the functional app checkpoint `ad14b979...`. The subsequent app commits only changed `STATUS_REPORT.md`; the installer therefore contains the current functional code.
+
+**Memory and Workspace protocol matrix:** [Run 50203223265](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50203223265) passed on Windows and Ubuntu with Node 22.16 and 24.21. It ran the actual Memory and Workspace stdio server tests, including discovery fallback, initialize, tools/list, Safe/Operator tool visibility, and a Memory `remember`/`recall` round-trip. The temporary Workspace validation mirror was then removed.
+
+**Memory repository after cleanup:** [Run 50203500728](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50203500728) passed on Windows and Ubuntu with Node 22.16 and 24.21 after the temporary Workspace mirror was deleted. The Memory repository is cleanly standalone again.
+
+**Workspace repository CI limitation:** [NEW-TEST-2](https://github.com/ThoroughSmile/NEW-TEST-2) contains its own test suite and workflow, but its GitHub Actions jobs are currently failing before any runner steps initialize. The exact Workspace source and protocol tests passed in the cross-platform validation run above; that run is explicitly a validation mirror, not a claim that NEW-TEST-2's own runner succeeded.
+
+## Remaining live check
+
+The application and both servers are implemented and CI-validated, but they have not yet been tested together on the user's installed machine. The next practical step is to clone each MCP repository locally, then use **MCP Servers → Add local server folder** in AI Workspace to import each project folder. Confirm that Memory shows `recall`/`remember`, Workspace shows `read`/`search`/`web_search` in Safe Mode, and `edit` appears after switching to Operator Mode. Confirm any old profiles are visible before disabling or removing the legacy combined server.
+
+Do not delete the legacy `UNIFIED_MCP` repository or alter AdventureBot. Keep remaining changes limited to a failure reproduced during the live import/use check.
