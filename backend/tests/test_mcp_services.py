@@ -1,7 +1,10 @@
+import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -742,6 +745,78 @@ class MCPApiRouteTests(unittest.TestCase):
         })
         self.assertEqual(entries.status_code, 200)
         self.assertEqual(entries.json()["memories"][0]["title"], "Shared store")
+
+    def test_importing_memory_mcp_copies_legacy_sqlite_profiles_and_active_selection(self):
+        legacy_project = Path(self.temp_dir.name) / "legacy-unified-mcp"
+        legacy_project.mkdir()
+        (legacy_project / "package.json").write_text(
+            json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+        )
+        (legacy_project / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+        (legacy_project / "memory-store.mjs").write_text("export const legacy = true;", encoding="utf-8")
+        legacy_data = Path(self.temp_dir.name) / "legacy-data"
+        legacy_home = legacy_data / "memory"
+        legacy_files = legacy_home / "MemoryFiles"
+        legacy_files.mkdir(parents=True)
+        connection = sqlite3.connect(legacy_files / "Projects.sqlite")
+        connection.executescript("""
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY,
+                category TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL COLLATE NOCASE,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                UNIQUE(category, scope, title)
+            );
+            INSERT INTO memories(category, scope, title, content, created_at, updated_at, source)
+            VALUES ('project', 'migration', 'Existing user data', 'Import the existing saved entry.', '2026-01-01', '2026-01-02', 'manual');
+        """)
+        connection.close()
+        (legacy_home / "memory-settings.json").write_text(
+            json.dumps({"schemaVersion": 3, "activeMemoryFile": "Projects.sqlite"}),
+            encoding="utf-8",
+        )
+
+        workspace_module.mcp_config_service.create_server({
+            "name": "Legacy Unified MCP",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs"],
+            "cwd": str(legacy_project),
+            "env": {"UNIFIED_MCP_DATA_DIR": str(legacy_data)},
+        })
+
+        new_project = Path(self.temp_dir.name) / "new-memory-mcp"
+        new_project.mkdir()
+        (new_project / "package.json").write_text(json.dumps({
+            "name": "ai-workspace-memory-mcp",
+            "main": "server.mjs",
+            "aiWorkspace": {"integration": "memory"},
+        }), encoding="utf-8")
+        (new_project / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+
+        with patch("mcp_directory.shutil.which", return_value="node"):
+            response = self.client.post(
+                "/api/mcp/servers/import-directory",
+                json={"path": str(new_project)},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["memory_profiles_migrated"])
+        self.assertEqual(response.json()["memory_profiles"], ["Projects.sqlite"])
+        memory_server_id = response.json()["server"]["id"]
+
+        state = self.client.get("/api/memory/state", params={"server_id": memory_server_id})
+        self.assertEqual(state.status_code, 200, state.text)
+        self.assertEqual(state.json()["state"]["activeMemoryFile"], "Save File 2.sqlite")
+        memories = self.client.get("/api/memory/memories", params={
+            "server_id": memory_server_id, "fileName": "Save File 2.sqlite",
+        })
+        self.assertEqual(memories.status_code, 200, memories.text)
+        self.assertEqual(memories.json()["memories"][0]["title"], "Existing user data")
+        self.assertTrue((legacy_files / "Projects.sqlite").exists())
 
     def test_memory_api_refuses_servers_without_memory_integration_role(self):
         created = self.client.post("/api/mcp/servers", json={
