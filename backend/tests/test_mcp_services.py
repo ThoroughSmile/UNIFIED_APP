@@ -681,6 +681,9 @@ class MCPApiRouteTests(unittest.TestCase):
             def connect(self, requested_id):
                 self.calls.append(("connect", requested_id))
 
+            def disconnect_all(self):
+                self.calls.append(("disconnect_all", None))
+
         registry = RecordingRegistry()
         workspace_module.mcp_connection_registry = registry
         response = self.client.post(
