@@ -126,6 +126,10 @@ class MemoryStore:
         db = self._connect(file_name)
         try:
             yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
         finally:
             db.close()
 
@@ -272,7 +276,7 @@ class MemoryStore:
         target = self._profile_path(safe)
         if not target.is_file():
             raise MemoryStoreError("That memory file does not exist. Refresh and try again.")
-        with self._connect(safe):
+        with self._database(safe):
             pass
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(target) + suffix)
@@ -314,7 +318,7 @@ class MemoryStore:
             source = "manual"
         now = _now()
         try:
-            with self._connect(file_name) as db:
+            with self._database(file_name) as db:
                 memory_id = payload.get("id")
                 if memory_id not in (None, ""):
                     try:
