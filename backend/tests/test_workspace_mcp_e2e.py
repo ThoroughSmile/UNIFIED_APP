@@ -58,11 +58,11 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
 
             for index in range(1200):
                 (workspace / f"project-{index:04d}.txt").write_text(
-                    f"ordinary project documentation {index}\\n",
+                    f"ordinary project documentation {index}\n",
                     encoding="utf-8",
                 )
             (workspace / "zz-final-search-target.txt").write_text(
-                "end to end search sentinel\\n",
+                "end to end search sentinel\n",
                 encoding="utf-8",
             )
 
@@ -206,7 +206,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 self.assertEqual(len(adapter.requests), 2)
                 chat_events = [
                     json.loads(block.split("data:", 1)[1].strip())
-                    for block in chat_response.text.split("\\n\\n")
+                    for block in chat_response.text.split("\n\n")
                     if "data:" in block
                 ]
                 self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
