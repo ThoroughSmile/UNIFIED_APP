@@ -134,6 +134,7 @@ def migrate_legacy_memory_profiles(
         return {"migrated": False, "profiles": [], "reason": "legacy_profiles_empty"}
 
     destination_files: list[str] = []
+    settings_existed_before_migration = destination_store.settings_path.exists()
     try:
         for source in profiles:
             destination = destination_store.files_dir / source.name
@@ -193,6 +194,7 @@ def migrate_legacy_memory_profiles(
                 active = next((name for name in DEFAULT_MEMORY_FILES if name["fileName"] in destination_files), {}).get(
                     "fileName", destination_files[0]
                 )
+            if not settings_existed_before_migration:
             destination_store._write_settings({"activeMemoryFile": active})
         return {"migrated": True, "profiles": destination_files, "source": str(source_home)}
     except Exception:
