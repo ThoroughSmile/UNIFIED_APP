@@ -306,11 +306,13 @@ class MCPProcessSupervisor:
     def __init__(
         self,
         *,
+        app_data_dir: str | Path | None = None,
         max_stderr_lines: int = 40,
         max_stderr_line_chars: int = 1_000,
     ):
         if max_stderr_lines < 1 or max_stderr_line_chars < 1:
             raise ValueError("MCP process diagnostic bounds must be positive.")
+        self.app_data_dir = Path(app_data_dir).expanduser().resolve() if app_data_dir is not None else None
         self.max_stderr_lines = max_stderr_lines
         self.max_stderr_line_chars = max_stderr_line_chars
         self._processes: dict[str, ManagedMCPProcess] = {}
@@ -417,6 +419,17 @@ class MCPProcessSupervisor:
             argv = [executable, *args]
             popen_args = build_process_args(argv)
             environment = self._build_environment(secret_env)
+            integration_role = server.get("integration_role")
+            if integration_role in {"memory", "workspace"} and self.app_data_dir is not None:
+                # First-party servers receive a shared, app-owned storage contract.
+                # Third-party MCP process environments are unchanged.
+                environment["AI_WORKSPACE_DATA_DIR"] = str(self.app_data_dir)
+                if integration_role == "memory":
+                    environment["AI_WORKSPACE_MEMORY_DIR"] = str(self.app_data_dir / "memory")
+                else:
+                    settings_dir = self.app_data_dir / "mcp-workspace" / server_id
+                    environment["WORKSPACE_MCP_SETTINGS_PATH"] = str(settings_dir / "workspace-settings.json")
+                    environment["WORKSPACE_ROOT"] = cwd or os.getcwd()
             creationflags = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 if os.name == "nt" else 0

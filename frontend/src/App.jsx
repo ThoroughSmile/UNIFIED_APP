@@ -500,9 +500,9 @@ export default function App() {
         }),
       });
       await refreshMcpData();
-      setMcpMessage("Unified MCP workspace controls saved.");
+      setMcpMessage("Workspace MCP controls saved.");
     } catch (error) {
-      setMcpError("Could not save workspace controls: " + error.message);
+      setMcpError("Could not save Workspace MCP controls: " + error.message);
     } finally {
       setMcpBusy("");
     }
@@ -513,7 +513,7 @@ export default function App() {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Choose the folder Unified MCP may access",
+        title: "Choose the folder Workspace MCP may access",
       });
       if (typeof selected !== "string" || !selected) return;
       await updateUnifiedWorkspaceControls(server, {
@@ -553,7 +553,7 @@ export default function App() {
       setMemorySelectedIds([]);
       return state;
     } catch (error) {
-      setMemoryError("Could not load Unified MCP memory: " + error.message);
+      setMemoryError("Could not load Memory MCP data: " + error.message);
       setMemoryState(null);
       setMemoryEntries([]);
     } finally {

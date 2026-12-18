@@ -246,6 +246,11 @@ class MCPServerValidator:
         transport = cls._string(merged.get("transport", "stdio"), "Transport", 16).lower()
         if transport not in {"stdio", "http"}:
             raise MCPConfigError("Transport must be either 'stdio' or 'http'.")
+        integration_role = merged.get("integration_role")
+        if integration_role not in {None, "memory", "workspace"}:
+            raise MCPConfigError("MCP integration role must be memory or workspace.")
+        if integration_role is not None and transport != "stdio":
+            raise MCPConfigError("First-party AI Workspace integrations must use local stdio transport.")
 
         enabled = merged.get("enabled", True)
         if not isinstance(enabled, bool):
@@ -331,6 +336,8 @@ class MCPServerValidator:
             "approval_mode": approval_mode,
             "tool_approvals": tool_approvals,
         }
+        if integration_role is not None:
+            record["integration_role"] = integration_role
 
         if transport == "stdio":
             if "allow_private_network" in payload:
@@ -479,6 +486,7 @@ def public_server_record(server: Mapping[str, Any]) -> dict[str, Any]:
         "id": str(server.get("id", "")),
         "name": str(server.get("name", "")),
         "transport": transport,
+        "integration_role": server.get("integration_role") if server.get("integration_role") in {"memory", "workspace"} else None,
         "enabled": bool(server.get("enabled", True)),
         "allow_private_network": bool(server.get("allow_private_network", False)),
         "disabled_tools": [

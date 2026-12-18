@@ -64,7 +64,12 @@ from mcp_orchestration import (
     MCPToolOrchestrator,
 )
 from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
-from unified_mcp_tools import memory_available, run_memory, save_workspace_controls, workspace_controls
+from memory_store import MemoryStore, MemoryStoreError
+from workspace_mcp_integration import (
+    WorkspaceMCPIntegrationError,
+    save_workspace_controls,
+    workspace_controls,
+)
 
 APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
@@ -75,7 +80,8 @@ MCP_CONFIG_PATH = Path(
     os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
 ).expanduser()
 mcp_config_service = MCPConfigService(MCPConfigRepository(MCP_CONFIG_PATH))
-mcp_process_supervisor = MCPProcessSupervisor()
+mcp_process_supervisor = MCPProcessSupervisor(app_data_dir=DEFAULT_DATA_DIR)
+memory_store = MemoryStore(DEFAULT_DATA_DIR / "memory")
 mcp_stdio_probe = MCPStdioProbe(mcp_config_service, mcp_process_supervisor)
 mcp_connection_registry = MCPConnectionRegistry(mcp_config_service, mcp_stdio_probe)
 mcp_discovery_service = MCPDiscoveryService(
@@ -1907,19 +1913,18 @@ def list_mcp_servers() -> dict:
         for visible in visible_servers:
             raw = dict(by_id.get(visible["id"], {}))
             if raw:
-                try:
-                    credentials = mcp_config_service.get_credentials(visible["id"])
-                    raw["env"] = credentials.get("env", {})
-                except (CredentialStoreError, KeyError):
-                    raw["env"] = {}
-                try:
-                    controls = workspace_controls(raw)
-                except (OSError, ValueError, json.JSONDecodeError):
-                    controls = None
-                if memory_available(raw) or controls is not None:
-                    visible["memory_supported"] = memory_available(raw)
-                    visible["workspace_controls"] = controls
+                role = raw.get("integration_role")
+                visible["integration_role"] = role if role in {"memory", "workspace"} else None
+                visible["memory_supported"] = role == "memory"
+                if role == "workspace":
+                    try:
+                        visible["workspace_controls"] = workspace_controls(raw, DEFAULT_DATA_DIR)
+                    except (OSError, ValueError, json.JSONDecodeError, WorkspaceMCPIntegrationError):
+                        visible["workspace_controls"] = None
+                else:
+                    visible["workspace_controls"] = None
             else:
+                visible["integration_role"] = None
                 visible["memory_supported"] = False
                 visible["workspace_controls"] = None
         return {"servers": visible_servers}
@@ -1969,8 +1974,8 @@ def set_mcp_approval_mode(server_id: str, payload: MCPApprovalModeRequest) -> di
 def get_mcp_workspace_controls(server_id: str) -> dict:
     server = _mcp_server_record(server_id)
     try:
-        controls = workspace_controls(server)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+        controls = workspace_controls(server, DEFAULT_DATA_DIR)
+    except (OSError, ValueError, json.JSONDecodeError, WorkspaceMCPIntegrationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if controls is None:
         raise HTTPException(status_code=404, detail="This server is not a recognized Unified MCP installation.")
@@ -1981,99 +1986,90 @@ def get_mcp_workspace_controls(server_id: str) -> dict:
 def update_mcp_workspace_controls(server_id: str, payload: dict) -> dict:
     server = _mcp_server_record(server_id)
     try:
-        return {"workspace_controls": save_workspace_controls(server, payload)}
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+        return {"workspace_controls": save_workspace_controls(server, payload, DEFAULT_DATA_DIR)}
+    except (OSError, ValueError, json.JSONDecodeError, WorkspaceMCPIntegrationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+def _require_memory_mcp(server_id: str) -> dict[str, Any]:
+    server = _mcp_server_record(server_id)
+    if server.get("integration_role") != "memory":
+        raise HTTPException(status_code=404, detail="The selected server is not the AI Workspace Memory MCP.")
+    return server
 
 
 @app.get("/api/memory/state")
 def get_memory_state(server_id: str) -> dict:
-    server = _mcp_server_record(server_id)
-    if not memory_available(server):
-        raise HTTPException(status_code=404, detail="The selected server does not expose the Unified MCP memory store.")
+    _require_memory_mcp(server_id)
     try:
-        return {"state": run_memory(server, "state", credential_env=server.get("env", {}))}
-    except ValueError as error:
+        return {"state": memory_store.initialize()}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.get("/api/memory/memories")
 def get_memories(server_id: str, fileName: str) -> dict:
-    server = _mcp_server_record(server_id)
+    _require_memory_mcp(server_id)
     try:
-        return run_memory(server, "memories", {"fileName": fileName}, credential_env=server.get("env", {}))
-    except ValueError as error:
+        return memory_store.list_memories(fileName)
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/memory/active")
 def set_active_memory(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(server, "active", {"fileName": payload.get("fileName")}, credential_env=server.get("env", {}))
-        return {"result": result}
-    except ValueError as error:
+        return {"result": memory_store.set_active(payload.get("fileName"))}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/memory/files")
 def create_memory_file(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(server, "create_file", {"label": payload.get("label")}, credential_env=server.get("env", {}))
-        return {"result": result}
-    except ValueError as error:
+        return {"result": memory_store.create_file(payload.get("label"))}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.delete("/api/memory/files")
 def delete_memory_file(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(
-            server,
-            "delete_file",
-            {"fileName": payload.get("fileName")},
-            credential_env=server.get("env", {}),
-        )
-        return {"result": result}
-    except ValueError as error:
+        return {"result": memory_store.delete_file(payload.get("fileName"))}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/memory/memories")
 def save_memory(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(server, "save", {
-            key: payload.get(key) for key in ("fileName", "id", "category", "scope", "title", "content", "source")
-        }, credential_env=server.get("env", {}))
-        return {"result": result}
-    except ValueError as error:
+        fields = ("fileName", "id", "category", "scope", "title", "content", "source")
+        return {"result": memory_store.save({key: payload.get(key) for key in fields})}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/memory/memories/delete")
 def delete_memory(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(server, "delete", {
-            "fileName": payload.get("fileName"), "id": payload.get("id")
-        }, credential_env=server.get("env", {}))
-        return {"result": result}
-    except ValueError as error:
+        return {"result": memory_store.delete(payload.get("fileName"), payload.get("id"))}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/memory/copy")
 def copy_memories(payload: dict) -> dict:
-    server = _mcp_server_record(str(payload.get("server_id", "")))
+    _require_memory_mcp(str(payload.get("server_id", "")))
     try:
-        result = run_memory(server, "copy", {
-            key: payload.get(key) for key in ("sourceFileName", "targetFileName", "ids")
-        }, credential_env=server.get("env", {}))
-        return {"result": result}
-    except ValueError as error:
+        return {"result": memory_store.copy(
+            payload.get("sourceFileName"), payload.get("targetFileName"), payload.get("ids")
+        )}
+    except MemoryStoreError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 

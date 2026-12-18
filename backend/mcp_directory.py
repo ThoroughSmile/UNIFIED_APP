@@ -51,6 +51,7 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
 
     command: str | None = None
     args: list[str] = []
+    integration_role: str | None = None
 
     package_path = root / "package.json"
     if package_path.is_file():
@@ -60,6 +61,11 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
             raise MCPDirectoryError("The selected folder contains an unreadable package.json file.") from error
         if not isinstance(package, dict):
             raise MCPDirectoryError("The selected folder's package.json file is invalid.")
+        workspace_metadata = package.get("aiWorkspace")
+        if isinstance(workspace_metadata, dict):
+            role = workspace_metadata.get("integration")
+            if role in {"memory", "workspace"}:
+                integration_role = role
 
         scripts = package.get("scripts")
         start_script = scripts.get("start") if isinstance(scripts, dict) else None
@@ -111,7 +117,7 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
             "Workspace could not identify how to start this folder. Select a Python or Node.js MCP server project."
         )
 
-    return {
+    definition = {
         "name": root.name[:100] or "Local MCP server",
         "transport": "stdio",
         "enabled": True,
@@ -119,3 +125,6 @@ def discover_mcp_server_directory(selected_path: str) -> dict[str, Any]:
         "args": args,
         "cwd": str(root),
     }
+    if integration_role is not None:
+        definition["integration_role"] = integration_role
+    return definition
