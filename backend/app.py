@@ -69,6 +69,7 @@ from workspace_mcp_integration import (
     WorkspaceMCPIntegrationError,
     save_workspace_controls,
     workspace_controls,
+    migrate_legacy_workspace_settings,
 )
 
 APP_NAME = "Local AI Workspace API"
@@ -2090,7 +2091,36 @@ def create_mcp_server(payload: dict) -> dict:
 def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
     try:
         definition = discover_mcp_server_directory(request.path)
-        return {"server": mcp_config_service.create_server(definition)}
+        created = mcp_config_service.create_server(definition)
+        migrated_workspace_settings = False
+        if definition.get("integration_role") == "workspace":
+            try:
+                configuration = mcp_config_service.repository.load()
+                for legacy in configuration.get("servers", []):
+                    if not isinstance(legacy, dict) or legacy.get("id") == created.get("id"):
+                        continue
+                    if legacy.get("integration_role") in {"memory", "workspace"}:
+                        continue
+                    legacy_server = dict(legacy)
+                    try:
+                        legacy_server["env"] = mcp_config_service.get_credentials(
+                            str(legacy.get("id", ""))
+                        ).get("env", {})
+                    except (CredentialStoreError, KeyError):
+                        legacy_server["env"] = {}
+                    if migrate_legacy_workspace_settings(
+                        legacy_server, created, DEFAULT_DATA_DIR
+                    ):
+                        migrated_workspace_settings = True
+                        break
+            except (OSError, ValueError, json.JSONDecodeError, MCPConfigError):
+                # Import remains usable when a legacy settings file is unavailable;
+                # the new server starts with its own safe defaults.
+                migrated_workspace_settings = False
+        return {
+            "server": created,
+            "workspace_settings_migrated": migrated_workspace_settings,
+        }
     except MCPDirectoryError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except MCPConfigConflictError as error:
