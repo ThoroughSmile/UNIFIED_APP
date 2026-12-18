@@ -51,6 +51,29 @@ def build_process_args(
     return f'"{command_processor}" /d /s /c "{command}"'
 
 
+def build_process_creation_flags(
+    *,
+    platform: str | None = None,
+    no_window_flag: int | None = None,
+    new_group_flag: int | None = None,
+) -> int:
+    """Keep Windows console-based MCP children hidden while preserving tree control."""
+    current_platform = platform or os.name
+    if current_platform != "nt":
+        return 0
+    no_window = (
+        no_window_flag
+        if no_window_flag is not None
+        else getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )
+    new_group = (
+        new_group_flag
+        if new_group_flag is not None
+        else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    )
+    return no_window | new_group
+
+
 _NODE_DEPENDENCY_INSTALL_LOCK = threading.Lock()
 _NODE_DEPENDENCY_INSTALL_TIMEOUT_SECONDS = 300
 _NODE_COMMAND_NAMES = {"node", "node.exe", "npm", "npm.cmd", "npm.exe", "npx", "npx.cmd"}
@@ -112,6 +135,7 @@ def _ensure_node_dependencies(command: str, cwd: str | None) -> None:
                 timeout=_NODE_DEPENDENCY_INSTALL_TIMEOUT_SECONDS,
                 check=False,
                 shell=False,
+                creationflags=build_process_creation_flags(),
             )
         except subprocess.TimeoutExpired as error:
             raise MCPProcessError(
@@ -444,10 +468,7 @@ class MCPProcessSupervisor:
                     settings_dir = self.app_data_dir / "mcp-workspace" / server_id
                     environment["WORKSPACE_MCP_SETTINGS_PATH"] = str(settings_dir / "workspace-settings.json")
                     environment["WORKSPACE_ROOT"] = cwd or os.getcwd()
-            creationflags = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                if os.name == "nt" else 0
-            )
+            creationflags = build_process_creation_flags()
 
             try:
                 process = subprocess.Popen(
