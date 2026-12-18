@@ -357,7 +357,7 @@ class MemoryStore:
             memory_id = int(memory_id)
         except (TypeError, ValueError) as error:
             raise MemoryStoreError("Memory ID must be an integer.") from error
-        with self._connect(file_name) as db:
+        with self._database(file_name) as db:
             result = db.execute("DELETE FROM memories WHERE id=?", (memory_id,))
             if result.rowcount != 1:
                 raise MemoryStoreError("Memory not found; nothing was deleted.")
