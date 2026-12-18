@@ -1987,9 +1987,28 @@ def get_mcp_workspace_controls(server_id: str) -> dict:
 def update_mcp_workspace_controls(server_id: str, payload: dict) -> dict:
     server = _mcp_server_record(server_id)
     try:
-        return {"workspace_controls": save_workspace_controls(server, payload, DEFAULT_DATA_DIR)}
+        controls = save_workspace_controls(server, payload, DEFAULT_DATA_DIR)
     except (OSError, ValueError, json.JSONDecodeError, WorkspaceMCPIntegrationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+    # A live stdio session caches the advertised tool list. Reconnect after
+    # changing Safe/Operator mode so the Workspace MCP can add/remove edit.
+    connection_refreshed = False
+    connection_refresh_error = None
+    try:
+        current = mcp_connection_registry.status(server_id)
+        if current.connected:
+            mcp_connection_registry.disconnect(server_id)
+            mcp_connection_registry.connect(server_id)
+            connection_refreshed = True
+    except MCPConnectionRegistryError as error:
+        connection_refresh_error = str(error)
+
+    return {
+        "workspace_controls": controls,
+        "connection_refreshed": connection_refreshed,
+        "connection_refresh_error": connection_refresh_error,
+    }
 
 
 def _require_memory_mcp(server_id: str) -> dict[str, Any]:
