@@ -8,12 +8,16 @@ import tempfile
 import unittest
 import sys
 from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from app import stream_chat_events_with_mcp_tools
+import app as workspace_module
+from app import app
 from mcp_connections import MCPConnectionRegistry
 from mcp_discovery import MCPDiscoveryService
 from mcp_orchestration import MCPToolOrchestrator
@@ -122,12 +126,10 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 self.assertIn("Searched 1201 files.", output)
                 self.assertTrue(registry.status(server["id"]).connected)
 
-                # Verify the complete model -> real MCP search -> model result
-                # loop, not only a direct registry tool invocation.
+                # Exercise the complete desktop chat HTTP -> model tool-call ->
+                # app orchestrator -> retained stdio MCP -> search -> model reply.
                 discovery = MCPDiscoveryService(config_service, probe, http_probe=None)
                 orchestrator = MCPToolOrchestrator(config_service, registry, discovery)
-                catalog = orchestrator.build_catalog()
-                alias = catalog.definitions[0]["function"]["name"]
 
                 class FakeModelAdapter:
                     api_mode = "openai_compatible"
@@ -138,6 +140,8 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                     async def stream_chat(self, payload):
                         self.requests.append(payload)
                         if len(self.requests) == 1:
+                            await asyncio.sleep(0.06)
+                            alias = payload["tools"][0]["function"]["name"]
                             yield RuntimeEvent("tool_call_requested", {
                                 "id": "e2e-search-call",
                                 "name": alias,
@@ -157,34 +161,70 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         yield RuntimeEvent("text_delta", {
                             "content": "The Workspace MCP found the requested file."
                         })
+                        yield RuntimeEvent("usage", {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 9,
+                        })
                         yield RuntimeEvent("finished", {})
 
                 adapter = FakeModelAdapter()
 
-                async def run_model_tool_roundtrip():
-                    return [
-                        event
-                        async for event in stream_chat_events_with_mcp_tools(
-                            adapter,
-                            {"messages": [{"role": "user", "content": "Search for the sentinel."}]},
-                            None,
-                            catalog,
-                            orchestrator,
-                        )
-                    ]
+                async def fake_snapshot():
+                    return {
+                        "connected": True,
+                        "api_mode": "openai_compatible",
+                        "base_url": "http://127.0.0.1:54321",
+                    }
 
-                chat_events = asyncio.run(run_model_tool_roundtrip())
+                def fake_adapter_factory(_api_mode, *_args, **_kwargs):
+                    return adapter
+
+                with (
+                    patch.object(workspace_module, "mcp_config_service", config_service),
+                    patch.object(workspace_module, "mcp_connection_registry", registry),
+                    patch.object(workspace_module, "mcp_discovery_service", discovery),
+                    patch.object(workspace_module, "mcp_tool_orchestrator", orchestrator),
+                    patch.object(workspace_module, "get_runtime_snapshot", fake_snapshot),
+                    patch.object(workspace_module, "create_runtime_adapter", fake_adapter_factory),
+                    patch.object(workspace_module, "MCP_TOOL_SSE_HEARTBEAT_SECONDS", 0.01),
+                    patch.object(
+                        workspace_module.llama_runtime_manager,
+                        "status",
+                        return_value={"model_load_time_ms": None},
+                    ),
+                ):
+                    client = TestClient(workspace_module.app, base_url="http://127.0.0.1:8000")
+                    chat_response = client.post("/api/chat/stream", json={
+                        "model": "fixture-model",
+                        "messages": [{
+                            "role": "user",
+                            "content": "Search the workspace for the sentinel.",
+                        }],
+                    })
+
+                self.assertEqual(chat_response.status_code, 200)
                 self.assertEqual(len(adapter.requests), 2)
+                chat_events = [
+                    json.loads(block.split("data:", 1)[1].strip())
+                    for block in chat_response.text.split("\\n\\n")
+                    if "data:" in block
+                ]
+                self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
                 self.assertTrue(any(
-                    event.kind == "tool_succeeded"
-                    and "zz-final-search-target.txt:1: end to end search sentinel" in event.data.get("output", "")
+                    event.get("type") == "delta"
+                    and event.get("content") == "The Workspace MCP found the requested file."
                     for event in chat_events
                 ))
+                tool_events = [
+                    event["call"] for event in chat_events
+                    if event.get("type") == "tool_call"
+                ]
                 self.assertTrue(any(
-                    event.kind == "text_delta"
-                    and event.data.get("content") == "The Workspace MCP found the requested file."
-                    for event in chat_events
+                    call.get("status") == "complete"
+                    and "end to end search sentinel" in call.get("output", "")
+                    for call in tool_events
                 ))
+                self.assertTrue(any(event.get("type") == "done" for event in chat_events))
             finally:
                 registry.disconnect_all()
                 supervisor.stop_all()
