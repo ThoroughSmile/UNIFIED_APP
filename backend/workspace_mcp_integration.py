@@ -259,7 +259,7 @@ def _atomic_save_settings(path: Path, settings: Mapping[str, Any]) -> None:
         )
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(dict(settings), stream, ensure_ascii=False, indent=2)
-            stream.write("\\n")
+            stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
