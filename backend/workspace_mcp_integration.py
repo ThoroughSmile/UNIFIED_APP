@@ -193,3 +193,116 @@ def save_workspace_controls(
     if controls is None:
         raise WorkspaceMCPIntegrationError("Workspace MCP controls could not be reloaded.")
     return controls
+
+
+def _legacy_workspace_settings_location(server: Mapping[str, Any]) -> tuple[Path, Path, dict[str, str]] | None:
+    """Locate a pre-split Unified MCP settings file for one-time import migration."""
+    if server.get("transport") != "stdio":
+        return None
+    raw_env = server.get("env", {})
+    env = {str(key): str(value) for key, value in raw_env.items()} if isinstance(raw_env, Mapping) else {}
+    cwd_value = str(server.get("cwd", "")).strip()
+    working_dir = Path(cwd_value).expanduser() if cwd_value else None
+    if working_dir and not working_dir.is_absolute():
+        working_dir = Path.cwd() / working_dir
+    candidates: list[Path] = []
+    if working_dir:
+        candidates.append(working_dir)
+    for value in [*(server.get("args", []) or []), str(server.get("command", ""))]:
+        candidate_value = str(value)
+        if Path(candidate_value).name.casefold() == "server.mjs":
+            script = Path(candidate_value).expanduser()
+            if not script.is_absolute():
+                script = (working_dir or Path.cwd()) / script
+            candidates.append(script.parent)
+    project_dir = None
+    for candidate in candidates:
+        try:
+            possible = candidate.resolve(strict=True)
+            if not possible.is_dir():
+                continue
+            package_path = possible / "package.json"
+            server_path = possible / "server.mjs"
+            if package_path.is_symlink() or server_path.is_symlink():
+                continue
+            package = json.loads(package_path.read_text(encoding="utf-8"))
+            if isinstance(package, dict) and package.get("name") == "unified-local-ai-mcp" and server_path.is_file():
+                project_dir = possible
+                break
+        except (OSError, json.JSONDecodeError):
+            continue
+    if project_dir is None:
+        return None
+
+    def resolve_project_path(value: str) -> Path:
+        candidate = Path(value).expanduser()
+        return Path(os.path.abspath(candidate if candidate.is_absolute() else project_dir / candidate))
+
+    settings_override = env.get("WORKSPACE_SETTINGS_PATH", "").strip()
+    data_override = env.get("UNIFIED_MCP_DATA_DIR", "").strip()
+    if settings_override:
+        source = resolve_project_path(settings_override)
+    elif data_override:
+        source = resolve_project_path(data_override) / "workspace-settings.json"
+    else:
+        source = project_dir / "data" / "workspace-settings.json"
+    return project_dir, source, env
+
+
+def _atomic_save_settings(path: Path, settings: Mapping[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        descriptor = os.open(
+            str(temporary),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600 if os.name != "nt" else 0o666,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(dict(settings), stream, ensure_ascii=False, indent=2)
+            stream.write("\\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except OSError as error:
+        raise WorkspaceMCPIntegrationError("Could not save Workspace MCP settings.") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def migrate_legacy_workspace_settings(
+    legacy_server: Mapping[str, Any],
+    new_server: Mapping[str, Any],
+    app_data_dir: str | Path,
+) -> bool:
+    """Copy saved first-party Unified MCP workspace settings into the new app-owned contract."""
+    location = _legacy_workspace_settings_location(legacy_server)
+    if location is None:
+        return False
+    legacy_root, source, env = location
+    try:
+        info = source.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise WorkspaceMCPIntegrationError("Legacy Workspace MCP settings must be a regular file, not a symbolic link.")
+    if info.st_size > 64 * 1024:
+        raise WorkspaceMCPIntegrationError("Legacy Workspace MCP settings exceed the 64 KB limit.")
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise WorkspaceMCPIntegrationError("Legacy Workspace MCP settings could not be read.") from error
+    fallback_value = env.get("WORKSPACE_ROOT", "").strip() or str(legacy_root)
+    fallback_root = Path(fallback_value).expanduser()
+    if not fallback_root.is_absolute():
+        fallback_root = legacy_root / fallback_root
+    try:
+        fallback_root = fallback_root.resolve(strict=True)
+    except OSError as error:
+        raise WorkspaceMCPIntegrationError("The legacy Workspace folder no longer exists.") from error
+    settings = _validate(raw, fallback_root)
+
+    target = workspace_settings_path(new_server, app_data_dir, create_directory=True)
+    if target.exists():
+        return False
+    _atomic_save_settings(target, settings)
+    return True
