@@ -587,7 +587,11 @@ class MCPApiRouteTests(unittest.TestCase):
 
         listed = self.client.get("/api/mcp/servers")
         self.assertEqual(listed.status_code, 200)
-        self.assertEqual(listed.json()["servers"], [server])
+        listed_record = listed.json()["servers"][0]
+        for key, value in server.items():
+            self.assertEqual(listed_record[key], value)
+        self.assertEqual(listed_record["memory_supported"], False)
+        self.assertIsNone(listed_record["workspace_controls"])
         self.assertNotIn("private-environment-value", listed.text)
 
         updated = self.client.patch(f"/api/mcp/servers/{server['id']}", json={"enabled": False})
