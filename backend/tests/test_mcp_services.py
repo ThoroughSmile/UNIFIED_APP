@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 
@@ -555,6 +556,7 @@ class MCPApiRouteTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-api-")
         self.original_service = workspace_module.mcp_config_service
         self.original_memory_store = workspace_module.memory_store
+        self.original_connection_registry = workspace_module.mcp_connection_registry
         workspace_module.memory_store = MemoryStore(Path(self.temp_dir.name) / "memory")
         workspace_module.mcp_config_service = MCPConfigService(
             MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"), MemoryCredentialStore()
@@ -566,6 +568,7 @@ class MCPApiRouteTests(unittest.TestCase):
         self.client_context.__exit__(None, None, None)
         workspace_module.mcp_config_service = self.original_service
         workspace_module.memory_store = self.original_memory_store
+        workspace_module.mcp_connection_registry = self.original_connection_registry
         self.temp_dir.cleanup()
 
     def test_routes_create_list_patch_and_delete_without_returning_secrets(self):
@@ -651,6 +654,52 @@ class MCPApiRouteTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
         self.assertIn("must use HTTPS", response.json()["detail"])
+
+    def test_workspace_mode_change_refreshes_the_connected_mcp_tool_inventory(self):
+        created = self.client.post("/api/mcp/servers", json={
+            "name": "Workspace MCP",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs"],
+            "cwd": self.temp_dir.name,
+            "integration_role": "workspace",
+        })
+        self.assertEqual(created.status_code, 200)
+        server_id = created.json()["server"]["id"]
+
+        class RecordingRegistry:
+            def __init__(self):
+                self.calls = []
+
+            def status(self, requested_id):
+                self.calls.append(("status", requested_id))
+                return SimpleNamespace(connected=True)
+
+            def disconnect(self, requested_id):
+                self.calls.append(("disconnect", requested_id))
+
+            def connect(self, requested_id):
+                self.calls.append(("connect", requested_id))
+
+        registry = RecordingRegistry()
+        workspace_module.mcp_connection_registry = registry
+        response = self.client.post(
+            f"/api/mcp/servers/{server_id}/workspace-controls",
+            json={
+                "permission_mode": "operator",
+                "access_mode": "restricted",
+                "workspace_root": self.temp_dir.name,
+                "max_read_lines": 400,
+                "max_read_chars": 24000,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["connection_refreshed"])
+        self.assertIsNone(response.json()["connection_refresh_error"])
+        self.assertEqual(
+            registry.calls,
+            [("status", server_id), ("disconnect", server_id), ("connect", server_id)],
+        )
 
     def test_memory_mcp_routes_use_app_owned_profiles_and_keep_response_contract(self):
         created = self.client.post("/api/mcp/servers", json={
