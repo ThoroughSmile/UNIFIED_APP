@@ -38,7 +38,9 @@ Both servers use standard MCP JSON-RPC over stdio, log diagnostics to stderr rat
 
 **Workspace MCP:** [Cross-platform validation run 50201908807](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50201908807) passed on Windows and Ubuntu with Node 22.16 and 24.21 using the exact Workspace source, core and tests. The temporary validation mirror has since been removed from the Memory repository. The Workspace repository's own Actions runner could not start its jobs under its current private-repository runner permissions, so the passing mirror matrix is the available validation evidence; it is not being presented as a successful run inside the Workspace repository itself.
 
-**App:** [Current integration run 50202353700](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202353700) is running the full Windows/Ubuntu app checks and Windows desktop packaging. The previous checkpoint's app tests/builds passed on both platforms, but the current run includes the latest import-time Memory migration path and must finish before this checkpoint is considered green.
+**App backend and frontend:** [Run 50202426002](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202426002), built from the report commit (the same functional code as app checkpoint `ad14b979a70b398fc3ede8a268a42101891c209d`), completed both Windows and Ubuntu app test/build jobs successfully. This includes the latest import-time Memory migration test, frontend production build and managed llama.cpp runtime smoke test.
+
+**Windows installer:** The installer job in run 50202426002 is still at **Check Tauri development host**. Installer build, packaged-backend smoke test, and release publication have not been confirmed. The release asset currently visible on the `windows-latest` tag was not produced by a completed job in this run, so it must not be treated as the new installer.
 
 ## Remaining verification
 
