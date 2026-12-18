@@ -397,7 +397,16 @@ export default function App() {
       if (result.server) {
         await connectMcpServer(result.server);
       }
-      setMcpMessage((result.server?.name || "Server") + " added.");
+      const serverName = result.server?.name || "Server";
+      if (result.memory_profiles_migrated) {
+        setMcpMessage(serverName + " added. Imported " + (result.memory_profiles?.length || 0)
+          + " existing memory profile(s); their saved entries and active profile were preserved.");
+      } else if (result.memory_migration_warning) {
+        setMcpError(serverName + " added, but existing memory data could not be imported: "
+          + result.memory_migration_warning + ". The original files were not modified.");
+      } else {
+        setMcpMessage(serverName + " added.");
+      }
     } catch (error) {
       setMcpError("Could not add this folder: " + error.message);
       setMcpBusy("");
