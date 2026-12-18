@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from memory_store import MemoryStore, MemoryStoreError
+from memory_store import MemoryStore, MemoryStoreError, migrate_legacy_memory_profiles
 
 
 class MemoryStoreTests(unittest.TestCase):
@@ -97,6 +98,64 @@ class MemoryStoreTests(unittest.TestCase):
         self.assertEqual(saved_settings["activeMemoryFile"], "Save File 2.sqlite")
         entries = self.store.list_memories("Save File 2.sqlite")["memories"]
         self.assertEqual(entries[0]["title"], "Existing project")
+
+    def test_imports_legacy_unified_mcp_profiles_and_active_profile_without_overwriting(self):
+        legacy_project = Path(self.temporary.name) / "old-unified-mcp"
+        legacy_project.mkdir()
+        (legacy_project / "package.json").write_text(
+            json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+        )
+        (legacy_project / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+        (legacy_project / "memory-store.mjs").write_text("export const legacy = true;", encoding="utf-8")
+
+        legacy_data = Path(self.temporary.name) / "legacy-data"
+        legacy_home = legacy_data / "memory"
+        legacy_files = legacy_home / "MemoryFiles"
+        legacy_files.mkdir(parents=True)
+        database = sqlite3.connect(legacy_files / "Projects.sqlite")
+        database.executescript("""
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY,
+                category TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL COLLATE NOCASE,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                UNIQUE(category, scope, title)
+            );
+            INSERT INTO memories(category, scope, title, content, created_at, updated_at, source)
+            VALUES ('project', 'Workspace', 'Keep old memories', 'Existing saved content survives migration.', '2026-01-01', '2026-01-02', 'manual');
+        """)
+        database.close()
+        (legacy_home / "memory-settings.json").write_text(
+            json.dumps({"schemaVersion": 3, "activeMemoryFile": "Projects.sqlite"}),
+            encoding="utf-8",
+        )
+
+        legacy_server = {
+            "id": "old-unified",
+            "transport": "stdio",
+            "cwd": str(legacy_project),
+            "args": ["server.mjs"],
+            "env": {"UNIFIED_MCP_DATA_DIR": str(legacy_data)},
+        }
+        result = migrate_legacy_memory_profiles(legacy_server, self.store)
+        self.assertTrue(result["migrated"])
+        self.assertEqual(result["profiles"], ["Projects.sqlite"])
+
+        state = self.store.initialize()
+        self.assertEqual(state["activeMemoryFile"], "Save File 2.sqlite")
+        entry = self.store.list_memories("Save File 2.sqlite")["memories"][0]
+        self.assertEqual(entry["title"], "Keep old memories")
+        self.assertEqual(entry["content"], "Existing saved content survives migration.")
+
+        persisted = json.loads(self.store.settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["activeMemoryFile"], "Save File 2.sqlite")
+        repeated = migrate_legacy_memory_profiles(legacy_server, self.store)
+        self.assertEqual(repeated["reason"], "destination_already_contains_data")
+        self.assertTrue((legacy_files / "Projects.sqlite").exists())
 
     def test_rejects_path_traversal_and_non_memory_categories(self):
         self.store.initialize()
