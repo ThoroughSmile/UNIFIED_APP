@@ -286,6 +286,7 @@ class ManagedMCPProcess:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=max(1.0, timeout),
+                    creationflags=build_process_creation_flags(),
                 )
             except (OSError, subprocess.SubprocessError):
                 try:
@@ -315,6 +316,7 @@ class ManagedMCPProcess:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=max(1.0, timeout),
+                    creationflags=build_process_creation_flags(),
                 )
             except (OSError, subprocess.SubprocessError):
                 pass
