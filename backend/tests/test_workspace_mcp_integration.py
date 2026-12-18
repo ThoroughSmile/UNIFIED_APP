@@ -12,6 +12,7 @@ from workspace_mcp_integration import (
     WorkspaceMCPIntegrationError,
     save_workspace_controls,
     workspace_controls,
+    migrate_legacy_workspace_settings,
 )
 
 
@@ -66,6 +67,49 @@ class WorkspaceMCPIntegrationTests(unittest.TestCase):
         self.assertEqual(controls["access_mode"], "unrestricted")
         self.assertIsNone(controls["allowed_root"])
         self.assertEqual(controls["workspace_root"], str(self.project.resolve()))
+
+    def test_migrates_existing_legacy_unified_mcp_settings_without_losing_controls(self):
+        legacy = self.root / "legacy-unified-mcp"
+        legacy.mkdir()
+        (legacy / "package.json").write_text(
+            json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+        )
+        (legacy / "server.mjs").write_text("process.stdin.resume()", encoding="utf-8")
+        legacy_data = self.root / "legacy-data"
+        legacy_data.mkdir()
+        legacy_settings = legacy_data / "workspace-settings.json"
+        legacy_settings.write_text(json.dumps({
+            "schemaVersion": 2,
+            "permissionMode": "operator",
+            "accessMode": "restricted",
+            "workspaceRoot": str(self.project),
+            "allowedRoot": str(self.project),
+            "maxReadLines": 750,
+            "maxReadChars": 64000,
+        }), encoding="utf-8")
+        legacy_server = {
+            "id": "unified-old",
+            "transport": "stdio",
+            "cwd": str(legacy),
+            "args": ["server.mjs"],
+            "env": {
+                "WORKSPACE_SETTINGS_PATH": str(legacy_settings),
+                "WORKSPACE_ROOT": str(self.project),
+            },
+        }
+        migrated = migrate_legacy_workspace_settings(
+            legacy_server, self.server, self.app_data
+        )
+        self.assertTrue(migrated)
+        controls = workspace_controls(self.server, self.app_data)
+        self.assertEqual(controls["permission_mode"], "operator")
+        self.assertEqual(controls["access_mode"], "restricted")
+        self.assertEqual(controls["max_read_lines"], 750)
+        self.assertEqual(controls["max_read_chars"], 64000)
+        self.assertEqual(controls["workspace_root"], str(self.project.resolve()))
+        self.assertFalse(migrate_legacy_workspace_settings(
+            legacy_server, self.server, self.app_data
+        ))
 
     def test_non_workspace_server_cannot_read_or_write_workspace_controls(self):
         other = dict(self.server, integration_role="memory")
