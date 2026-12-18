@@ -190,9 +190,9 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                             self.send_header("Connection", "close")
                             self.end_headers()
                             for frame in frames:
-                                self.wfile.write(("data: " + json.dumps(frame) + "\\n\\n").encode("utf-8"))
+                                self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode("utf-8"))
                                 self.wfile.flush()
-                            self.wfile.write(b"data: [DONE]\\n\\n")
+                            self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                         except Exception as error:
                             self.send_error(500, str(error))
