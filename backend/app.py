@@ -64,7 +64,7 @@ from mcp_orchestration import (
     MCPToolOrchestrator,
 )
 from workspace_paths import migrate_legacy_workspace_data, resolve_workspace_data_directory
-from memory_store import MemoryStore, MemoryStoreError
+from memory_store import MemoryStore, MemoryStoreError, migrate_legacy_memory_profiles
 from workspace_mcp_integration import (
     WorkspaceMCPIntegrationError,
     save_workspace_controls,
@@ -2112,6 +2112,33 @@ def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
         definition = discover_mcp_server_directory(request.path)
         created = mcp_config_service.create_server(definition)
         migrated_workspace_settings = False
+        memory_migration = {"migrated": False, "profiles": [], "reason": "not_applicable"}
+        if definition.get("integration_role") == "memory":
+            memory_migration = {"migrated": False, "profiles": [], "reason": "legacy_store_not_found"}
+            try:
+                configuration = mcp_config_service.repository.load()
+                for legacy in configuration.get("servers", []):
+                    if not isinstance(legacy, dict) or legacy.get("id") == created.get("id"):
+                        continue
+                    if legacy.get("integration_role") in {"memory", "workspace"}:
+                        continue
+                    legacy_server = dict(legacy)
+                    try:
+                        legacy_server["env"] = mcp_config_service.get_credentials(
+                            str(legacy.get("id", ""))
+                        ).get("env", {})
+                    except (CredentialStoreError, KeyError):
+                        legacy_server["env"] = {}
+                    memory_migration = migrate_legacy_memory_profiles(legacy_server, memory_store)
+                    if memory_migration.get("migrated"):
+                        break
+                    if memory_migration.get("reason") == "destination_already_contains_data":
+                        break
+            except (OSError, ValueError, json.JSONDecodeError, MCPConfigError) as error:
+                memory_migration = {
+                    "migrated": False, "profiles": [], "reason": "migration_error",
+                    "error": str(error),
+                }
         if definition.get("integration_role") == "workspace":
             try:
                 configuration = mcp_config_service.repository.load()
@@ -2139,6 +2166,9 @@ def import_mcp_server_directory(request: MCPDirectoryImportRequest) -> dict:
         return {
             "server": created,
             "workspace_settings_migrated": migrated_workspace_settings,
+            "memory_profiles_migrated": bool(memory_migration.get("migrated")),
+            "memory_profiles": memory_migration.get("profiles", []),
+            "memory_migration_warning": memory_migration.get("error"),
         }
     except MCPDirectoryError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
