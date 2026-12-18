@@ -1,0 +1,11 @@
+{
+  "name": "ai-workspace-workspace-mcp-ci-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.16.0"
+  }
+}
