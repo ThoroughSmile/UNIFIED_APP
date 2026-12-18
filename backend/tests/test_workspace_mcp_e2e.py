@@ -214,16 +214,6 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                     }
 
 
-                async def fake_snapshot():
-                    return {
-                        "connected": True,
-                        "api_mode": "openai_compatible",
-                        "base_url": "http://127.0.0.1:54321",
-                    }
-
-                def fake_adapter_factory(_api_mode, *_args, **_kwargs):
-                    return adapter
-
                 with (
                     patch.object(workspace_module, "mcp_config_service", config_service),
                     patch.object(workspace_module, "mcp_connection_registry", registry),
