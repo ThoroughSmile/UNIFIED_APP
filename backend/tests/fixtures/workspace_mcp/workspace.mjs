@@ -204,20 +204,13 @@ async function newPath(value, settings) {
 function tokenize(query) {
   return [...new Set(String(query).normalize('NFKC').toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
 }
-const SEARCH_TIME_BUDGET_MS = 30_000;
-const SEARCH_PARALLELISM = 16;
-
-async function findTextMatches(filePath, needle, terms, maxMatches = 3, signal) {
-  const input = createReadStream(filePath, {
-    encoding: 'utf8',
-    ...(signal ? { signal } : {}),
-  });
+async function findTextMatches(filePath, needle, terms, maxMatches = 3) {
+  const input = createReadStream(filePath, { encoding: 'utf8' });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const matches = [];
   let lineNumber = 0;
   try {
     for await (const line of lines) {
-      if (signal?.aborted) break;
       lineNumber += 1;
       const lowerLine = line.normalize('NFKC').toLocaleLowerCase();
       const phraseIndex = lowerLine.indexOf(needle);
@@ -236,8 +229,6 @@ async function findTextMatches(filePath, needle, terms, maxMatches = 3, signal) 
         }
       }
     }
-  } catch (error) {
-    if (!signal?.aborted && error?.name !== 'AbortError') throw error;
   } finally {
     lines.close();
     input.destroy();
@@ -245,37 +236,43 @@ async function findTextMatches(filePath, needle, terms, maxMatches = 3, signal) 
   return matches;
 }
 
-async function walkFiles(startDirectory, state, signal) {
-  const pendingDirectories = [startDirectory];
-  const files = [];
-  while (pendingDirectories.length && !signal?.aborted && files.length < MAX_SEARCH_FILES) {
-    const directory = pendingDirectories.pop();
-    let entries;
-    try { entries = await readdir(directory, { withFileTypes: true }); }
-    catch { state.directoriesSkipped += 1; continue; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const entry of entries) {
-      if (signal?.aborted) break;
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
-        try {
-          const child = await realpath(fullPath);
-          if (isWithin(state.searchRoot, child)) pendingDirectories.push(child);
-        } catch { state.directoriesSkipped += 1; }
-      } else if (entry.isFile()) {
-        files.push({ filePath: fullPath, name: entry.name });
-        if (files.length >= MAX_SEARCH_FILES) {
-          state.fileLimitReached = true;
-          break;
-        }
-      }
+async function walkFiles(startDirectory, state, onFile) {
+  if (state.filesVisited >= MAX_SEARCH_FILES) {
+    state.fileLimitReached = true;
+    return;
+  }
+  if (state.results.length >= state.resultLimit) {
+    state.resultLimitReached = true;
+    return;
+  }
+  let entries;
+  try { entries = await readdir(startDirectory, { withFileTypes: true }); }
+  catch { state.directoriesSkipped += 1; return; }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (state.results.length >= state.resultLimit) {
+      state.resultLimitReached = true;
+      break;
+    }
+    if (state.filesVisited >= MAX_SEARCH_FILES) {
+      state.fileLimitReached = true;
+      break;
+    }
+    if (entry.isSymbolicLink()) continue;
+    const fullPath = path.join(startDirectory, entry.name);
+    if (entry.isDirectory()) {
+      if (SKIP_DIRECTORIES.has(entry.name.toLowerCase())) continue;
+      try {
+        const child = await realpath(fullPath);
+        if (isWithin(state.searchRoot, child)) await walkFiles(child, state, onFile);
+      } catch { state.directoriesSkipped += 1; }
+    } else if (entry.isFile()) {
+      state.filesVisited += 1;
+      await onFile(fullPath, entry.name);
     }
   }
-  return files;
 }
+
 async function readTool(args) {
   const settings = await currentSettings();
   const target = await existingPath(args.path || '.', settings);
@@ -398,7 +395,7 @@ async function readTool(args) {
   return textResult(header + '\n' + result.selected.join('\n') + (notices.length ? '\n\n' + notices.join(' ') : ''));
 }
 
-async function searchTool(args, requestSignal) {
+async function searchTool(args) {
   const settings = await currentSettings();
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   if (!query || query.length > 200) throw new Error('Search query must contain 1 to 200 characters.');
@@ -414,46 +411,19 @@ async function searchTool(args, requestSignal) {
   }
   const needle = query.normalize('NFKC').toLocaleLowerCase();
   const terms = tokenize(query);
-  const controller = new AbortController();
-  const abortFromCaller = () => controller.abort(requestSignal?.reason);
-  if (requestSignal?.aborted) abortFromCaller();
-  else requestSignal?.addEventListener('abort', abortFromCaller, { once: true });
-
   const state = {
     filesVisited: 0, directoriesSkipped: 0, filesSkippedByType: 0,
     oversizedFilesSkipped: 0, unreadableFilesSkipped: 0,
     resultLimit: limit, results: [], searchRoot: info.isDirectory() ? start : path.dirname(start),
-    resultLimitReached: false, fileLimitReached: false, timeLimitReached: false,
+    resultLimitReached: false, fileLimitReached: false,
   };
-  const timer = setTimeout(() => {
-    state.timeLimitReached = true;
-    controller.abort(new Error('Workspace search time budget reached.'));
-  }, SEARCH_TIME_BUDGET_MS);
-  timer.unref?.();
-
-  const addResult = value => {
-    if (state.results.length >= limit) {
-      state.resultLimitReached = true;
-      controller.abort(new Error('Workspace search result limit reached.'));
-      return false;
-    }
-    state.results.push(value);
-    if (state.results.length >= limit) {
-      state.resultLimitReached = true;
-      controller.abort(new Error('Workspace search result limit reached.'));
-    }
-    return true;
-  };
-
-  const inspectFile = async ({ filePath, name }) => {
-    if (controller.signal.aborted) return;
-    state.filesVisited += 1;
+  const inspectFile = async (filePath, name) => {
     const display = settings.accessMode === 'restricted'
       ? (path.relative(settings.allowedRoot, filePath) || path.basename(filePath))
       : filePath;
     const lowerName = name.normalize('NFKC').toLocaleLowerCase();
     if (lowerName.includes(needle) || (terms.length > 1 && terms.every(term => lowerName.includes(term)))) {
-      addResult(display + ' [filename match]');
+      state.results.push(display + ' [filename match]');
       return;
     }
     if (SKIP_EXTENSIONS.has(path.extname(name).toLowerCase())) {
@@ -462,42 +432,23 @@ async function searchTool(args, requestSignal) {
     }
     try {
       const fileInfo = await stat(filePath);
-      if (controller.signal.aborted) return;
       if (fileInfo.size > MAX_SEARCH_FILE_BYTES && info.isDirectory()) {
         state.oversizedFilesSkipped += 1;
         return;
       }
-      const matches = await findTextMatches(filePath, needle, terms, 3, controller.signal);
+      const matches = await findTextMatches(filePath, needle, terms, 3);
       for (const match of matches) {
-        if (!addResult(display + ':' + match.lineNumber + ': ' + match.snippet)) break;
+        state.results.push(display + ':' + match.lineNumber + ': ' + match.snippet);
+        if (state.results.length >= limit) break;
       }
-    } catch (error) {
-      if (!controller.signal.aborted && error?.name !== 'AbortError') {
-        state.unreadableFilesSkipped += 1;
-      }
-    }
+    } catch { state.unreadableFilesSkipped += 1; }
   };
-
-  try {
-    const files = info.isDirectory()
-      ? await walkFiles(start, state, controller.signal)
-      : [{ filePath: start, name: path.basename(start) }];
-    let nextFile = 0;
-    const workers = Array.from(
-      { length: Math.min(SEARCH_PARALLELISM, Math.max(1, files.length)) },
-      async () => {
-        while (!controller.signal.aborted && nextFile < files.length) {
-          const index = nextFile++;
-          await inspectFile(files[index]);
-        }
-      },
-    );
-    await Promise.all(workers);
-  } finally {
-    clearTimeout(timer);
-    requestSignal?.removeEventListener('abort', abortFromCaller);
+  if (info.isDirectory()) await walkFiles(start, state, inspectFile);
+  else {
+    state.filesVisited = 1;
+    await inspectFile(start, path.basename(start));
   }
-
+  if (state.results.length >= limit) state.resultLimitReached = true;
   const includedResults = [];
   let outputChars = 0;
   let omittedResults = 0;
@@ -512,7 +463,6 @@ async function searchTool(args, requestSignal) {
   const notes = ['Searched ' + state.filesVisited + ' files.'];
   if (state.resultLimitReached) notes.push('Stopped after reaching the requested ' + limit + '-result limit; additional matches may exist.');
   if (state.fileLimitReached) notes.push('Stopped after inspecting ' + MAX_SEARCH_FILES.toLocaleString() + ' files; additional matches may exist.');
-  if (state.timeLimitReached) notes.push('The 30-second search budget was reached; these are partial results. Narrow the folder or refine the query to complete the scan.');
   if (omittedResults) notes.push('Omitted ' + omittedResults + ' additional matches to keep the response within the output limit.');
   if (state.directoriesSkipped) notes.push('Skipped ' + state.directoriesSkipped + ' unreadable directories.');
   if (state.filesSkippedByType) notes.push('Skipped ' + state.filesSkippedByType + ' binary or unsupported file types.');
@@ -521,6 +471,7 @@ async function searchTool(args, requestSignal) {
   if (info.isFile()) notes.push('Search was limited to the explicitly selected file.');
   return textResult(output + '\n\n' + notes.join(' '));
 }
+
 async function editTool(args) {
   const settings = await currentSettings();
   if (settings.permissionMode !== 'operator') throw new Error('Workspace is in Safe Mode. Switch to Operator Mode before making changes.');
@@ -659,12 +610,12 @@ export async function listWorkspaceTools() {
     : workspaceTools.filter(tool => tool.name !== 'edit');
 }
 
-export async function handleWorkspaceTool(name, args = {}, options = {}) {
+export async function handleWorkspaceTool(name, args = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return errorResult(new Error('Tool arguments must be an object.'));
   try {
     switch (name) {
       case 'read': return await readTool(args);
-      case 'search': return await searchTool(args, options?.signal);
+      case 'search': return await searchTool(args);
       case 'edit': return await editTool(args);
       case 'web_search': return await webSearchTool(args);
       default: throw new Error('Unknown Workspace MCP tool: ' + String(name));

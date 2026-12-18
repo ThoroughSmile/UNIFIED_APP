@@ -34,7 +34,7 @@ jobs:
         run: python -m pip install -r backend/requirements.txt
       - name: Compile backend
         run: python -m compileall -q backend
-      - name: Run Workspace MCP protocol and large-workspace tests
+      - name: Run Workspace MCP protocol and workspace behavior tests
         working-directory: backend/tests/fixtures/workspace_mcp
         run: npm test
       - name: Run backend tests
