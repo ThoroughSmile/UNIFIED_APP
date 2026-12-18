@@ -172,6 +172,27 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         with self.assertRaises(MCPToolOrchestrationError):
             self.orchestrator.build_catalog()
 
+    def test_chat_stream_emits_data_heartbeats_during_idle_model_phases(self):
+        import asyncio
+        from runtime_adapters import RuntimeEvent
+
+        async def idle_model_stream():
+            await asyncio.sleep(0.06)
+            yield RuntimeEvent("finished", {})
+
+        async def collect():
+            return [
+                event.kind
+                async for event in __import__("app").stream_with_heartbeats(
+                    idle_model_stream(),
+                    interval_seconds=0.01,
+                )
+            ]
+
+        events = asyncio.run(collect())
+        self.assertGreater(events.count("heartbeat"), 0)
+        self.assertEqual(events[-1], "finished")
+
 
     def test_approved_http_server_exposes_tools_without_persistent_connection(self):
         remote_tool = {
