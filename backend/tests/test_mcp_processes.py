@@ -13,6 +13,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from mcp_processes import (
     MCPProcessError,
     MCPProcessSupervisor,
+    ManagedMCPProcess,
     _ensure_node_dependencies,
     build_process_args,
     build_process_creation_flags,
@@ -35,6 +36,27 @@ class MCPProcessSupervisorTests(unittest.TestCase):
             ),
             0,
         )
+
+    def test_windows_process_tree_cleanup_uses_hidden_console_flags(self):
+        class FakeProcess:
+            pid = 123
+
+            @staticmethod
+            def poll():
+                return None
+
+            @staticmethod
+            def wait(timeout):
+                return 0
+
+        with (
+            patch("mcp_processes.os.name", "nt"),
+            patch("mcp_processes.subprocess.run") as run,
+        ):
+            ManagedMCPProcess._terminate_process_tree(FakeProcess(), 1.0)
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000200)
 
     def _node_project(self, *, lockfile=True, node_modules=False):
         temporary = tempfile.TemporaryDirectory()
