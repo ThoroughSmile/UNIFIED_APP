@@ -36,6 +36,171 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _legacy_memory_home(server: Mapping[str, Any]) -> Path | None:
+    """Resolve the old combined MCP's memory directory without executing its code."""
+    if server.get("transport") != "stdio":
+        return None
+    raw_env = server.get("env", {})
+    env = {str(key): str(value) for key, value in raw_env.items()} if isinstance(raw_env, Mapping) else {}
+    cwd_value = str(server.get("cwd") or "").strip()
+    project_candidates: list[Path] = []
+    if cwd_value:
+        candidate = Path(cwd_value).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        project_candidates.append(candidate)
+    for value in [*(server.get("args", []) or []), str(server.get("command") or "")]:
+        script = Path(str(value)).expanduser()
+        if script.name.casefold() == "server.mjs":
+            if not script.is_absolute():
+                script = (project_candidates[0] if project_candidates else Path.cwd()) / script
+            project_candidates.append(script.parent)
+
+    project = None
+    for candidate in project_candidates:
+        try:
+            root = candidate.resolve(strict=True)
+            if not root.is_dir():
+                continue
+            package_path = root / "package.json"
+            server_path = root / "server.mjs"
+            store_path = root / "memory-store.mjs"
+            if any(path.is_symlink() for path in (package_path, server_path, store_path)):
+                continue
+            package = json.loads(package_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(package, dict)
+                and package.get("name") == "unified-local-ai-mcp"
+                and server_path.is_file()
+                and store_path.is_file()
+            ):
+                project = root
+                break
+        except (OSError, json.JSONDecodeError):
+            continue
+    if project is None:
+        return None
+
+    if env.get("MEMORY_HOME", "").strip():
+        memory_home = Path(env["MEMORY_HOME"]).expanduser()
+        if not memory_home.is_absolute():
+            memory_home = project / memory_home
+    elif env.get("UNIFIED_MCP_DATA_DIR", "").strip():
+        data_directory = Path(env["UNIFIED_MCP_DATA_DIR"]).expanduser()
+        if not data_directory.is_absolute():
+            data_directory = project / data_directory
+        memory_home = data_directory / "memory"
+    else:
+        memory_home = project / "data" / "memory"
+    return memory_home.resolve()
+
+
+def migrate_legacy_memory_profiles(
+    legacy_server: Mapping[str, Any],
+    destination_store: "MemoryStore",
+) -> dict[str, Any]:
+    """Copy legacy Unified MCP profiles with SQLite's online backup API; never overwrite."""
+    source_home = _legacy_memory_home(legacy_server)
+    if source_home is None:
+        return {"migrated": False, "profiles": [], "reason": "legacy_store_not_found"}
+    try:
+        home_info = source_home.lstat()
+    except FileNotFoundError:
+        return {"migrated": False, "profiles": [], "reason": "legacy_store_not_found"}
+    if stat.S_ISLNK(home_info.st_mode) or not stat.S_ISDIR(home_info.st_mode):
+        raise MemoryStoreError("The legacy memory directory must be a real directory, not a symbolic link.")
+    source_files_dir = source_home / "MemoryFiles"
+    try:
+        files_info = source_files_dir.lstat()
+    except FileNotFoundError:
+        return {"migrated": False, "profiles": [], "reason": "legacy_profiles_not_found"}
+    if stat.S_ISLNK(files_info.st_mode) or not stat.S_ISDIR(files_info.st_mode):
+        raise MemoryStoreError("The legacy MemoryFiles directory must be a real directory, not a symbolic link.")
+
+    profiles: list[Path] = []
+    for entry in sorted(source_files_dir.iterdir(), key=lambda item: item.name.casefold()):
+        if entry.suffix.casefold() != ".sqlite":
+            continue
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise MemoryStoreError("Legacy memory profile files must be regular files, not symbolic links.")
+        destination_store._validate_filename(entry.name)
+        profiles.append(entry)
+
+    destination_store._ensure_directories()
+    if any(destination_store.files_dir.iterdir()):
+        return {"migrated": False, "profiles": [], "reason": "destination_already_contains_data"}
+    if not profiles:
+        return {"migrated": False, "profiles": [], "reason": "legacy_profiles_empty"}
+
+    destination_files: list[str] = []
+    try:
+        for source in profiles:
+            destination = destination_store.files_dir / source.name
+            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.migrate")
+            source_connection = None
+            destination_connection = None
+            try:
+                source_uri = source.resolve().as_uri() + "?mode=ro"
+                source_connection = sqlite3.connect(source_uri, uri=True, timeout=10)
+                destination_connection = sqlite3.connect(temporary, timeout=10)
+                source_connection.backup(destination_connection)
+                destination_connection.close()
+                destination_connection = None
+                source_connection.close()
+                source_connection = None
+                with temporary.open("rb+") as copied:
+                    os.fsync(copied.fileno())
+                if os.name != "nt":
+                    temporary.chmod(0o600)
+                os.replace(temporary, destination)
+                destination_files.append(source.name)
+            except (OSError, sqlite3.Error) as error:
+                raise MemoryStoreError(
+                    f"Could not safely import legacy memory profile '{source.stem}': {error}"
+                ) from error
+            finally:
+                if destination_connection is not None:
+                    destination_connection.close()
+                if source_connection is not None:
+                    source_connection.close()
+                temporary.unlink(missing_ok=True)
+
+        settings_source = source_home / "memory-settings.json"
+        try:
+            settings_info = settings_source.lstat()
+        except FileNotFoundError:
+            settings_info = None
+        if settings_info is not None:
+            if stat.S_ISLNK(settings_info.st_mode) or not stat.S_ISREG(settings_info.st_mode):
+                raise MemoryStoreError("The legacy memory settings file must be a regular file, not a symbolic link.")
+            if settings_info.st_size > 64 * 1024:
+                raise MemoryStoreError("The legacy memory settings file exceeds the 64 KB limit.")
+            try:
+                raw_settings = json.loads(settings_source.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise MemoryStoreError("The legacy memory settings file could not be read.") from error
+            if not isinstance(raw_settings, dict):
+                raise MemoryStoreError("The legacy memory settings file must contain a JSON object.")
+            active = raw_settings.get("activeMemoryFile")
+            if isinstance(active, str):
+                active = {
+                    "Personal.sqlite": "Save File 1.sqlite",
+                    "Projects.sqlite": "Save File 2.sqlite",
+                    "Reference.sqlite": "Save File 3.sqlite",
+                }.get(active, active)
+            if not isinstance(active, str) or active not in destination_files:
+                active = next((name for name in DEFAULT_MEMORY_FILES if name["fileName"] in destination_files), {}).get(
+                    "fileName", destination_files[0]
+                )
+            destination_store._write_settings({"activeMemoryFile": active})
+        return {"migrated": True, "profiles": destination_files, "source": str(source_home)}
+    except Exception:
+        # Keep already imported files rather than deleting user data. A retry
+        # will detect a non-empty destination and require explicit inspection.
+        raise
+
+
 class MemoryStore:
     """Owns the same portable SQLite format used by the standalone Memory MCP."""
 
