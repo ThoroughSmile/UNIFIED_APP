@@ -387,7 +387,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 from mcp_orchestration import MCPToolOrchestrationError
                 with self.assertRaisesRegex(
                     MCPToolOrchestrationError,
-                    r"Web search could not reach the search provider (ECONNRESET)",
+                    r"Web search could not reach the search provider \(ECONNRESET\)\.",
                 ):
                     orchestrator.execute(
                         catalog,
