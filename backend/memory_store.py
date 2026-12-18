@@ -191,15 +191,34 @@ def migrate_legacy_memory_profiles(
                     "Reference.sqlite": "Save File 3.sqlite",
                 }.get(active, active)
             if not isinstance(active, str) or active not in destination_files:
-                active = next((name for name in DEFAULT_MEMORY_FILES if name["fileName"] in destination_files), {}).get(
-                    "fileName", destination_files[0]
+                active = next(
+                    (item["fileName"] for item in DEFAULT_MEMORY_FILES if item["fileName"] in destination_files),
+                    destination_files[0],
                 )
-            if not settings_existed_before_migration:
+        else:
+            active = next(
+                (item["fileName"] for item in DEFAULT_MEMORY_FILES if item["fileName"] in destination_files),
+                destination_files[0],
+            )
+        if not settings_existed_before_migration:
             destination_store._write_settings({"activeMemoryFile": active})
         return {"migrated": True, "profiles": destination_files, "source": str(source_home)}
     except Exception:
-        # Keep already imported files rather than deleting user data. A retry
-        # will detect a non-empty destination and require explicit inspection.
+        # The destination was empty before migration; remove only the files
+        # created by this attempt so the original source remains untouched and
+        # a corrected import can be retried.
+        for name in destination_files:
+            target = destination_store.files_dir / name
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    Path(str(target) + suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if not settings_existed_before_migration:
+            try:
+                destination_store.settings_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
