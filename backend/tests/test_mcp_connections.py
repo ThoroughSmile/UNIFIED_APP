@@ -135,6 +135,7 @@ class MCPConnectionRegistryTests(unittest.TestCase):
             "integration_role": "workspace",
             "allowed_tools": ["fixture_read"],
         })
+        self.addCleanup(self.registry.disconnect, server["id"])
         first_status = self.registry.connect(server["id"])
         first_process = self.supervisor.get(server["id"])
         self.assertTrue(first_status.connected)
