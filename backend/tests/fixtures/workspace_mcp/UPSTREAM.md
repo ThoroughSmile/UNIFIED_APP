@@ -12,4 +12,4 @@ Test file revisions:
 - tests/protocol.test.mjs: a0bee0ff924f0b9e80791cb46e3e9334800341e7
 - tests/workspace.test.mjs: c82cde7816ed8cd8e41df9a5204e49a472a3e0e3
 
-The mirrored search implementation preserves the pre-diagnosis Workspace behavior. Search timeouts, parallel scanning, and request-cancellation changes are not part of this fixture. The app end-to-end test separately exercises search through the real MCP child process and the real HTTP chat stream.
+The mirrored search implementation preserves the pre-diagnosis Workspace behavior. Search-level timeouts, parallel scanning, and search-level cancellation are not part of this fixture. The server still handles protocol cancellation notifications; the search implementation itself is unchanged. The app end-to-end test separately exercises search through the real MCP child process and the real HTTP chat stream.

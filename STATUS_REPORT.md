@@ -1,69 +1,51 @@
 # AI Workspace — Current Status & Handoff
 
-**Date:** 17 December 2026  
-**Phase:** First-party MCP split implemented; app and installer validated  
-**Current app branch head:** `0039b4c6599fc5f956209ea786b9df3301e5a1d3`  
-**Functional app checkpoint:** `ad14b979a70b398fc3ede8a268a42101891c209d`
+**Date:** 18 December 2026  
+**Phase:** Checkpoint 6 — foundation stabilization and MCP interruption diagnosis  
+**Current app head:** `19afc64d4b44e5eb35dd19d067b486e58d809769`  
+**Current Workspace MCP head:** `a47f4ff37e0028fd4d23fd13371cec9e1bcff08f`  
+**Current Memory MCP head:** `70a643bbc18fb6eb349cea77c32816cc2e3697d2`
 
-## Repositories
+## Repositories and boundaries
 
-- **AI Workspace app:** [UNIFIED_APP](https://github.com/ThoroughSmile/UNIFIED_APP)
-- **Memory MCP:** [NEW-TEST-1](https://github.com/ThoroughSmile/NEW-TEST-1)
-- **Workspace MCP:** [NEW-TEST-2](https://github.com/ThoroughSmile/NEW-TEST-2)
-- **Legacy combined reference:** [UNIFIED_MCP](https://github.com/ThoroughSmile/UNIFIED_MCP) — preserved and not modified.
-- AdventureBot was not touched.
+- **App:** [UNIFIED_APP](https://github.com/ThoroughSmile/UNIFIED_APP)
+- **Memory MCP:** [MemoryMCP](https://github.com/ThoroughSmile/MemoryMCP)
+- **Workspace MCP:** [WorkspaceMCP](https://github.com/ThoroughSmile/WorkspaceMCP)
+- **Legacy combined reference:** [UNIFIED_MCP](https://github.com/ThoroughSmile/UNIFIED_MCP) — untouched.
+- AdventureBot — untouched.
 
-## Architecture
+Memory and Workspace are separate ordinary stdio MCP servers. The app recognizes first-party integrations by package metadata and supplies app-owned data/settings paths. Third-party MCPs continue through the generic discovery, connection, approval, and execution path; no global tool cap or blanket restriction was added.
 
-The app now owns the first-party MCP integration contract. Memory and Workspace are separate ordinary MCP stdio servers, each with its own tools and repository. The app recognizes these first-party integrations through explicit `aiWorkspace.integration` package metadata and supplies their shared app-data/settings paths when launching them.
+## Immediate objective — persistent Workspace MCP chat interruption
 
-Third-party MCPs remain on the generic discovery, permission, connection, and execution path. No app-wide tool caps or blanket restrictions were introduced.
+The reported UI message is not proof that the MCP process crashed. The frontend previously marked a running tool call as “Interrupted” whenever an exception occurred before the terminal SSE `done` event, including stream-processing failures. That catch path also did not cancel a still-open HTTP request, potentially leaving the backend/tool worker running after the UI had stopped consuming the response.
 
-### Memory MCP
+**App fix in `19afc64`:** the chat catch path now distinguishes a deliberate request abort from an unexpected stream failure. A non-terminal failure cancels the active fetch; running tool calls are reported as failed with the actual error instead of being labelled as if the response simply ended. Deliberate user cancellation remains “Interrupted.” This is a concrete lifecycle correction, but the exact trigger on the user's machine has not yet been identified.
 
-Tools: `recall`, `remember`.
+The backend already wraps the complete model → MCP → model stream in SSE heartbeats, surfaces unexpected backend exceptions, and requires the explicit terminal event. Windows process creation also suppresses unwanted console windows.
 
-The Memory MCP and the app Memory screen use the same SQLite profile files. The existing categories, explicit/automatic save modes, and three default profiles (`Save File 1/2/3`) are retained. The app owns profile selection, creation, copying, deletion, and dashboard operations; the MCP handles model-facing recall and saves.
+### Search behavior preserved
 
-When the new Memory MCP is imported, the app checks any configured legacy combined MCP and safely copies its profile databases using SQLite's backup API. It preserves the selected profile, leaves the old source databases untouched, and does not overwrite a destination that already contains data. Migration failures are surfaced rather than silently discarding the old data.
+The unverified search change that introduced a 30-second cutoff, parallel scanning, and search-level cancellation was removed. `WorkspaceMCP/workspace.mjs` and its tests are restored to their pre-diagnosis baseline. The app CI fixture now mirrors that exact source and tests. Do not reintroduce search behavior changes without reproducing and measuring a specific failure.
 
-### Workspace MCP
+## Validation
 
-Tools: `read`, `search`, `edit`, `web_search`.
+**App cross-platform run:** [Run 50214994202](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50214994202), commit `19afc64`.
 
-The Workspace server was rewritten around the app's settings contract. It retains compact default reads, indexed line-range reads with sequential fallback for very large files, focused query excerpts, repeated-call guards, bounded recursive search, binary/generated-folder exclusions, precise edit operations, and web search.
+Windows and Ubuntu test jobs passed. Each ran the Workspace MCP protocol/workspace tests and all 289 backend tests; the Windows suite had one platform-specific skip. Both passed the managed llama.cpp install/import/launch/chat/shutdown smoke test and the production frontend build.
 
-Safe Mode does not advertise `edit`; Operator Mode does. The app reconnects a live Workspace MCP after a mode change so its discovered tool list updates. Restricted mode checks canonical paths to prevent traversal and symlink escapes. Existing access mode, permission mode, workspace root, and read limits are migrated from a configured legacy combined MCP.
+The new end-to-end regression starts the actual Workspace MCP Node child under the app's process supervisor, invokes the production OpenAI-compatible adapter using a local deterministic SSE model endpoint, reconstructs a fragmented function call, executes a search over a 1,201-file fixture over stdio, returns the tool result to the second model request, and consumes the chat response over a real loopback TCP/SSE route through its terminal `done` event. The test passed on Windows and Ubuntu using the restored search implementation.
 
-A final protocol audit caught and fixed a real server issue: Workspace's `tools/list` handler still referenced the pre-split static list instead of the new Safe/Operator-aware tool-list function. The actual stdio server is now covered by a protocol test, not only function-level tests.
+**Important limit of that regression:** the model endpoint is a deterministic test responder, not a real LLM. The E2E proves the application adapter, stream lifecycle, orchestration, stdio server, search, and response reinsertion work together for the tested request. It does not prove the user's actual model will choose the same tool call or that the user's installed setup is correct.
 
-## App integration
+**Memory MCP:** [Run 50203500728](https://github.com/ThoroughSmile/MemoryMCP/actions/runs/50203500728) passed. The Memory server's stdio protocol test covers `recall` and `remember`.
 
-- Added and persisted explicit first-party integration roles during local-folder discovery.
-- Injected app-owned storage/settings paths only into the two first-party MCP processes. Generic third-party MCP process environments are unchanged.
-- Replaced the old package-specific Memory dashboard bridge with the app-owned Python SQLite store, preserving the existing Memory API/UI response shape.
-- Removed the retired `backend/unified_mcp_tools.py` bridge from the app.
-- Added one-time legacy Memory database and Workspace settings migration.
-- Added tests for app Memory routes, old-profile import, active-profile preservation, Workspace settings migration, process environment isolation, and Workspace tool-list refresh.
-- The app still starts local MCPs using ordinary stdio JSON-RPC. Both new projects have no third-party npm dependencies and are launched directly through Node so npm output cannot contaminate the protocol stream.
+**Workspace MCP standalone CI:** its own Actions runs continue failing before any runner steps initialize. This is a runner/workflow limitation, not a reported Node test failure. The exact current Workspace source and tests are run as part of App CI on Windows and Ubuntu, and passed there.
 
-## Validation — passing
+**Windows installer:** the installer job in App run #50214994202 is still in progress at the Tauri development-host check. The existing `windows-latest` release asset predates commit `19afc64`; do not treat it as containing the frontend stream fix. Update this report with the new installer result and checksum when that job completes.
 
-**AI Workspace app:** [Run 50202353700](https://github.com/ThoroughSmile/UNIFIED_APP/actions/runs/50202353700) passed on Windows and Ubuntu. This includes backend tests, frontend production builds, managed llama.cpp smoke tests, the Windows Tauri installer build, and the packaged-backend sidecar smoke test. The workflow also uploaded the installer and published the `windows-latest` release.
+## Remaining live verification
 
-**Latest Windows installer:** [Download Local-AI-Workspace-Setup.exe](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)  
-SHA-256: `c6ec4a5113361d148e721e38945db47900d5b37fb90c01ac1e6e420e0e027892`
+A literal 100% guarantee cannot be established remotely: the user's exact installed app, selected local Workspace MCP folder, real model, and original search request have not been run together. The app launches the locally imported MCP project folder; it does not bundle the Workspace MCP source. A stale local folder can therefore continue running older code even when the app installer is current.
 
-The installer was built from the functional app checkpoint `ad14b979...`. The subsequent app commits only changed `STATUS_REPORT.md`; the installer therefore contains the current functional code.
-
-**Memory and Workspace protocol matrix:** [Run 50203223265](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50203223265) passed on Windows and Ubuntu with Node 22.16 and 24.21. It ran the actual Memory and Workspace stdio server tests, including discovery fallback, initialize, tools/list, Safe/Operator tool visibility, and a Memory `remember`/`recall` round-trip. The temporary Workspace validation mirror was then removed.
-
-**Memory repository after cleanup:** [Run 50203500728](https://github.com/ThoroughSmile/NEW-TEST-1/actions/runs/50203500728) passed on Windows and Ubuntu with Node 22.16 and 24.21 after the temporary Workspace mirror was deleted. The Memory repository is cleanly standalone again.
-
-**Workspace repository CI limitation:** [NEW-TEST-2](https://github.com/ThoroughSmile/NEW-TEST-2) contains its own test suite and workflow, but its GitHub Actions jobs are currently failing before any runner steps initialize. The exact Workspace source and protocol tests passed in the cross-platform validation run above; that run is explicitly a validation mirror, not a claim that NEW-TEST-2's own runner succeeded.
-
-## Remaining live check
-
-The application and both servers are implemented and CI-validated, but they have not yet been tested together on the user's installed machine. The next practical step is to clone each MCP repository locally, then use **MCP Servers → Add local server folder** in AI Workspace to import each project folder. Confirm that Memory shows `recall`/`remember`, Workspace shows `read`/`search`/`web_search` in Safe Mode, and `edit` appears after switching to Operator Mode. Confirm any old profiles are visible before disabling or removing the legacy combined server.
-
-Do not delete the legacy `UNIFIED_MCP` repository or alter AdventureBot. Keep remaining changes limited to a failure reproduced during the live import/use check.
+Once the current installer is published, the single required user-environment check is to update the already-imported Workspace MCP folder **in place** to the current [WorkspaceMCP main branch](https://github.com/ThoroughSmile/WorkspaceMCP), preserving its folder path, reconnect it in the app, and repeat the exact search that previously interrupted. No changes to the legacy `UNIFIED_MCP` repository or AdventureBot are required.
