@@ -1303,15 +1303,21 @@ export default function App() {
       }
       if (streamErrorMessage) throw new Error(streamErrorMessage);
     } catch (error) {
+      const requestWasAborted = controller.signal.aborted || error?.name === "AbortError";
+      // If event parsing or UI handling failed while the HTTP stream was still
+      // active, stop the request so its backend/MCP worker does not keep running
+      // after the chat UI has abandoned the response.
+      if (!streamCompleted && !requestWasAborted) controller.abort();
+
       if (toolCalls.length) {
         toolCalls = toolCalls.map((call) => call.status === "running"
           ? {
             ...call,
-            status: streamCompleted ? "failed" : "interrupted",
+            status: requestWasAborted ? "interrupted" : "failed",
             reason: call.reason || (
-              streamCompleted
-                ? (error.message || "The backend reported a chat/tool failure.")
-                : "The response ended before this tool call returned."
+              requestWasAborted
+                ? "The chat was stopped before this tool call returned."
+                : (error?.message || "The chat stream failed before this tool call returned.")
             ),
           }
           : call);
@@ -1324,7 +1330,7 @@ export default function App() {
           interrupted: !streamCompleted,
         },
       });
-      if (error.name !== "AbortError") setChatError(error.message);
+      if (!requestWasAborted) setChatError(error?.message || "The chat stream failed.");
     } finally {
       if (targetConversationId) {
         try {
