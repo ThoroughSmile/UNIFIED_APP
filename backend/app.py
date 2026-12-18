@@ -1264,7 +1264,11 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -1282,7 +1286,43 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 3
-MCP_TOOL_SSE_HEARTBEAT_SECONDS = 10.0
+MCP_TOOL_SSE_HEARTBEAT_SECONDS = 5.0
+
+
+async def stream_with_heartbeats(source: Any, *, interval_seconds: float | None = None):
+    """Keep every phase of an SSE chat alive, including model prefill and MCP work."""
+    interval = interval_seconds or MCP_TOOL_SSE_HEARTBEAT_SECONDS
+    if interval <= 0:
+        raise ValueError("SSE heartbeat interval must be positive.")
+    iterator = source.__aiter__()
+    pending: asyncio.Task | None = None
+    try:
+        pending = asyncio.create_task(anext(iterator))
+        while True:
+            completed, _ = await asyncio.wait({pending}, timeout=interval)
+            if not completed:
+                yield RuntimeEvent("heartbeat", {"stage": "chat_stream"})
+                continue
+            try:
+                event = pending.result()
+            except StopAsyncIteration:
+                return
+            yield event
+            pending = asyncio.create_task(anext(iterator))
+    finally:
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            try:
+                await pending
+            except BaseException:
+                pass
+        close = getattr(iterator, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except BaseException:
+                pass
 
 
 async def stream_chat_events_with_mcp_tools(
@@ -1485,15 +1525,9 @@ async def stream_chat_events_with_mcp_tools(
                     )
                 )
                 try:
-                    while not tool_task.done():
-                        completed, _pending = await asyncio.wait(
-                            {tool_task},
-                            timeout=MCP_TOOL_SSE_HEARTBEAT_SECONDS,
-                        )
-                        if not completed:
-                            # Keep the chat's SSE response alive while a local
-                            # or remote MCP server performs a longer operation.
-                            yield RuntimeEvent("heartbeat", {"stage": "mcp_tool"})
+                    # stream_with_heartbeats() keeps the outer SSE alive while
+                    # this worker runs, without coupling tool execution to the
+                    # lifetime of any one streamed model chunk.
                     result = await asyncio.shield(tool_task)
                 except (asyncio.CancelledError, GeneratorExit):
                     cancel_event.set()
@@ -1662,13 +1696,14 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         body = build_chat_request_body(request, chat_messages)
 
         try:
-            async for event in stream_chat_events_with_mcp_tools(
+            event_source = stream_chat_events_with_mcp_tools(
                 runtime_adapter,
                 body,
                 None,
                 mcp_tool_catalog,
                 mcp_tool_orchestrator,
-            ):
+            )
+            async for event in stream_with_heartbeats(event_source):
                 sample_resource_tracking(resource_tracking)
                 if isinstance(event, RuntimeStreamError):
                     error_message = event.message
@@ -1679,9 +1714,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 data = event.data
 
                 if event.kind == "heartbeat":
-                    # SSE comments are ignored by the UI parser but keep
-                    # intermediate HTTP transports from closing an idle stream.
-                    yield ": keep-alive\n\n"
+                    # Use a data frame rather than a comment-only keepalive so
+                    # embedded webviews and intermediaries see active traffic.
+                    yield make_event({"type": "heartbeat", "stage": data.get("stage", "chat_stream")})
                 elif event.kind == "progress":
                     if data.get("stage") == "prompt_processing":
                         if data.get("progress") == 0:
