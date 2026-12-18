@@ -1373,6 +1373,9 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             async def stream_chat(self, payload, *, fallback_payload=None):
                 self.requests.append(dict(payload))
                 if len(self.requests) == 1:
+                    # Simulate a quiet prefill phase; the HTTP SSE must still
+                    # emit data heartbeats before the first model event.
+                    await asyncio.sleep(0.06)
                     self.assert_tool_request(payload, alias)
                     yield RuntimeEvent("tool_call_requested", {
                         "id": "call-approved-1",
@@ -1425,6 +1428,7 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             patch.object(workspace_module, "get_runtime_snapshot", fake_snapshot),
             patch.object(workspace_module, "create_runtime_adapter", fake_adapter_factory),
             patch.object(workspace_module, "mcp_tool_orchestrator", orchestrator),
+            patch.object(workspace_module, "MCP_TOOL_SSE_HEARTBEAT_SECONDS", 0.01),
         ):
             response = self.client.post("/api/chat/stream", json={
                 "model": "test/model",
@@ -1443,6 +1447,8 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             for block in response.text.split("\n\n")
             if "data:" in block
         ]
+        self.assertTrue(any(event.get("type") == "heartbeat" for event in events))
+        self.assertTrue(any(event.get("type") == "done" for event in events))
         tool_events = [event["call"] for event in events if event.get("type") == "tool_call"]
         self.assertEqual(len(tool_events), 2)
         self.assertEqual(tool_events[-1]["status"], "complete")
