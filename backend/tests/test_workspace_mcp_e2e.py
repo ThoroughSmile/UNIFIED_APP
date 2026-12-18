@@ -285,18 +285,18 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         access_log=False,
                         lifespan="off",
                     )
-                    server = uvicorn.Server(config)
-                    server_thread = threading.Thread(target=server.run, daemon=True)
+                    uvicorn_server = uvicorn.Server(config)
+                    server_thread = threading.Thread(target=uvicorn_server.run, daemon=True)
                     server_thread.start()
                     try:
                         deadline = time.monotonic() + 10
-                        while not server.started and time.monotonic() < deadline:
+                        while not uvicorn_server.started and time.monotonic() < deadline:
                             if not server_thread.is_alive():
                                 self.fail("The TCP test server exited before becoming ready.")
                             time.sleep(0.01)
-                        self.assertTrue(server.started, "The TCP test server did not become ready.")
-                        self.assertTrue(server.servers, "Uvicorn did not expose its bound server socket.")
-                        port = server.servers[0].sockets[0].getsockname()[1]
+                        self.assertTrue(uvicorn_server.started, "The TCP test server did not become ready.")
+                        self.assertTrue(uvicorn_server.servers, "Uvicorn did not expose its bound server socket.")
+                        port = uvicorn_server.servers[0].sockets[0].getsockname()[1]
 
                         async def collect_live_events():
                             events = []
@@ -325,7 +325,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         with patch.object(workspace_module, "LOCAL_API_PORT", port):
                             chat_events = asyncio.run(collect_live_events())
                     finally:
-                        server.should_exit = True
+                        uvicorn_server.should_exit = True
                         server_thread.join(timeout=10)
                         self.assertFalse(server_thread.is_alive(), "The TCP test server did not shut down.")
 
