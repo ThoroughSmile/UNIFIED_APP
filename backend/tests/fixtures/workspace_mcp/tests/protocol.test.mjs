@@ -17,7 +17,7 @@ test('real stdio server follows app discovery, initialize and dynamic tools/list
   const settingsPath = path.join(data, 'workspace-settings.json');
   await mkdir(workspace, { recursive: true });
   await mkdir(data, { recursive: true });
-  await writeFile(path.join(workspace, 'search-target.txt'), 'protocol marker line\\nsearch integration works\\n');
+  await writeFile(path.join(workspace, 'search-target.txt'), 'protocol marker line\nsearch integration works\n');
   const settings = {
     schemaVersion: 2,
     accessMode: 'restricted',
@@ -83,7 +83,7 @@ test('real stdio server follows app discovery, initialize and dynamic tools/list
       params: { name: 'search', arguments: { query: 'protocol marker' } },
     });
     assert.equal(searchResult.result?.isError, undefined);
-    assert.match(searchResult.result.content[0].text, /search-target\\.txt:1: protocol marker line/);
+    assert.match(searchResult.result.content[0].text, /search-target\.txt:1: protocol marker line/);
   } finally {
     child.stdin.end();
     lines.close();
