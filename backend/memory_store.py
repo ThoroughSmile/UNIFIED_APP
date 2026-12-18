@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import stat
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -76,8 +77,8 @@ class MemoryStore:
     def _profile_path(self, file_name: Any) -> Path:
         self._ensure_directories()
         safe_name = self._validate_filename(file_name)
-        target = (self.files_dir / safe_name).resolve()
-        if target.parent != self.files_dir.resolve():
+        target = self.files_dir / safe_name
+        if target.parent.resolve() != self.files_dir.resolve():
             raise MemoryStoreError("The selected memory file is outside the MemoryFiles folder.")
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(str(target) + suffix)
@@ -120,11 +121,25 @@ class MemoryStore:
         except (OSError, sqlite3.Error) as error:
             raise MemoryStoreError(f"Could not open memory profile '{Path(str(file_name)).stem}': {error}") from error
 
+    @contextmanager
+    def _database(self, file_name: Any):
+        db = self._connect(file_name)
+        try:
+            yield db
+        finally:
+            db.close()
+
     @staticmethod
     def _settings_object(value: Any) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise MemoryStoreError("The memory settings file must contain a JSON object.")
         active = MemoryStore._validate_filename(value.get("activeMemoryFile"))
+        legacy_names = {
+            "Personal.sqlite": "Save File 1.sqlite",
+            "Projects.sqlite": "Save File 2.sqlite",
+            "Reference.sqlite": "Save File 3.sqlite",
+        }
+        active = legacy_names.get(active, active)
         return {"schemaVersion": 3, "activeMemoryFile": active}
 
     def _read_settings(self) -> dict[str, Any]:
@@ -171,7 +186,7 @@ class MemoryStore:
             if legacy.exists() and not current.exists():
                 legacy.replace(current)
         for profile in DEFAULT_MEMORY_FILES:
-            with self._connect(profile["fileName"]):
+            with self._database(profile["fileName"]):
                 pass
         settings = self._read_settings()
         if not self._profile_path(settings["activeMemoryFile"]).exists():
@@ -188,7 +203,7 @@ class MemoryStore:
             file_name = entry.name
             try:
                 file_info = entry.stat()
-                with self._connect(file_name) as db:
+                with self._database(file_name) as db:
                     count = int(db.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"])
             except (OSError, sqlite3.Error) as error:
                 raise MemoryStoreError(f"Could not inspect memory profile '{entry.stem}'.") from error
@@ -216,7 +231,7 @@ class MemoryStore:
     def list_memories(self, file_name: str) -> dict[str, Any]:
         safe = self._validate_filename(file_name)
         try:
-            with self._connect(safe) as db:
+            with self._database(safe) as db:
                 rows = db.execute("""
                     SELECT id, category, scope, title, content, created_at, updated_at, source
                     FROM memories ORDER BY updated_at DESC, title COLLATE NOCASE
@@ -246,7 +261,7 @@ class MemoryStore:
         target = self._profile_path(file_name)
         if target.exists():
             raise MemoryStoreError(f'A memory file named "{file_name}" already exists.')
-        with self._connect(file_name):
+        with self._database(file_name):
             pass
         return {"fileName": file_name, "fullPath": str(target)}
 
@@ -352,7 +367,7 @@ class MemoryStore:
         if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
             raise MemoryStoreError("Select between 1 and 100 memories to copy.")
         try:
-            with self._connect(source) as db:
+            with self._database(source) as db:
                 placeholders = ",".join("?" for _ in ids)
                 rows = db.execute(f"""
                     SELECT category, scope, title, content, created_at, updated_at, source
@@ -361,7 +376,7 @@ class MemoryStore:
             if not rows:
                 raise MemoryStoreError("None of the selected memories were found.")
             copied = skipped = 0
-            with self._connect(target) as db:
+            with self._database(target) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     for row in rows:
