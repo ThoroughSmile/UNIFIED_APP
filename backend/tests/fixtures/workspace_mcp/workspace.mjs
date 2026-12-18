@@ -102,8 +102,17 @@ export const workspaceTools = [
 function textResult(text) {
   return { content: [{ type: 'text', text: String(text) }] };
 }
+function errorMessage(error) {
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string' && error.message.trim()) return error.message.trim();
+    if (typeof error.code === 'string' && error.code.trim()) return 'The tool failed (' + error.code.trim() + ').';
+    if (typeof error.name === 'string' && error.name.trim()) return 'The tool failed (' + error.name.trim() + ').';
+  }
+  return 'The tool failed with a non-standard error object.';
+}
 function errorResult(error) {
-  return { isError: true, content: [{ type: 'text', text: error?.message || String(error) }] };
+  return { isError: true, content: [{ type: 'text', text: errorMessage(error) }] };
 }
 function within(root, candidate) {
   const relative = path.relative(root, candidate);
@@ -577,27 +586,54 @@ function parseWebResults(html, count) {
   }
   return output;
 }
+function findNetworkError(error) {
+  let current = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const name = typeof current.name === 'string' ? current.name : '';
+    const code = typeof current.code === 'string' ? current.code : '';
+    if (name === 'TimeoutError' || name === 'AbortError'
+      || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+      return { timedOut: true, code: code || null };
+    }
+    if (/^[A-Z][A-Z0-9_]{1,63}$/.test(code)) return { timedOut: false, code };
+    current = current.cause;
+  }
+  return { timedOut: false, code: null };
+}
 async function webSearchTool(args) {
   const query = String(args.query || '').trim();
   if (!query || query.length > 300) throw new Error('Search query must be between 1 and 300 characters.');
   const count = Number.isInteger(args.count) ? args.count : 5;
   if (count < 1 || count > WEB_RESULT_LIMIT) throw new Error('Result count must be between 1 and ' + WEB_RESULT_LIMIT + '.');
-  const response = await fetch(SEARCH_URL, {
-    method: 'POST',
-    signal: AbortSignal.timeout(12000),
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-      'Accept': 'text/html,application/xhtml+xml',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Referer': SEARCH_URL,
-    },
-    body: new URLSearchParams({ q: query, kl: 'us-en' }),
-  });
-  const html = await response.text();
-  if (response.status === 202 || response.status === 429 || /anomaly-modal|bot challenge/i.test(html)) throw new Error('The search provider temporarily blocked this request. Try again shortly.');
-  if (!response.ok) throw new Error('The search provider returned HTTP ' + response.status + '.');
+
+  let response;
+  let html;
+  try {
+    response = await fetch(SEARCH_URL, {
+      method: 'POST',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Referer': SEARCH_URL,
+      },
+      body: new URLSearchParams({ q: query, kl: 'us-en' }),
+    });
+    html = await response.text();
+  } catch (error) {
+    const networkError = findNetworkError(error);
+    if (networkError.timedOut) return errorResult('Web search timed out while contacting the search provider.');
+    const suffix = networkError.code ? ' (' + networkError.code + ')' : '';
+    return errorResult('Web search could not reach the search provider' + suffix + '.');
+  }
+
+  if (response.status === 202 || response.status === 429 || /anomaly-modal|bot challenge/i.test(html)) {
+    return errorResult('The search provider temporarily blocked this request. Try again shortly.');
+  }
+  if (!response.ok) return errorResult('The search provider returned HTTP ' + response.status + '.');
   const results = parseWebResults(html, count);
-  if (!results.length) throw new Error('The search provider returned no readable results. It may be temporarily unavailable.');
+  if (!results.length) return errorResult('The search provider returned no readable results. It may be temporarily unavailable.');
   return textResult(('Web search results for "' + query + '":\n\n' + results.map((item, index) =>
     (index + 1) + '. ' + item.title + '\n   ' + item.url + (item.snippet ? '\n   ' + item.snippet : '')
   ).join('\n\n')).slice(0, MAX_WEB_OUTPUT_CHARS));

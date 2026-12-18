@@ -109,6 +109,27 @@ class MCPToolOrchestratorTests(unittest.TestCase):
             ("project-server", "read_file", {"path": "README.md"}),
         ])
 
+    def test_mcp_is_error_result_becomes_a_readable_tool_failure(self):
+        catalog = self.orchestrator.build_catalog()
+        alias = catalog.definitions[0]["function"]["name"]
+        self.registry.call_tool = lambda *_args, **_kwargs: {
+            "server_id": "project-server",
+            "tool": "read_file",
+            "result": {
+                "isError": True,
+                "content": [{
+                    "type": "text",
+                    "text": "Web search could not reach the search provider (ECONNRESET).",
+                }],
+            },
+        }
+
+        with self.assertRaisesRegex(
+            MCPToolOrchestrationError,
+            "Web search could not reach the search provider \(ECONNRESET\)",
+        ):
+            self.orchestrator.execute(catalog, alias, {"path": "README.md"})
+
     def test_unrecognized_model_function_name_is_rejected(self):
         catalog = self.orchestrator.build_catalog()
 

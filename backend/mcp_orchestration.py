@@ -24,6 +24,29 @@ class MCPToolOrchestrationError(RuntimeError):
     """The model-facing MCP tool catalog or routing request is invalid."""
 
 
+def _mcp_error_text(result: Mapping[str, Any]) -> str:
+    """Extract human-readable MCP error text without coercing objects to strings."""
+    content = result.get("content")
+    messages: list[str] = []
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            value = block.get("text")
+            if isinstance(value, str) and value.strip():
+                messages.append(value.strip())
+            elif isinstance(value, Mapping):
+                nested = value.get("message")
+                if isinstance(nested, str) and nested.strip():
+                    messages.append(nested.strip())
+    if messages:
+        return "\n".join(messages)[:600]
+    message = result.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()[:600]
+    return "The MCP server reported that this tool call failed without a readable error message."
+
+
 @dataclass(frozen=True)
 class MCPToolTarget:
     server_id: str
@@ -236,18 +259,31 @@ class MCPToolOrchestrator:
             if approved_for_call:
                 call_options["approved_for_call"] = True
             if target.transport == "http":
-                return self.discovery_service.call_tool(
+                result = self.discovery_service.call_tool(
                     target.server_id,
                     target.tool_name,
                     arguments,
                     **call_options,
                 )
-            return self.connection_registry.call_tool(
-                target.server_id,
-                target.tool_name,
-                arguments,
-                **call_options,
-            )
+            else:
+                result = self.connection_registry.call_tool(
+                    target.server_id,
+                    target.tool_name,
+                    arguments,
+                    **call_options,
+                )
+
+            # MCP tool errors are returned in a normal JSON-RPC result with
+            # isError=true. They must become failed tool events, not successful
+            # outputs containing an opaque error object.
+            tool_result = result.get("result") if isinstance(result, Mapping) else None
+            if isinstance(tool_result, Mapping) and tool_result.get("isError") is True:
+                raise MCPToolOrchestrationError(_mcp_error_text(tool_result))
+            if isinstance(result, Mapping) and result.get("isError") is True:
+                raise MCPToolOrchestrationError(_mcp_error_text(result))
+            return result
+        except MCPToolOrchestrationError:
+            raise
         except Exception:
             # Let the caller present a generic failure; do not pass transport or
             # process diagnostics to the model as if they were tool output.
