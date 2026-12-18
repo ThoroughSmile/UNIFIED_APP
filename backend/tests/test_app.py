@@ -1300,12 +1300,14 @@ class MCPChatOrchestrationTests(unittest.TestCase):
 
         async def exercise():
             with patch.object(workspace_module, "MCP_TOOL_SSE_HEARTBEAT_SECONDS", 0.01):
-                events = workspace_module.stream_chat_events_with_mcp_tools(
-                    adapter,
-                    {"messages": []},
-                    None,
-                    catalog,
-                    orchestrator,
+                events = workspace_module.stream_with_heartbeats(
+                    workspace_module.stream_chat_events_with_mcp_tools(
+                        adapter,
+                        {"messages": []},
+                        None,
+                        catalog,
+                        orchestrator,
+                    )
                 )
                 started_event = await anext(events)
                 self.assertEqual(started_event.kind, "tool_started")
