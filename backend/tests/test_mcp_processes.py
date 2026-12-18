@@ -15,10 +15,27 @@ from mcp_processes import (
     MCPProcessSupervisor,
     _ensure_node_dependencies,
     build_process_args,
+    build_process_creation_flags,
 )
 
 
 class MCPProcessSupervisorTests(unittest.TestCase):
+    def test_windows_mcp_children_do_not_create_visible_console_windows(self):
+        flags = build_process_creation_flags(
+            platform="nt",
+            no_window_flag=0x08000000,
+            new_group_flag=0x00000200,
+        )
+        self.assertEqual(flags, 0x08000200)
+        self.assertEqual(
+            build_process_creation_flags(
+                platform="posix",
+                no_window_flag=0x08000000,
+                new_group_flag=0x00000200,
+            ),
+            0,
+        )
+
     def _node_project(self, *, lockfile=True, node_modules=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
