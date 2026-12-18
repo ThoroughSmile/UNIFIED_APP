@@ -5,12 +5,15 @@ import asyncio
 import json
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+import httpx
+import uvicorn
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -193,22 +196,62 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         return_value={"model_load_time_ms": None},
                     ),
                 ):
-                    client = TestClient(workspace_module.app, base_url="http://127.0.0.1:8000")
-                    chat_response = client.post("/api/chat/stream", json={
-                        "model": "fixture-model",
-                        "messages": [{
-                            "role": "user",
-                            "content": "Search the workspace for the sentinel.",
-                        }],
-                    })
+                    # Exercise the desktop's real TCP/SSE path instead of
+                    # TestClient's in-process buffered response handling.
+                    config = uvicorn.Config(
+                        app,
+                        host="127.0.0.1",
+                        port=0,
+                        log_config=None,
+                        log_level="critical",
+                        access_log=False,
+                        lifespan="off",
+                    )
+                    server = uvicorn.Server(config)
+                    server_thread = threading.Thread(target=server.run, daemon=True)
+                    server_thread.start()
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not server.started and time.monotonic() < deadline:
+                            if not server_thread.is_alive():
+                                self.fail("The TCP test server exited before becoming ready.")
+                            time.sleep(0.01)
+                        self.assertTrue(server.started, "The TCP test server did not become ready.")
+                        self.assertTrue(server.servers, "Uvicorn did not expose its bound server socket.")
+                        port = server.servers[0].sockets[0].getsockname()[1]
 
-                self.assertEqual(chat_response.status_code, 200)
+                        async def collect_live_events():
+                            events = []
+                            async with httpx.AsyncClient(
+                                timeout=httpx.Timeout(20.0, read=None)
+                            ) as client:
+                                async with client.stream(
+                                    "POST",
+                                    f"http://127.0.0.1:{port}/api/chat/stream",
+                                    json={
+                                        "model": "fixture-model",
+                                        "messages": [{
+                                            "role": "user",
+                                            "content": "Search the workspace for the sentinel.",
+                                        }],
+                                    },
+                                ) as response:
+                                    self.assertEqual(response.status_code, 200)
+                                    async for line in response.aiter_lines():
+                                        if line.startswith("data:"):
+                                            events.append(json.loads(line[5:].strip()))
+                            return events
+
+                        # The production loopback middleware requires the exact
+                        # local API port; bind an ephemeral port for test isolation.
+                        with patch.object(workspace_module, "LOCAL_API_PORT", port):
+                            chat_events = asyncio.run(collect_live_events())
+                    finally:
+                        server.should_exit = True
+                        server_thread.join(timeout=10)
+                        self.assertFalse(server_thread.is_alive(), "The TCP test server did not shut down.")
+
                 self.assertEqual(len(adapter.requests), 2)
-                chat_events = [
-                    json.loads(block.split("data:", 1)[1].strip())
-                    for block in chat_response.text.split("\n\n")
-                    if "data:" in block
-                ]
                 self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
                 self.assertTrue(any(
                     event.get("type") == "delta"
