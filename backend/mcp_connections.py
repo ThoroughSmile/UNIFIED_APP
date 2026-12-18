@@ -6,9 +6,12 @@ change, health failure, or application shutdown.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import stat
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mcp_discovery import _redact_value, _secret_values
@@ -30,6 +33,15 @@ MAX_TOOL_ARGUMENT_BYTES = 256 * 1024
 MAX_TOOL_RESULT_BYTES = 512 * 1024
 MCP_TOOL_CALL_TIMEOUT = 60.0
 MCP_READ_TOOL_CALL_TIMEOUT = 120.0
+_WORKSPACE_SOURCE_SUFFIXES = frozenset({".mjs", ".js", ".cjs"})
+_WORKSPACE_SOURCE_MANIFESTS = frozenset({"package.json", "package-lock.json"})
+_WORKSPACE_SOURCE_IGNORED_DIRS = frozenset({
+    ".git", "node_modules", "tests", "coverage", "dist", "build", ".cache",
+    ".venv", "venv", "__pycache__", "data",
+})
+MAX_WORKSPACE_SOURCE_FILES = 2_000
+MAX_WORKSPACE_SOURCE_FILE_BYTES = 4 * 1024 * 1024
+MAX_WORKSPACE_SOURCE_TOTAL_BYTES = 32 * 1024 * 1024
 
 
 class MCPConnectionRegistryError(RuntimeError):
@@ -63,6 +75,7 @@ class MCPConnectionStatus:
 @dataclass
 class _ConnectionEntry:
     connection: MCPStdioConnection
+    source_fingerprint: str | None = None
 
 
 class MCPConnectionRegistry:
@@ -84,6 +97,101 @@ class MCPConnectionRegistry:
                 self._server_locks[server_id] = lock
             return lock
 
+
+    @staticmethod
+    def _workspace_source_fingerprint(server: dict[str, Any]) -> str | None:
+        """Fingerprint executable files for a first-party Workspace MCP.
+
+        Stdio servers keep imported code in a child process. Replacing files
+        on disk does not update that process, so it must not be reused after
+        its source tree changes.
+        """
+        if server.get("integration_role") != "workspace":
+            return None
+        cwd = server.get("cwd")
+        if not isinstance(cwd, str) or not cwd.strip():
+            raise MCPConnectionRegistryError(
+                "Workspace MCP source location could not be verified."
+            )
+        root = Path(cwd).expanduser()
+        try:
+            root_info = root.stat()
+        except OSError as error:
+            raise MCPConnectionRegistryError(
+                "Workspace MCP source location could not be accessed for version verification."
+            ) from error
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise MCPConnectionRegistryError(
+                "Workspace MCP source location is not a directory."
+            )
+
+        digest = hashlib.sha256()
+        pending = [root]
+        source_files: list[Path] = []
+        total_bytes = 0
+        while pending:
+            directory = pending.pop()
+            try:
+                entries = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+            except OSError as error:
+                raise MCPConnectionRegistryError(
+                    "Workspace MCP source files could not be enumerated for version verification."
+                ) from error
+            for candidate in entries:
+                try:
+                    info = candidate.lstat()
+                except OSError as error:
+                    raise MCPConnectionRegistryError(
+                        "Workspace MCP source files changed or became inaccessible during version verification."
+                    ) from error
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if candidate.name.casefold() not in _WORKSPACE_SOURCE_IGNORED_DIRS:
+                        pending.append(candidate)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if (
+                    candidate.suffix.casefold() not in _WORKSPACE_SOURCE_SUFFIXES
+                    and candidate.name.casefold() not in _WORKSPACE_SOURCE_MANIFESTS
+                ):
+                    continue
+                if info.st_size > MAX_WORKSPACE_SOURCE_FILE_BYTES:
+                    raise MCPConnectionRegistryError(
+                        f"Workspace MCP source file '{candidate.name}' exceeds the 4 MiB verification limit."
+                    )
+                total_bytes += info.st_size
+                if total_bytes > MAX_WORKSPACE_SOURCE_TOTAL_BYTES:
+                    raise MCPConnectionRegistryError(
+                        "Workspace MCP source exceeds the 32 MiB verification limit."
+                    )
+                source_files.append(candidate)
+                if len(source_files) > MAX_WORKSPACE_SOURCE_FILES:
+                    raise MCPConnectionRegistryError(
+                        "Workspace MCP source contains too many files to verify safely."
+                    )
+        if not source_files:
+            raise MCPConnectionRegistryError(
+                "No executable Workspace MCP source files were found at its configured location."
+            )
+
+        for candidate in sorted(
+            source_files,
+            key=lambda item: item.relative_to(root).as_posix().casefold(),
+        ):
+            relative = candidate.relative_to(root).as_posix()
+            try:
+                content = candidate.read_bytes()
+            except OSError as error:
+                raise MCPConnectionRegistryError(
+                    "Workspace MCP source files could not be read for version verification."
+                ) from error
+            digest.update(relative.encode("utf-8"))
+            digest.update(b"|")
+            digest.update(len(content).to_bytes(8, "big"))
+            digest.update(content)
+        return digest.hexdigest()
 
     def _load_server(self, server_id: str) -> dict[str, Any]:
         try:
@@ -138,6 +246,7 @@ class MCPConnectionRegistry:
             raise MCPConnectionRegistryError("The MCP server ID is invalid.")
         with self._server_operation_lock(server_id):
             current = self._load_server(server_id)
+            source_fingerprint = self._workspace_source_fingerprint(current)
             transport = current.get("transport")
             if current.get("enabled") is not True:
                 raise MCPStdioServerDisabledError("The MCP server is disabled.")
@@ -149,9 +258,18 @@ class MCPConnectionRegistry:
             with self._lock:
                 existing = self._connections.get(server_id)
             if existing:
-                if existing.connection.is_running and existing.connection.server_definition == current:
+                if (
+                    existing.connection.is_running
+                    and existing.connection.server_definition == current
+                    and existing.source_fingerprint == source_fingerprint
+                ):
                     return self._status(server_id, existing.connection)
-                self._close_entry(server_id, existing, reason="stale_connection")
+                reason = (
+                    "workspace_source_changed"
+                    if existing.source_fingerprint != source_fingerprint
+                    else "stale_connection"
+                )
+                self._close_entry(server_id, existing, reason=reason)
 
             connection = self.stdio_probe.open_connection(server_id)
             try:
@@ -160,6 +278,10 @@ class MCPConnectionRegistry:
                     raise MCPConnectionRegistryError(
                         "The MCP server configuration changed during connection setup; retry the connection."
                     )
+                if self._workspace_source_fingerprint(latest) != source_fingerprint:
+                    raise MCPConnectionRegistryError(
+                        "Workspace MCP source changed during connection setup; discard this process and retry."
+                    )
                 if not connection.is_running:
                     raise MCPConnectionRegistryError(
                         "The MCP process exited during connection setup."
@@ -167,7 +289,10 @@ class MCPConnectionRegistry:
             except Exception:
                 connection.close()
                 raise
-            entry = _ConnectionEntry(connection=connection)
+            entry = _ConnectionEntry(
+                connection=connection,
+                source_fingerprint=source_fingerprint,
+            )
             with self._lock:
                 self._connections[server_id] = entry
             return self._status(server_id, connection)
@@ -253,6 +378,24 @@ class MCPConnectionRegistry:
                 return self._close_entry(server_id, entry, reason=reason)
             if current != entry.connection.server_definition:
                 return self._close_entry(server_id, entry, reason="configuration_changed")
+
+            try:
+                current_fingerprint = self._workspace_source_fingerprint(current)
+            except MCPConnectionRegistryError:
+                self._close_entry(server_id, entry, reason="source_verification_failed")
+                raise
+            if current_fingerprint != entry.source_fingerprint:
+                self._close_entry(server_id, entry, reason="workspace_source_changed")
+                try:
+                    # The child has imported the old code; restart before the
+                    # current tools are advertised to the model.
+                    return self.connect(server_id)
+                except Exception as error:
+                    return self._status(
+                        server_id,
+                        None,
+                        reason=f"workspace_source_restart_failed: {str(error)[:240]}",
+                    )
             return self._status(server_id, entry.connection)
 
     def list_status(self) -> list[dict[str, Any]]:
@@ -414,9 +557,14 @@ class MCPConnectionRegistry:
                 cancel_event=cancel_event,
             )
             latest_server = self._load_server(server_id)
-            if latest_server != current_server or not connection.is_running:
+            latest_fingerprint = self._workspace_source_fingerprint(latest_server)
+            if (
+                latest_server != current_server
+                or latest_fingerprint != entry.source_fingerprint
+                or not connection.is_running
+            ):
                 raise MCPConnectionRegistryError(
-                    "The MCP server or its permissions changed during tool execution; discard the result."
+                    "The MCP server, its source files, or its permissions changed during tool execution; discard the result."
                 )
             if not isinstance(result, dict):
                 raise MCPConnectionRegistryError("The MCP tool returned an invalid result object.")

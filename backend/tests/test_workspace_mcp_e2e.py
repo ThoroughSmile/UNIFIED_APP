@@ -35,14 +35,17 @@ FIXTURE_ROOT = BACKEND_ROOT / "tests" / "fixtures" / "workspace_mcp"
 
 
 class EmptyCredentialStore:
+    def __init__(self):
+        self.values = {}
+
     def set_secret(self, reference, value):
-        raise AssertionError("This fixture does not need credentials.")
+        self.values[reference] = value
 
     def get_secret(self, reference):
-        return None
+        return self.values.get(reference)
 
     def delete_secret(self, reference):
-        return None
+        self.values.pop(reference, None)
 
 
 @unittest.skipUnless(shutil.which("node") or shutil.which("node.exe"), "Node.js is required for the Workspace MCP integration test.")
@@ -59,6 +62,25 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
             app_data = root / "app-data"
             workspace.mkdir()
             app_data.mkdir()
+
+            web_search_html = (
+                '<div class="result results_links results_links_deep">'
+                '<h2><a class="result__a" href="https://example.com/workspace-web-search">'
+                'Workspace MCP web search fixture</a></h2>'
+                '<a class="result__snippet">The stdio web_search path returned this source.</a>'
+                '</div>'
+            )
+            fetch_preload = root / "mock-web-search.mjs"
+            preload_source = (
+                "const html = " + json.dumps(web_search_html) + ";\n"
+                + "globalThis.fetch = async (url, options) => {\n"
+                + "  if (String(url) !== 'https://html.duckduckgo.com/html/') throw new Error('Unexpected search URL.');\n"
+                + "  const query = new URLSearchParams(options?.body || '').get('q');\n"
+                + "  if (query === 'force object network error') throw { code: 'ECONNRESET', message: { detail: 'fixture transport failure' } };\n"
+                + "  return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });\n"
+                + "};\n"
+            )
+            fetch_preload.write_text(preload_source, encoding="utf-8")
 
             for index in range(1200):
                 (workspace / f"project-{index:04d}.txt").write_text(
@@ -81,7 +103,8 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 "args": ["server.mjs"],
                 "cwd": str(FIXTURE_ROOT),
                 "integration_role": "workspace",
-                "allowed_tools": ["search"],
+                "env": {"NODE_OPTIONS": f"--import={fetch_preload.as_uri()}"},
+                "allowed_tools": ["search", "web_search"],
             })
 
             settings_path = (
@@ -149,35 +172,59 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                                 tools = payload.get("tools")
                                 if not isinstance(tools, list) or not tools:
                                     raise AssertionError("The app did not offer connected MCP tools to the model.")
-                                alias = tools[0]["function"]["name"]
+                                file_search = next(
+                                    (item for item in tools if "Search file names and text contents" in item["function"].get("description", "")),
+                                    None,
+                                )
+                                web_search = next(
+                                    (item for item in tools if "Search the public internet" in item["function"].get("description", "")),
+                                    None,
+                                )
+                                if file_search is None or web_search is None:
+                                    raise AssertionError("The app did not offer both approved Workspace search tools.")
                                 frames = [
-                                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
-                                        "index": 0,
-                                        "id": "e2e-search-call",
-                                        "type": "function",
-                                        "function": {
-                                            "name": alias,
-                                            "arguments": '{"query":"end to end ',
+                                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "e2e-search-call",
+                                            "type": "function",
+                                            "function": {
+                                                "name": file_search["function"]["name"],
+                                                "arguments": '{"query":"end to end search sentinel","path":"."}',
+                                            },
                                         },
-                                    }]}}]},
-                                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
-                                        "index": 0,
-                                        "function": {
-                                            "arguments": 'search sentinel","path":"."}',
+                                        {
+                                            "index": 1,
+                                            "id": "e2e-web-search-call",
+                                            "type": "function",
+                                            "function": {
+                                                "name": web_search["function"]["name"],
+                                                "arguments": '{"query":"desktop web search end-to-end","count":2}',
+                                            },
                                         },
-                                    }]}}]},
+                                    ]}}]},
                                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
                                 ]
                             elif request_number == 2:
                                 messages = payload.get("messages", [])
-                                tool_message = messages[-1] if messages else {}
-                                if tool_message.get("role") != "tool":
-                                    raise AssertionError("The MCP result was not returned to the model.")
-                                if "zz-final-search-target.txt:1: end to end search sentinel" not in tool_message.get("content", ""):
-                                    raise AssertionError("The model did not receive the real MCP search result.")
+                                tool_messages = [item for item in messages if item.get("role") == "tool"]
+                                if len(tool_messages) != 2:
+                                    raise AssertionError("The app did not return both MCP tool results to the model.")
+                                file_message = next(
+                                    (item for item in tool_messages if "zz-final-search-target.txt:1: end to end search sentinel" in item.get("content", "")),
+                                    None,
+                                )
+                                web_message = next(
+                                    (item for item in tool_messages if "Workspace MCP web search fixture" in item.get("content", "")),
+                                    None,
+                                )
+                                if file_message is None:
+                                    raise AssertionError("The model did not receive the real Workspace file-search result.")
+                                if web_message is None or "https://example.com/workspace-web-search" not in web_message.get("content", ""):
+                                    raise AssertionError("The model did not receive the real Workspace web_search result.")
                                 frames = [
                                     {"choices": [{"index": 0, "delta": {
-                                        "content": "The Workspace MCP found the requested file."
+                                        "content": "The Workspace MCP found the file and returned a web source."
                                     }}]},
                                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                                 ]
@@ -283,7 +330,20 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         self.assertFalse(server_thread.is_alive(), "The TCP test server did not shut down.")
 
                 self.assertEqual(len(ModelHandler.requests), 2)
-                self.assertIn("zz-final-search-target.txt:1: end to end search sentinel", ModelHandler.requests[1]["messages"][-1]["content"])
+                returned_tool_messages = [
+                    item for item in ModelHandler.requests[1]["messages"]
+                    if item.get("role") == "tool"
+                ]
+                self.assertEqual(len(returned_tool_messages), 2)
+                self.assertTrue(any(
+                    "zz-final-search-target.txt:1: end to end search sentinel" in item.get("content", "")
+                    for item in returned_tool_messages
+                ))
+                self.assertTrue(any(
+                    "Workspace MCP web search fixture" in item.get("content", "")
+                    and "https://example.com/workspace-web-search" in item.get("content", "")
+                    for item in returned_tool_messages
+                ))
                 self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
                 self.assertTrue(any(
                     event.get("type") == "delta"
@@ -294,11 +354,46 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                     event["call"] for event in chat_events
                     if event.get("type") == "tool_call"
                 ]
+                completed_tool_events = [
+                    call for call in tool_events if call.get("status") == "complete"
+                ]
+                self.assertEqual(len(completed_tool_events), 2)
                 self.assertTrue(any(
-                    call.get("status") == "complete"
-                    and "end to end search sentinel" in call.get("output", "")
-                    for call in tool_events
+                    "end to end search sentinel" in call.get("output", "")
+                    for call in completed_tool_events
                 ))
+                self.assertTrue(any(
+                    "Workspace MCP web search fixture" in call.get("output", "")
+                    and "https://example.com/workspace-web-search" in call.get("output", "")
+                    for call in completed_tool_events
+                ))
+
+                failed_web_result = registry.call_tool(
+                    server["id"],
+                    "web_search",
+                    {"query": "force object network error"},
+                )["result"]
+                self.assertTrue(failed_web_result.get("isError"))
+                self.assertEqual(
+                    failed_web_result["content"][0]["text"],
+                    "Web search could not reach the search provider (ECONNRESET).",
+                )
+
+                catalog = orchestrator.build_catalog()
+                web_alias = next(
+                    alias for alias, target in catalog.targets.items()
+                    if target.tool_name == "web_search"
+                )
+                from mcp_orchestration import MCPToolOrchestrationError
+                with self.assertRaisesRegex(
+                    MCPToolOrchestrationError,
+                    r"Web search could not reach the search provider (ECONNRESET)",
+                ):
+                    orchestrator.execute(
+                        catalog,
+                        web_alias,
+                        {"query": "force object network error"},
+                    )
                 self.assertTrue(any(event.get("type") == "done" for event in chat_events))
             finally:
                 if "model_server" in locals():

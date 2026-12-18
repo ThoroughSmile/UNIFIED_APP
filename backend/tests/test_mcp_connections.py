@@ -115,6 +115,44 @@ class MCPConnectionRegistryTests(unittest.TestCase):
         self.assertIsNone(self.supervisor.get(server["id"]))
         self.assertFalse(self.registry.disconnect(server["id"]).connected)
 
+    def test_workspace_source_update_restarts_the_retained_child_automatically(self):
+        source_root = Path(self.temp_dir.name) / "workspace-mcp-source"
+        source_root.mkdir()
+        for filename, content in (
+            ("package.json", '{"name":"workspace-mcp-fixture","aiWorkspace":{"integration":"workspace"}}'),
+            ("server.mjs", "// source revision one"),
+            ("workspace.mjs", "export const revision = 1;"),
+            ("workspace-core.mjs", "export const coreRevision = 1;"),
+        ):
+            (source_root / filename).write_text(content, encoding="utf-8")
+
+        server = self.service.create_server({
+            "name": "Workspace source reload fixture",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": ["-u", "-c", SERVER_SCRIPT],
+            "cwd": str(source_root),
+            "integration_role": "workspace",
+            "allowed_tools": ["fixture_read"],
+        })
+        first_status = self.registry.connect(server["id"])
+        first_process = self.supervisor.get(server["id"])
+        self.assertTrue(first_status.connected)
+        self.assertIsNotNone(first_process)
+
+        (source_root / "workspace.mjs").write_text(
+            "export const revision = 2;",
+            encoding="utf-8",
+        )
+        refreshed_status = self.registry.status(server["id"])
+        refreshed_process = self.supervisor.get(server["id"])
+
+        self.assertTrue(refreshed_status.connected)
+        self.assertIsNot(first_process, refreshed_process)
+        self.assertFalse(first_process.is_running)
+        self.assertTrue(refreshed_process.is_running)
+        self.assertNotEqual(first_status.connected_at, refreshed_status.connected_at)
+
     def test_tool_invocation_is_denied_until_explicitly_approved(self):
         server = self.create_stdio_server()
         self.registry.connect(server["id"])
