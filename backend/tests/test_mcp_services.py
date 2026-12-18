@@ -18,6 +18,7 @@ from mcp_services import (  # noqa: E402
     MCPServerValidator,
     OSKeyringCredentialStore,
     CredentialStoreError,
+    public_server_record,
 )
 
 
@@ -331,10 +332,7 @@ class MCPServerValidatorTests(unittest.TestCase):
             "args": ["server.mjs"], "integration_role": "memory",
         })
         self.assertEqual(memory["integration_role"], "memory")
-        self.assertEqual(MCPConfigService(
-            MCPConfigRepository(Path(tempfile.gettempdir()) / "unused-server-config.json"),
-            MemoryCredentialStore(),
-        )._validator.public_server_record(memory)["integration_role"], "memory")
+        self.assertEqual(public_server_record(memory)["integration_role"], "memory")
         with self.assertRaisesRegex(MCPConfigError, "must be memory or workspace"):
             MCPServerValidator.normalize({
                 "name": "Invalid", "command": "node", "integration_role": "combined",
