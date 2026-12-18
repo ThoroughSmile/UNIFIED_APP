@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Only the newest commit for a branch should consume CI/package runners or
+# publish the mutable windows-latest release asset.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
     name: Python 3.11 · Node 22.12 · ${{ matrix.os }}
@@ -72,6 +78,7 @@ jobs:
         run: npm run build
 
   desktop-windows-package:
+    needs: checks
     name: Windows desktop installer and release
     runs-on: windows-latest
     timeout-minutes: 40
