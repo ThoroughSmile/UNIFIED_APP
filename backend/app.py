@@ -1901,7 +1901,7 @@ def _mcp_server_record(server_id: str) -> dict[str, Any]:
 
 @app.get("/api/mcp/servers")
 def list_mcp_servers() -> dict:
-    """List UI-safe MCP metadata plus supported Unified MCP controls."""
+    """List UI-safe MCP metadata plus controls for first-party AI Workspace MCP integrations."""
     try:
         raw_config = mcp_config_service.repository.load()
         raw_servers = raw_config.get("servers", [])
@@ -1978,7 +1978,7 @@ def get_mcp_workspace_controls(server_id: str) -> dict:
     except (OSError, ValueError, json.JSONDecodeError, WorkspaceMCPIntegrationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if controls is None:
-        raise HTTPException(status_code=404, detail="This server is not a recognized Unified MCP installation.")
+        raise HTTPException(status_code=404, detail="This server is not an AI Workspace Workspace MCP integration.")
     return {"workspace_controls": controls}
 
 

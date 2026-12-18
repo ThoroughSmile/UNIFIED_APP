@@ -10,6 +10,7 @@ sys.path.insert(0, str(TEST_BACKEND))
 
 from fastapi.testclient import TestClient
 import app as workspace_module
+from memory_store import MemoryStore  # noqa: E402
 from mcp_services import (  # noqa: E402
     MCPConfigConflictError,
     MCPConfigError,
@@ -553,6 +554,8 @@ class MCPApiRouteTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="workspace-mcp-api-")
         self.original_service = workspace_module.mcp_config_service
+        self.original_memory_store = workspace_module.memory_store
+        workspace_module.memory_store = MemoryStore(Path(self.temp_dir.name) / "memory")
         workspace_module.mcp_config_service = MCPConfigService(
             MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"), MemoryCredentialStore()
         )
@@ -562,6 +565,7 @@ class MCPApiRouteTests(unittest.TestCase):
     def tearDown(self):
         self.client_context.__exit__(None, None, None)
         workspace_module.mcp_config_service = self.original_service
+        workspace_module.memory_store = self.original_memory_store
         self.temp_dir.cleanup()
 
     def test_routes_create_list_patch_and_delete_without_returning_secrets(self):
@@ -643,6 +647,53 @@ class MCPApiRouteTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
         self.assertIn("must use HTTPS", response.json()["detail"])
+
+    def test_memory_mcp_routes_use_app_owned_profiles_and_keep_response_contract(self):
+        created = self.client.post("/api/mcp/servers", json={
+            "name": "Memory MCP",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["server.mjs"],
+            "cwd": self.temp_dir.name,
+            "integration_role": "memory",
+        })
+        self.assertEqual(created.status_code, 200)
+        server = created.json()["server"]
+        self.assertEqual(server["integration_role"], "memory")
+
+        listed = self.client.get("/api/mcp/servers").json()["servers"]
+        memory_server = next(item for item in listed if item["id"] == server["id"])
+        self.assertTrue(memory_server["memory_supported"])
+
+        state_response = self.client.get("/api/memory/state", params={"server_id": server["id"]})
+        self.assertEqual(state_response.status_code, 200)
+        state = state_response.json()["state"]
+        self.assertEqual(state["activeMemoryFile"], "Save File 1.sqlite")
+        self.assertEqual(len(state["files"]), 3)
+
+        saved = self.client.post("/api/memory/memories", json={
+            "server_id": server["id"],
+            "fileName": "Save File 1.sqlite",
+            "category": "project",
+            "scope": "MCP rebuild",
+            "title": "Shared store",
+            "content": "The app and Memory MCP use the same SQLite profile database.",
+            "source": "manual",
+        })
+        self.assertEqual(saved.status_code, 200)
+        entries = self.client.get("/api/memory/memories", params={
+            "server_id": server["id"], "fileName": "Save File 1.sqlite",
+        })
+        self.assertEqual(entries.status_code, 200)
+        self.assertEqual(entries.json()["memories"][0]["title"], "Shared store")
+
+    def test_memory_api_refuses_servers_without_memory_integration_role(self):
+        created = self.client.post("/api/mcp/servers", json={
+            "name": "Generic MCP", "transport": "stdio", "command": "node",
+        })
+        server_id = created.json()["server"]["id"]
+        response = self.client.get("/api/memory/state", params={"server_id": server_id})
+        self.assertEqual(response.status_code, 404)
 
     def test_routes_return_not_found_for_missing_server(self):
         response = self.client.delete("/api/mcp/servers/missing")

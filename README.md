@@ -58,7 +58,7 @@ Requirements:
 
 - Windows 10 or later.
 - Python 3.11 or newer.
-- Node.js 22.12 or newer.
+- Node.js 22.16 or newer.
 - Rust 1.94 or newer (install through [rustup](https://rustup.rs)).
 
 1. Run `setup.bat` to install or update Python, the desktop sidecar builder, and frontend dependencies.
@@ -96,3 +96,13 @@ Frontend production build from `frontend/`:
 Build the Windows installer from `frontend/`:
 
     npm run desktop:build
+
+
+## Built-in MCP integrations
+
+The application’s first-party tools are split into two independent local MCP servers. Add the Memory MCP and Workspace MCP project folders through **MCP Servers → Add local server folder**. Their `package.json` metadata lets the app identify each integration and provide the shared data directory/settings contract.
+
+- **Memory MCP** — `recall` and `remember`; profile files and active-profile selection are shared with the app’s Memory screen.
+- **Workspace MCP** — `read`, `search`, `edit`, and `web_search`; its settings are managed by the app’s Workspace controls.
+
+Both use ordinary MCP stdio, so they can also be connected to other MCP-compatible clients. Third-party MCPs continue to use the standard generic integration path.
