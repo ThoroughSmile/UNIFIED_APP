@@ -1,6 +1,7 @@
 """End-to-end tests for the real Workspace MCP through the app's stdio stack."""
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import tempfile
@@ -12,10 +13,14 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app import stream_chat_events_with_mcp_tools
 from mcp_connections import MCPConnectionRegistry
+from mcp_discovery import MCPDiscoveryService
+from mcp_orchestration import MCPToolOrchestrator
 from mcp_processes import MCPProcessSupervisor
 from mcp_services import MCPConfigRepository, MCPConfigService
 from mcp_stdio import MCPStdioProbe
+from runtime_adapters import RuntimeEvent
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +122,70 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 )
                 self.assertIn("Searched 1201 files.", output)
                 self.assertTrue(registry.status(server["id"]).connected)
+
+                # Verify the complete model -> real MCP search -> model result
+                # loop, not only a direct registry tool invocation.
+                discovery = MCPDiscoveryService(config_service, probe, http_probe=None)
+                orchestrator = MCPToolOrchestrator(config_service, registry, discovery)
+                catalog = orchestrator.build_catalog()
+                alias = catalog.definitions[0]["function"]["name"]
+
+                class FakeModelAdapter:
+                    api_mode = "openai_compatible"
+
+                    def __init__(self):
+                        self.requests = []
+
+                    async def stream_chat(self, payload):
+                        self.requests.append(payload)
+                        if len(self.requests) == 1:
+                            yield RuntimeEvent("tool_call_requested", {
+                                "id": "e2e-search-call",
+                                "name": alias,
+                                "arguments": {
+                                    "query": "end to end search sentinel",
+                                    "path": ".",
+                                },
+                            })
+                            yield RuntimeEvent("finished", {})
+                            return
+
+                        tool_message = payload["messages"][-1]
+                        if tool_message.get("role") != "tool":
+                            raise AssertionError("Search output was not returned to the model.")
+                        if "zz-final-search-target.txt:1: end to end search sentinel" not in tool_message.get("content", ""):
+                            raise AssertionError("The model did not receive the real MCP search result.")
+                        yield RuntimeEvent("text_delta", {
+                            "content": "The Workspace MCP found the requested file."
+                        })
+                        yield RuntimeEvent("finished", {})
+
+                adapter = FakeModelAdapter()
+
+                async def run_model_tool_roundtrip():
+                    return [
+                        event
+                        async for event in stream_chat_events_with_mcp_tools(
+                            adapter,
+                            {"messages": [{"role": "user", "content": "Search for the sentinel."}]},
+                            None,
+                            catalog,
+                            orchestrator,
+                        )
+                    ]
+
+                chat_events = asyncio.run(run_model_tool_roundtrip())
+                self.assertEqual(len(adapter.requests), 2)
+                self.assertTrue(any(
+                    event.kind == "tool_succeeded"
+                    and "zz-final-search-target.txt:1: end to end search sentinel" in event.data.get("output", "")
+                    for event in chat_events
+                ))
+                self.assertTrue(any(
+                    event.kind == "text_delta"
+                    and event.data.get("content") == "The Workspace MCP found the requested file."
+                    for event in chat_events
+                ))
             finally:
                 registry.disconnect_all()
                 supervisor.stop_all()
