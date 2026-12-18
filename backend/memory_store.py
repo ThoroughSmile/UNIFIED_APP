@@ -161,7 +161,10 @@ class MemoryStore:
             raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             raise MemoryStoreError("The memory settings file could not be read.") from error
-        return self._settings_object(raw)
+        settings = self._settings_object(raw)
+        if raw.get("activeMemoryFile") != settings["activeMemoryFile"]:
+            return self._write_settings(settings)
+        return settings
 
     def _write_settings(self, value: Mapping[str, Any]) -> dict[str, Any]:
         self._ensure_directories()
