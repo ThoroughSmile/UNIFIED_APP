@@ -1319,8 +1319,12 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                 self.assertEqual(heartbeat.kind, "heartbeat")
 
                 orchestrator.release.set()
-                succeeded = await asyncio.wait_for(anext(events), timeout=1)
-                self.assertEqual(succeeded.kind, "tool_succeeded")
+                while True:
+                    completed_event = await asyncio.wait_for(anext(events), timeout=1)
+                    if completed_event.kind == "heartbeat":
+                        continue
+                    self.assertEqual(completed_event.kind, "tool_succeeded")
+                    break
                 await events.aclose()
 
         asyncio.run(exercise())
