@@ -347,7 +347,7 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
                 self.assertTrue(any(
                     event.get("type") == "delta"
-                    and event.get("content") == "The Workspace MCP found the requested file."
+                    and event.get("content") == "The Workspace MCP found the file and returned a web source."
                     for event in chat_events
                 ))
                 tool_events = [
