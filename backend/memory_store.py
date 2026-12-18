@@ -256,7 +256,7 @@ class MemoryStore:
     def create_file(self, label: str) -> dict[str, Any]:
         if not isinstance(label, str) or not label.strip() or len(label.strip()) > 70:
             raise MemoryStoreError("Memory file name must be between 1 and 70 characters.")
-        clean = re.sub(r"[\\/:*?"<>|]", " ", label.strip())
+        clean = re.sub(r'[\\\\/:*?"<>|]', " ", label.strip())
         clean = re.sub(r"\s+", " ", clean).rstrip(". ").strip()
         clean = re.sub(r"\.sqlite$", "", clean, flags=re.IGNORECASE)
         if not clean:
