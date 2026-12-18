@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import shutil
 import tempfile
@@ -134,43 +135,84 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 discovery = MCPDiscoveryService(config_service, probe, http_probe=None)
                 orchestrator = MCPToolOrchestrator(config_service, registry, discovery)
 
-                class FakeModelAdapter:
-                    api_mode = "openai_compatible"
+                class ModelHandler(BaseHTTPRequestHandler):
+                    requests = []
 
-                    def __init__(self):
-                        self.requests = []
+                    def do_POST(self):
+                        try:
+                            length = int(self.headers.get("Content-Length", "0"))
+                            payload = json.loads(self.rfile.read(length))
+                            type(self).requests.append(payload)
+                            request_number = len(type(self).requests)
 
-                    async def stream_chat(self, payload):
-                        self.requests.append(payload)
-                        if len(self.requests) == 1:
-                            await asyncio.sleep(0.06)
-                            alias = payload["tools"][0]["function"]["name"]
-                            yield RuntimeEvent("tool_call_requested", {
-                                "id": "e2e-search-call",
-                                "name": alias,
-                                "arguments": {
-                                    "query": "end to end search sentinel",
-                                    "path": ".",
-                                },
-                            })
-                            yield RuntimeEvent("finished", {})
-                            return
+                            if request_number == 1:
+                                tools = payload.get("tools")
+                                if not isinstance(tools, list) or not tools:
+                                    raise AssertionError("The app did not offer connected MCP tools to the model.")
+                                alias = tools[0]["function"]["name"]
+                                frames = [
+                                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                                        "index": 0,
+                                        "id": "e2e-search-call",
+                                        "type": "function",
+                                        "function": {
+                                            "name": alias,
+                                            "arguments": '{"query":"end to end ',
+                                        },
+                                    }]}}]},
+                                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                                        "index": 0,
+                                        "function": {
+                                            "arguments": 'search sentinel","path":"."}',
+                                        },
+                                    }]}}]},
+                                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                                ]
+                            elif request_number == 2:
+                                messages = payload.get("messages", [])
+                                tool_message = messages[-1] if messages else {}
+                                if tool_message.get("role") != "tool":
+                                    raise AssertionError("The MCP result was not returned to the model.")
+                                if "zz-final-search-target.txt:1: end to end search sentinel" not in tool_message.get("content", ""):
+                                    raise AssertionError("The model did not receive the real MCP search result.")
+                                frames = [
+                                    {"choices": [{"index": 0, "delta": {
+                                        "content": "The Workspace MCP found the requested file."
+                                    }}]},
+                                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                                ]
+                            else:
+                                raise AssertionError("The app made an unexpected extra model request.")
 
-                        tool_message = payload["messages"][-1]
-                        if tool_message.get("role") != "tool":
-                            raise AssertionError("Search output was not returned to the model.")
-                        if "zz-final-search-target.txt:1: end to end search sentinel" not in tool_message.get("content", ""):
-                            raise AssertionError("The model did not receive the real MCP search result.")
-                        yield RuntimeEvent("text_delta", {
-                            "content": "The Workspace MCP found the requested file."
-                        })
-                        yield RuntimeEvent("usage", {
-                            "prompt_tokens": 20,
-                            "completion_tokens": 9,
-                        })
-                        yield RuntimeEvent("finished", {})
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            for frame in frames:
+                                self.wfile.write(("data: " + json.dumps(frame) + "\\n\\n").encode("utf-8"))
+                                self.wfile.flush()
+                            self.wfile.write(b"data: [DONE]\\n\\n")
+                            self.wfile.flush()
+                        except Exception as error:
+                            self.send_error(500, str(error))
 
-                adapter = FakeModelAdapter()
+                    def log_message(self, _format, *_args):
+                        return
+
+                ModelHandler.requests = []
+                model_server = ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler)
+                model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
+                model_thread.start()
+                model_base_url = f"http://127.0.0.1:{model_server.server_address[1]}"
+
+                async def fake_snapshot():
+                    return {
+                        "connected": True,
+                        "api_mode": "openai_compatible",
+                        "base_url": model_base_url,
+                    }
+
 
                 async def fake_snapshot():
                     return {
@@ -188,7 +230,6 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                     patch.object(workspace_module, "mcp_discovery_service", discovery),
                     patch.object(workspace_module, "mcp_tool_orchestrator", orchestrator),
                     patch.object(workspace_module, "get_runtime_snapshot", fake_snapshot),
-                    patch.object(workspace_module, "create_runtime_adapter", fake_adapter_factory),
                     patch.object(workspace_module, "MCP_TOOL_SSE_HEARTBEAT_SECONDS", 0.01),
                     patch.object(
                         workspace_module.llama_runtime_manager,
@@ -251,7 +292,8 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                         server_thread.join(timeout=10)
                         self.assertFalse(server_thread.is_alive(), "The TCP test server did not shut down.")
 
-                self.assertEqual(len(adapter.requests), 2)
+                self.assertEqual(len(ModelHandler.requests), 2)
+                self.assertIn("zz-final-search-target.txt:1: end to end search sentinel", ModelHandler.requests[1]["messages"][-1]["content"])
                 self.assertTrue(any(event.get("type") == "heartbeat" for event in chat_events))
                 self.assertTrue(any(
                     event.get("type") == "delta"
@@ -269,6 +311,10 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                 ))
                 self.assertTrue(any(event.get("type") == "done" for event in chat_events))
             finally:
+                if "model_server" in locals():
+                    model_server.shutdown()
+                    model_server.server_close()
+                    model_thread.join(timeout=5)
                 registry.disconnect_all()
                 supervisor.stop_all()
 
