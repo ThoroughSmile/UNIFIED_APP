@@ -126,17 +126,17 @@ test('search finds a late match in a large workspace without serially timing out
   await Promise.all(Array.from({ length: 1200 }, (_, index) =>
     writeFile(
       path.join(workspace, 'entry-' + String(index).padStart(4, '0') + '.txt'),
-      'ordinary workspace content ' + index + '\\n',
+      'ordinary workspace content ' + index + '\n',
     ),
   ));
-  await writeFile(path.join(workspace, 'zzzz-final-target.txt'), 'final-search-sentinel\\n');
+  await writeFile(path.join(workspace, 'zzzz-final-target.txt'), 'final-search-sentinel\n');
 
   const started = Date.now();
   const result = await handleWorkspaceTool('search', { query: 'final-search-sentinel', limit: 5 });
   const elapsed = Date.now() - started;
 
   assert.equal(result.isError, undefined);
-  assert.match(result.content[0].text, /zzzz-final-target\\.txt:1: final-search-sentinel/);
+  assert.match(result.content[0].text, /zzzz-final-target\.txt:1: final-search-sentinel/);
   assert.doesNotMatch(result.content[0].text, /30-second search budget/);
   assert.ok(elapsed < 25000, 'the 1,201-file search should finish inside the app tool timeout');
 });
