@@ -1,7 +1,8 @@
 # AI Workspace — Current Status & Handoff
 
 **Date:** 18 December 2026  
-**App main:** `d19146584b418547b99ab49b11992b0931b8b920`  
+**App main:** `4d1839d3635cc51b2221bf280355e3751bfdb615` (status-only follow-up)  
+**Functional app code:** `d19146584b418547b99ab49b11992b0931b8b920`  
 **Workspace MCP main:** `37bc3f04d1e178106202a1a1f694bd8aa6abaaf5`  
 **Memory MCP main:** `70a643bbc18fb6eb349cea77c32816cc2e3697d2`
 
@@ -33,16 +34,16 @@ Workspace search implementation is unchanged; the prior 30-second cutoff/paralle
 
 Both Windows and Ubuntu jobs passed:
 - Workspace MCP protocol/workspace/web_search tests, including successful result parsing, object-shaped fetch failure, and timeout reporting.
-- All 290 backend tests, including the orchestrator regression verifying an MCP `isError: true` result becomes a readable tool failure.
+- All 290 backend tests, including the orchestrator regression verifying an MCP `isError: true` result becomes a readable tool failure. The Windows suite had one platform-specific skip.
 - Managed llama.cpp install/import/launch/chat/shutdown smoke test.
 - Production frontend build.
 
-The web-search regression tests mock provider responses; they validate parsing and error propagation without relying on an external search provider being available during CI.
+The Windows and Ubuntu job logs explicitly show the new web_search failure regression tests and the app-side `isError` propagation test passing. The web-search tests mock provider responses; they validate parsing and error propagation without relying on an external search provider being available during CI.
 
-**Installer status:** The Windows installer/release job for run #50219019354 is still running its Tauri host check. The previously published installer predates these latest app changes and must not be treated as containing the `isError` handling fix. Update this report with the new installer URL/checksum after packaging and sidecar smoke tests finish.
+**Windows installer status:** The installer job in run #50219019354 passed dependency installation and the Tauri development-host check. It is currently building the Windows desktop installer; the packaged-backend health/shutdown smoke test and release publication are still pending. The previously published installer predates the app-side `isError` fix and must not be treated as containing it. Update this report with the new installer URL/checksum when packaging and sidecar smoke tests finish.
 
 ## Next required local sync
 
-The app launches the separately imported Workspace MCP folder; it does not bundle that project’s source. Update the existing `WorkspaceMCP-main` folder **in place** to the current [WorkspaceMCP main](https://github.com/ThoroughSmile/WorkspaceMCP), preserving its configured folder path, then reconnect it. Install the new app build once the current release job completes.
+The app launches the separately imported Workspace MCP folder; it does not bundle that project’s source. Once the new installer is published, update the existing `WorkspaceMCP-main` folder **in place** to the current [WorkspaceMCP main](https://github.com/ThoroughSmile/WorkspaceMCP), preserving its configured folder path, install the new app build, and reconnect the server. Then repeat the original web_search request.
 
-The exact original search should then be repeated. No changes to the legacy combined MCP or AdventureBot are needed.
+No changes to the legacy combined MCP or AdventureBot are needed.
