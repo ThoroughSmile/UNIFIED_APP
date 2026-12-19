@@ -262,9 +262,17 @@ class MCPToolOrchestrator:
             "edit": {"modify", "update", "write"},
             "delete": {"remove", "erase"},
             "remove": {"delete", "erase"},
-            "web": {"internet", "online", "website"},
-            "internet": {"web", "online", "website"},
-            "website": {"web", "internet", "online"},
+            "web": {"internet", "online", "website", "current", "latest", "news"},
+            "internet": {"web", "online", "website", "search"},
+            "website": {"web", "internet", "online", "search"},
+            "latest": {"recent", "current", "news", "search", "web"},
+            "recent": {"latest", "current", "news", "search", "web"},
+            "current": {"latest", "recent", "search", "web", "lookup"},
+            "news": {"latest", "recent", "search", "web"},
+            "weather": {"forecast", "current", "search", "web"},
+            "forecast": {"weather", "current", "search", "web"},
+            "time": {"current", "lookup", "search"},
+            "online": {"web", "internet", "website", "search"},
         }
 
         def words(value: str) -> set[str]:
