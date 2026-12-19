@@ -2,9 +2,9 @@
 
 AI Workspace is a local-first Windows desktop application for chatting with local GGUF models and connecting MCP tools. Its main areas are **Chat**, **MCP**, and **Settings**.
 
-**[Download the latest Windows installer](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/windows-latest/Local-AI-Workspace-Setup.exe)**
+**[Download AI Workspace 1.0.0 for Windows](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/v1.0.0/Local-AI-Workspace-Setup.exe)**
 
-The installer is a normal Windows setup executable. The source-code ZIP is for developers and does not contain the installer. This test build is unsigned, so Windows may show a SmartScreen warning.
+The installer is a normal Windows x64 setup executable. The source-code ZIP is for developers and does not contain the installer. This release is unsigned, so Windows may show a SmartScreen warning.
 
 ## Chat
 
