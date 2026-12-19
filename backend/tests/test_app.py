@@ -1217,6 +1217,10 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             started = threading.Event()
             cancellation_observed = threading.Event()
 
+            @staticmethod
+            def find_relevant_tools(catalog, _query, *, limit=3):
+                return catalog.definitions[:limit]
+
             def execute(inner_self, _catalog, _function_name, _arguments, *, cancel_event=None):
                 inner_self.started.set()
                 if cancel_event is None or not cancel_event.wait(timeout=2):
@@ -1272,6 +1276,10 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             def __init__(self):
                 self.started = threading.Event()
                 self.release = threading.Event()
+
+            @staticmethod
+            def find_relevant_tools(catalog, _query, *, limit=3):
+                return catalog.definitions[:limit]
 
             def execute(self, _catalog, _function_name, _arguments, *, cancel_event=None):
                 self.started.set()
@@ -1356,6 +1364,10 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             def build_catalog(self):
                 return catalog
 
+            @staticmethod
+            def find_relevant_tools(_catalog, _query, *, limit=3):
+                return catalog.definitions[:limit]
+
             def execute(self, _catalog, function_name, arguments, *, cancel_event=None):
                 self.executed.append((function_name, arguments))
                 return {"content": "README contents"}
@@ -1402,8 +1414,9 @@ class MCPChatOrchestrationTests(unittest.TestCase):
 
             @staticmethod
             def assert_tool_request(payload, expected_name):
-                if payload["tools"][0]["function"]["name"] != expected_name:
-                    raise AssertionError("The approved MCP function was not sent to the model.")
+                names = [item["function"]["name"] for item in payload["tools"]]
+                if "workspace_discover_mcp_tools" not in names or expected_name not in names:
+                    raise AssertionError("The discovery function and relevant approved MCP function were not sent to the model.")
                 if payload.get("tool_choice") != "auto":
                     raise AssertionError("MCP function calling was not enabled for this turn.")
 
