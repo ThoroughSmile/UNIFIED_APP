@@ -231,6 +231,88 @@ class MCPToolOrchestrator:
 
         return MCPToolCatalog(definitions=definitions, targets=targets)
 
+    def find_relevant_tools(
+        self,
+        catalog: MCPToolCatalog,
+        query: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Return the best approved tool definitions for a short natural-language query."""
+        if not isinstance(catalog, MCPToolCatalog) or not isinstance(query, str):
+            return []
+        query_words = set(re.findall(r"[a-z0-9]{2,}", query.casefold()))
+        stop_words = {
+            "about", "and", "are", "can", "could", "for", "from", "get", "give",
+            "into", "just", "me", "please", "that", "the", "this", "to", "want",
+            "what", "with", "would", "you", "your",
+        }
+        query_words.difference_update(stop_words)
+        if not query_words:
+            return []
+
+        synonyms = {
+            "find": {"search", "lookup", "locate"},
+            "search": {"find", "lookup", "locate"},
+            "lookup": {"find", "search", "locate"},
+            "read": {"open", "inspect", "view", "fetch"},
+            "open": {"read", "inspect", "view"},
+            "write": {"create", "edit", "save", "update"},
+            "save": {"write", "create", "edit"},
+            "edit": {"modify", "update", "write"},
+            "delete": {"remove", "erase"},
+            "remove": {"delete", "erase"},
+            "web": {"internet", "online", "website"},
+            "internet": {"web", "online", "website"},
+            "website": {"web", "internet", "online"},
+        }
+
+        def words(value: str) -> set[str]:
+            return set(re.findall(r"[a-z0-9]{2,}", value.casefold()))
+
+        ranked: list[tuple[int, int, dict[str, Any]]] = []
+        for position, definition in enumerate(catalog.definitions):
+            function = definition.get("function") if isinstance(definition, Mapping) else None
+            if not isinstance(function, Mapping):
+                continue
+            alias = function.get("name")
+            target = catalog.targets.get(alias) if isinstance(alias, str) else None
+            if target is None:
+                continue
+
+            name_words = words(target.tool_name.replace("_", " "))
+            server_words = words(target.server_name)
+            description_words = words(str(function.get("description") or ""))
+            schema_text = json.dumps(
+                function.get("parameters") or {}, ensure_ascii=False, separators=(",", ":")
+            )
+            schema_words = words(schema_text)
+            score = 0
+            for term in query_words:
+                related = {term, *synonyms.get(term, set())}
+                if name_words.intersection(related):
+                    score += 7
+                elif any(
+                    candidate.startswith(term) or term.startswith(candidate)
+                    for candidate in name_words
+                    for term in related
+                    if len(candidate) >= 4 and len(term) >= 4
+                ):
+                    score += 4
+                if description_words.intersection(related):
+                    score += 3
+                if server_words.intersection(related):
+                    score += 2
+                if schema_words.intersection(related):
+                    score += 1
+
+            if score:
+                ranked.append((score, position, dict(definition)))
+
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        safe_limit = max(1, min(int(limit), 5))
+        return [definition for _score, _position, definition in ranked[:safe_limit]]
+
     def execute(
         self,
         catalog: MCPToolCatalog,
