@@ -76,7 +76,8 @@ async function apiJson(url, options = {}) {
   return response.status === 204 ? null : response.json();
 }
 
-async function confirmAction(message, title = "Confirm action") {
+async function confirmAction(message, title = "Confirm action", event = null) {
+  if (event?.shiftKey) return true;
   if (IS_DESKTOP_BUILD) {
     return (await confirmDialog(message, { title, kind: "warning" })) === true;
   }
@@ -746,13 +747,13 @@ export default function App() {
     }
   }
 
-  async function removeMemoryFile() {
+  async function removeMemoryFile(event) {
     const selectedFile = memoryState?.files?.find((file) => file.fileName === memoryFileName);
     if (!selectedFile || selectedFile.isDefault || !memoryServerId || memoryBusy) return;
     const warning = "Remove memory file \"" + selectedFile.label + "\" and permanently delete its "
       + selectedFile.memoryCount + " saved entr" + (selectedFile.memoryCount === 1 ? "y" : "ies")
       + "? The three default Save Files cannot be removed.";
-    if (!(await confirmAction(warning, "Remove memory file"))) return;
+    if (!(await confirmAction(warning, "Remove memory file", event))) return;
     setMemoryBusy(true);
     setMemoryError("");
     setMemoryMessage("");
@@ -795,8 +796,8 @@ export default function App() {
     }
   }
 
-  async function deleteMemoryEntry(memory) {
-    if (!(await confirmAction("Delete the memory \"" + memory.title + "\"?", "Delete memory"))) return;
+  async function deleteMemoryEntry(memory, event) {
+    if (!(await confirmAction("Delete the memory \"" + memory.title + "\"?", "Delete memory", event))) return;
     setMemoryBusy(true);
     setMemoryError("");
     try {
@@ -1031,9 +1032,9 @@ export default function App() {
     }
   }
 
-  async function deleteSelectedModel() {
+  async function deleteSelectedModel(event) {
     if (!currentModel || isLoaded || modelBusy) return;
-    if (!(await confirmAction("Remove '" + currentModel.name + "' from Workspace model storage?", "Remove model"))) return;
+    if (!(await confirmAction("Remove '" + currentModel.name + "' from Workspace model storage?", "Remove model", event))) return;
     setModelBusy(true);
     setStatusMessage("");
     try {
@@ -1225,7 +1226,7 @@ export default function App() {
 
   async function deleteConversation(item, event) {
     if (chatSending) return;
-    if (!event?.shiftKey && !(await confirmAction("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.", "Delete conversation"))) return;
+    if (!(await confirmAction("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.", "Delete conversation", event))) return;
     try {
       await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (activeConversationId === item.id) {
@@ -1742,7 +1743,7 @@ export default function App() {
                         {modelBusy ? "Loading…" : "Load"}
                       </button>
                     )}
-                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy}>
+                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy} title="Shift-click to skip confirmation">
                       Remove
                     </button>
                   </div>
@@ -2005,7 +2006,7 @@ export default function App() {
                         disabled={memoryBusy || !memoryFileName || Boolean(memoryState?.files?.find((file) => file.fileName === memoryFileName)?.isDefault)}
                         title={memoryState?.files?.find((file) => file.fileName === memoryFileName)?.isDefault
                           ? "The three default Save Files cannot be removed."
-                          : "Remove the selected custom memory file and all its entries."}
+                          : "Remove the selected custom memory file and all its entries. Shift-click to skip confirmation."}
                       >
                         Remove file
                       </button>
@@ -2090,7 +2091,7 @@ export default function App() {
                             </label>
                             <div>
                               <button type="button" onClick={() => setMemoryDraft({ ...entry, source: entry.source || "manual" })}>Edit</button>
-                              <button type="button" className="danger" onClick={() => deleteMemoryEntry(entry)} disabled={memoryBusy}>Delete</button>
+                              <button type="button" className="danger" onClick={(event) => deleteMemoryEntry(entry, event)} disabled={memoryBusy} title="Shift-click to skip confirmation">Delete</button>
                             </div>
                           </div>
                           <div className="memory-entry-meta">
@@ -2217,11 +2218,11 @@ export default function App() {
                               ? "Discovering…"
                               : tools.length ? "Refresh tools" : "Discover tools"}
                           </button>
-                          <button className="button secondary" type="button" onClick={async () => {
-                            if (await confirmAction("Remove " + server.name + "?", "Remove MCP server")) {
+                          <button className="button secondary" type="button" onClick={async (event) => {
+                            if (await confirmAction("Remove " + server.name + "?", "Remove MCP server", event)) {
                               await deleteMcpServer(server);
                             }
-                          }} disabled={Boolean(mcpBusy)}>
+                          }} disabled={Boolean(mcpBusy)} title="Shift-click to skip confirmation">
                             Remove
                           </button>
                         </div>
