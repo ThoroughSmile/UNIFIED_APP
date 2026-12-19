@@ -2,7 +2,7 @@ name: Workspace checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, release/1.0.0]
   pull_request:
     branches: [main]
 
@@ -202,6 +202,25 @@ jobs:
           path: Local-AI-Workspace-Setup.exe
           if-no-files-found: error
           retention-days: 30
+
+
+      - name: Publish AI Workspace 1.0.0 Windows release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release/1.0.0'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v1.0.0
+          target_commitish: release/1.0.0
+          name: AI Workspace 1.0.0 — Windows x64
+          body: |
+            First stable Windows x64 release of AI Workspace 1.0.0.
+
+            Download **Local-AI-Workspace-Setup.exe** below. This installer is unsigned, so Windows SmartScreen may display a warning. The installer does not bundle llama.cpp or model weights; Workspace sets up the supported runtime when needed, and users import their own GGUF models.
+          prerelease: false
+          make_latest: true
+          overwrite_files: true
+          files: Local-AI-Workspace-Setup.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish latest Windows installer release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
