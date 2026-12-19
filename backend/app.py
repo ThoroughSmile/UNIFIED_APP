@@ -1285,7 +1285,7 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
-MAX_MCP_TOOL_ROUNDS = 3
+MAX_MCP_TOOL_ROUNDS = 4
 MAX_MCP_TOOL_DISCOVERY_CALLS = 3
 MCP_DISCOVERY_FUNCTION_NAME = "workspace_discover_mcp_tools"
 MCP_DISCOVERY_TOOL_DEFINITION = {
