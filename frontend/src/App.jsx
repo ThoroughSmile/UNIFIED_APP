@@ -1223,9 +1223,9 @@ export default function App() {
     }
   }
 
-  async function deleteConversation(item) {
+  async function deleteConversation(item, event) {
     if (chatSending) return;
-    if (!(await confirmAction("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.", "Delete conversation"))) return;
+    if (!event?.shiftKey && !(await confirmAction("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.", "Delete conversation"))) return;
     try {
       await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (activeConversationId === item.id) {
@@ -1568,7 +1568,7 @@ export default function App() {
                 <div className="conversation-actions">
                   <button className="conversation-action" type="button" onClick={() => renameConversation(item)} disabled={chatSending} title="Rename conversation" aria-label={"Rename " + item.title}>✎</button>
                   <button className="conversation-action" type="button" onClick={() => exportConversation(item)} title="Export conversation as JSON" aria-label={"Export " + item.title}>↓</button>
-                  <button className="conversation-action danger" type="button" onClick={() => deleteConversation(item)} disabled={chatSending} title="Delete conversation" aria-label={"Delete " + item.title}>×</button>
+                  <button className="conversation-action danger" type="button" onClick={(event) => deleteConversation(item, event)} disabled={chatSending} title="Delete conversation (Shift-click to skip confirmation)" aria-label={"Delete " + item.title}>×</button>
                 </div>
               </div>
             ))}
