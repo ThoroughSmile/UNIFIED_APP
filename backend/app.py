@@ -1396,9 +1396,8 @@ async def stream_chat_events_with_mcp_tools(
     executed_calls = 0
 
     tool_guidance = (
-        "Connected MCP tools can be found with workspace_discover_mcp_tools. "
-        "Use that function when a task needs a tool that is not already listed. "
-        "Only use tools returned by discovery; inspect their results and never invent results."
+        "Use listed MCP tools when relevant. If none fit, call workspace_discover_mcp_tools. "
+        "Only use listed or discovered tools; inspect their results and never invent results."
     )
     system_index = next(
         (index for index, message in enumerate(messages) if message.get("role") == "system"),
