@@ -208,6 +208,75 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         self.assertEqual(adapter.requests[0]["messages"][0]["role"], "system")
         self.assertIn("workspace_discover_mcp_tools", adapter.requests[0]["messages"][0]["content"])
 
+    def test_chat_discovers_schema_only_after_a_compact_discovery_call(self):
+        import asyncio
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+
+        class DiscoveryAdapter:
+            api_mode = "openai_compatible"
+
+            def __init__(self):
+                self.requests = []
+
+            async def stream_chat(self, payload):
+                self.requests.append(dict(payload))
+                offered = payload["tools"]
+                names = [item["function"]["name"] for item in offered]
+                if len(self.requests) == 1:
+                    if names != ["workspace_discover_mcp_tools"]:
+                        raise AssertionError("An unrelated message received full MCP schemas.")
+                    yield RuntimeEvent("tool_call_requested", {
+                        "id": "discover-1",
+                        "name": "workspace_discover_mcp_tools",
+                        "arguments": {"query": "read a project file"},
+                    })
+                    yield RuntimeEvent("finished", {})
+                elif len(self.requests) == 2:
+                    if len(names) != 2 or "workspace_discover_mcp_tools" not in names:
+                        raise AssertionError("Discovery did not reveal only the matching schema.")
+                    read_alias = next(
+                        name for name in names if name != "workspace_discover_mcp_tools"
+                    )
+                    if catalog.targets[read_alias].tool_name != "read_file":
+                        raise AssertionError("The wrong MCP schema was revealed.")
+                    yield RuntimeEvent("tool_call_requested", {
+                        "id": "read-1",
+                        "name": read_alias,
+                        "arguments": {"path": "README.md"},
+                    })
+                    yield RuntimeEvent("finished", {})
+                else:
+                    if "README contents" not in payload["messages"][-1]["content"]:
+                        raise AssertionError("The MCP result was not returned to the model.")
+                    yield RuntimeEvent("text_delta", {"content": "The README was read."})
+                    yield RuntimeEvent("finished", {})
+
+        adapter = DiscoveryAdapter()
+        from app import stream_chat_events_with_mcp_tools
+
+        async def collect():
+            return [
+                event.kind
+                async for event in stream_chat_events_with_mcp_tools(
+                    adapter,
+                    {"messages": [{"role": "user", "content": "hello"}]},
+                    None,
+                    catalog,
+                    self.orchestrator,
+                )
+            ]
+
+        events = asyncio.run(collect())
+        self.assertEqual(len(adapter.requests), 3)
+        self.assertIn("tool_succeeded", events)
+        self.assertIn("text_delta", events)
+        self.assertEqual(
+            self.registry.calls,
+            [("project-server", "read_file", {"path": "README.md"})],
+        )
+
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))
 
