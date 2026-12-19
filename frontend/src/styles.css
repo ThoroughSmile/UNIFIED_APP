@@ -695,6 +695,31 @@ textarea { line-height: 1.6; resize: vertical; }
   font-size: 10px;
 }
 
+.workspace-read-limits {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 11px;
+  padding-top: 12px;
+  border-top: 1px solid #30313b;
+}
+.workspace-read-limits-heading { display: grid; gap: 4px; }
+.workspace-read-limits-heading strong { color: #c2bce9; font-size: 11px; }
+.workspace-read-limits-heading span { color: #92919f; font-size: 10px; line-height: 1.5; }
+.workspace-read-limit { display: grid; gap: 7px; }
+.workspace-read-limit > span { display: flex; justify-content: space-between; gap: 12px; color: #a9a8b5; font-size: 10px; }
+.workspace-read-limit > span strong { color: #e8e7ef; font-variant-numeric: tabular-nums; }
+.workspace-read-limit input[type="range"] {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: #8f86dc;
+  cursor: pointer;
+}
+.workspace-read-limit input[type="range"]:disabled { cursor: not-allowed; opacity: 0.55; }
+.workspace-read-limit-actions { display: flex; justify-content: flex-end; }
+
+
 /* Unified MCP memory dashboard */
 .memory-page { width: min(1500px, 100%); margin: 0 auto; padding: 20px 26px 40px; }
 .memory-toolbar { margin-bottom: 16px; }
