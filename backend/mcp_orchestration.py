@@ -314,7 +314,7 @@ class MCPToolOrchestrator:
                 if schema_words.intersection(related):
                     score += 1
 
-            if score:
+            if score >= 4:
                 ranked.append((score, position, dict(definition)))
 
         ranked.sort(key=lambda item: (-item[0], item[1]))
