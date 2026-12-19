@@ -1688,6 +1688,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         prompt_started_at = None
         prompt_ended_at = None
         usage: dict[str, Any] = {}
+        latest_prompt_tokens: int | float | None = None
+        latest_completion_tokens: int | float | None = None
         response_text = ""
         reasoning_text = ""
         tool_calls: list[dict[str, Any]] = []
@@ -1747,6 +1749,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                             and not isinstance(value, bool)
                         ):
                             usage[key] = usage.get(key, 0) + value
+                            if key == "prompt_tokens":
+                                latest_prompt_tokens = value
+                            elif key == "completion_tokens":
+                                latest_completion_tokens = value
                         else:
                             usage[key] = value
                 elif event.kind in {
@@ -1832,6 +1838,26 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         timing_details = usage.get("timings") or {}
         if not isinstance(timing_details, dict):
             timing_details = {}
+        context_prompt_tokens = latest_prompt_tokens
+        if context_prompt_tokens is None:
+            context_prompt_tokens = timing_details.get("prompt_n")
+        context_completion_tokens = latest_completion_tokens
+        if context_completion_tokens is None:
+            context_completion_tokens = timing_details.get("predicted_n")
+        context_tokens = None
+        if (
+            isinstance(context_prompt_tokens, (int, float))
+            and not isinstance(context_prompt_tokens, bool)
+        ):
+            context_tokens = round(
+                context_prompt_tokens
+                + (
+                    context_completion_tokens
+                    if isinstance(context_completion_tokens, (int, float))
+                    and not isinstance(context_completion_tokens, bool)
+                    else 0
+                )
+            )
         token_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
         if not isinstance(token_details, dict):
             token_details = {}
@@ -1888,6 +1914,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         })
         metrics = {
             "input_tokens": prompt_tokens,
+            "context_tokens": context_tokens,
             "completion_tokens": completion_tokens,
             "total_output_tokens": completion_tokens,
             "reasoning_output_tokens": reasoning_tokens,
