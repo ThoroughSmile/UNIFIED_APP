@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
@@ -1293,15 +1293,22 @@ export default function App() {
           updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
         } else if (event.type === "tool_approval_required") {
           const callArguments = JSON.stringify(event.arguments || {}, null, 2);
-          const confirmationResult = await Promise.resolve(window.confirm(
+          const approvalMessage = (
             "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
-              + callArguments.slice(0, 1800),
-          ));
-          const approved = confirmationResult === true
-            || (
-              typeof confirmationResult === "string"
-              && confirmationResult.trim().toLowerCase() === "true"
-            );
+              + callArguments.slice(0, 1800)
+          );
+          // Tauri's dialog plugin replaces the synchronous window.confirm API.
+          // Use its explicit async API so the approval result is a real boolean.
+          const approved = window.__TAURI_INTERNALS__
+            && typeof window.__TAURI_INTERNALS__.invoke === "function"
+            ? await confirmDialog(approvalMessage, {
+              title: "MCP tool approval",
+              kind: "warning",
+            })
+            : window.confirm(approvalMessage);
+          if (typeof approved !== "boolean") {
+            throw new Error("The MCP approval dialog did not return a boolean result.");
+          }
           await apiJson("/api/chat/tool-approval", {
             method: "POST",
             body: JSON.stringify({ approval_id: event.approval_id, approved }),
