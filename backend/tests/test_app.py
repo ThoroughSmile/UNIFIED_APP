@@ -1314,17 +1314,17 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                 yield RuntimeEvent("finished", {})
 
         orchestrator = FakeOrchestrator()
-        alias = "mcp_fixture_tool"
+        alias = "mcp_slow_tool"
         catalog = MCPToolCatalog(
             definitions=[{
                 "type": "function",
                 "function": {
                     "name": alias,
-                    "description": "Run a fixture tool task.",
+                    "description": "Run a slow fixture tool task.",
                     "parameters": {"type": "object", "properties": {}},
                 },
             }],
-            targets={alias: MCPToolTarget("fixture-server", "Fixture MCP", "fixture_tool")},
+            targets={alias: MCPToolTarget("fixture-server", "Fixture MCP", "slow_tool")},
         )
         adapter = FakeAdapter()
 
