@@ -122,8 +122,8 @@ function formatQuantization(value) {
 function ResponseMetrics({ metrics, compact = false }) {
   if (!metrics) return null;
   const items = [
-    ["Input", metrics.input_tokens ?? metrics.prompt_tokens],
-    ["Output", metrics.total_output_tokens ?? metrics.completion_tokens],
+    ["Input total", metrics.input_tokens ?? metrics.prompt_tokens],
+    ["Output total", metrics.total_output_tokens ?? metrics.completion_tokens],
     ["Reasoning", metrics.reasoning_output_tokens ?? metrics.reasoning_tokens],
     ["Visible output", metrics.visible_output_tokens],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
