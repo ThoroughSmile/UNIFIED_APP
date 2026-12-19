@@ -1244,7 +1244,18 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                 yield RuntimeEvent("finished", {})
 
         orchestrator = FakeOrchestrator()
-        catalog = MCPToolCatalog(definitions=[{"type": "function"}], targets={})
+        alias = "mcp_fixture_tool"
+        catalog = MCPToolCatalog(
+            definitions=[{
+                "type": "function",
+                "function": {
+                    "name": alias,
+                    "description": "Run a fixture tool task.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }],
+            targets={alias: MCPToolTarget("fixture-server", "Fixture MCP", "fixture_tool")},
+        )
         adapter = FakeAdapter()
 
         async def exercise_cancellation():
@@ -1303,7 +1314,18 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                 yield RuntimeEvent("finished", {})
 
         orchestrator = FakeOrchestrator()
-        catalog = MCPToolCatalog(definitions=[{"type": "function"}], targets={})
+        alias = "mcp_fixture_tool"
+        catalog = MCPToolCatalog(
+            definitions=[{
+                "type": "function",
+                "function": {
+                    "name": alias,
+                    "description": "Run a fixture tool task.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }],
+            targets={alias: MCPToolTarget("fixture-server", "Fixture MCP", "fixture_tool")},
+        )
         adapter = FakeAdapter()
 
         async def exercise():
