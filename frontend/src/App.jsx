@@ -1293,10 +1293,15 @@ export default function App() {
           updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
         } else if (event.type === "tool_approval_required") {
           const callArguments = JSON.stringify(event.arguments || {}, null, 2);
-          const approved = window.confirm(
+          const confirmationResult = await Promise.resolve(window.confirm(
             "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
               + callArguments.slice(0, 1800),
-          );
+          ));
+          const approved = confirmationResult === true
+            || (
+              typeof confirmationResult === "string"
+              && confirmationResult.trim().toLowerCase() === "true"
+            );
           await apiJson("/api/chat/tool-approval", {
             method: "POST",
             body: JSON.stringify({ approval_id: event.approval_id, approved }),
