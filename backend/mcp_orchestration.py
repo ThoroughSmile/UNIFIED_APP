@@ -244,8 +244,9 @@ class MCPToolOrchestrator:
         query_words = set(re.findall(r"[a-z0-9]{2,}", query.casefold()))
         stop_words = {
             "about", "and", "are", "can", "could", "for", "from", "get", "give",
-            "into", "just", "me", "please", "that", "the", "this", "to", "want",
-            "what", "with", "would", "you", "your",
+            "hello", "help", "hey", "hi", "how", "into", "just", "me", "please",
+            "that", "the", "this", "to", "want", "what", "with", "would", "you",
+            "your", "thanks", "thank",
         }
         query_words.difference_update(stop_words)
         if not query_words:
