@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "identifier": "com.thoroughsmile.localaiworkspace",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run dev -- --mode desktop",
     "beforeBuildCommand": "npm run build:desktop && node scripts/build-sidecar.mjs",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../dist"

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+const IS_DESKTOP_BUILD = import.meta.env.MODE === "desktop";
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
 const DEFAULT_MODEL_SETTINGS = Object.freeze({
   contextLength: "10240",
@@ -76,10 +77,7 @@ async function apiJson(url, options = {}) {
 }
 
 async function confirmAction(message, title = "Confirm action") {
-  if (
-    window.__TAURI_INTERNALS__
-    && typeof window.__TAURI_INTERNALS__.invoke === "function"
-  ) {
+  if (IS_DESKTOP_BUILD) {
     return (await confirmDialog(message, { title, kind: "warning" })) === true;
   }
   return window.confirm(message);
@@ -289,6 +287,74 @@ function RunCard({ run, active, comparing, onOpen, onCompare }) {
         {comparing ? "✓ Comparing" : "Compare"}
       </button>
     </article>
+  );
+}
+
+function WorkspaceReadLimitControls({ serverId, controls, busy, onSave }) {
+  const savedLineLimit = Number(controls.max_read_lines ?? 100);
+  const savedCharacterLimit = Number(controls.max_read_chars ?? 8000);
+  const [lineLimit, setLineLimit] = useState(savedLineLimit);
+  const [characterLimit, setCharacterLimit] = useState(savedCharacterLimit);
+
+  useEffect(() => {
+    setLineLimit(savedLineLimit);
+    setCharacterLimit(savedCharacterLimit);
+  }, [serverId, savedLineLimit, savedCharacterLimit]);
+
+  const changed = lineLimit !== savedLineLimit || characterLimit !== savedCharacterLimit;
+
+  return (
+    <div className="workspace-read-limits">
+      <div className="workspace-read-limits-heading">
+        <strong>Read limits</strong>
+        <span>These limits apply to explicit line-range reads. Default reads remain capped at 100 lines and 8,000 characters.</span>
+      </div>
+      <label className="workspace-read-limit">
+        <span>
+          <span>Maximum lines per read</span>
+          <strong>{lineLimit.toLocaleString()}</strong>
+        </span>
+        <input
+          type="range"
+          min="100"
+          max="2000"
+          step="50"
+          value={lineLimit}
+          onChange={(event) => setLineLimit(Number(event.target.value))}
+          disabled={busy}
+          aria-label="Maximum lines per explicit read"
+        />
+      </label>
+      <label className="workspace-read-limit">
+        <span>
+          <span>Maximum characters per read</span>
+          <strong>{characterLimit.toLocaleString()}</strong>
+        </span>
+        <input
+          type="range"
+          min="4000"
+          max="120000"
+          step="1000"
+          value={characterLimit}
+          onChange={(event) => setCharacterLimit(Number(event.target.value))}
+          disabled={busy}
+          aria-label="Maximum characters per explicit read"
+        />
+      </label>
+      <div className="workspace-read-limit-actions">
+        <button
+          className="button secondary"
+          type="button"
+          onClick={() => onSave({
+            max_read_lines: lineLimit,
+            max_read_chars: characterLimit,
+          })}
+          disabled={busy || !changed}
+        >
+          Save read limits
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -1339,15 +1405,7 @@ export default function App() {
             "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
               + callArguments.slice(0, 1800)
           );
-          // Tauri's dialog plugin replaces the synchronous window.confirm API.
-          // Use its explicit async API so the approval result is a real boolean.
-          const approved = window.__TAURI_INTERNALS__
-            && typeof window.__TAURI_INTERNALS__.invoke === "function"
-            ? await confirmDialog(approvalMessage, {
-              title: "MCP tool approval",
-              kind: "warning",
-            })
-            : window.confirm(approvalMessage);
+          const approved = await confirmAction(approvalMessage, "MCP tool approval");
           if (typeof approved !== "boolean") {
             throw new Error("The MCP approval dialog did not return a boolean result.");
           }
@@ -2211,6 +2269,12 @@ export default function App() {
                                   Choose allowed folder
                                 </button>
                               </div>
+                              <WorkspaceReadLimitControls
+                                serverId={server.id}
+                                controls={workspaceControls}
+                                busy={Boolean(mcpBusy)}
+                                onSave={(changes) => updateUnifiedWorkspaceControls(server, changes)}
+                              />
                             </div>
                           </details>
                         )}
