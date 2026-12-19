@@ -75,6 +75,16 @@ async function apiJson(url, options = {}) {
   return response.status === 204 ? null : response.json();
 }
 
+async function confirmAction(message, title = "Confirm action") {
+  if (
+    window.__TAURI_INTERNALS__
+    && typeof window.__TAURI_INTERNALS__.invoke === "function"
+  ) {
+    return (await confirmDialog(message, { title, kind: "warning" })) === true;
+  }
+  return window.confirm(message);
+}
+
 function formatDuration(milliseconds) {
   if (milliseconds == null || !Number.isFinite(milliseconds)) return "—";
   if (milliseconds < 1000) return Math.round(milliseconds) + " ms";
@@ -227,6 +237,26 @@ function ModelStatus({ loaded }) {
     <span className={"model-state " + (loaded ? "loaded" : "unloaded")}>
       <i />{loaded ? "Loaded" : "Not loaded"}
     </span>
+  );
+}
+
+function ContextUsageIndicator({ used, limit }) {
+  const hasUsage = used != null && Number.isFinite(Number(used))
+    && Number.isFinite(Number(limit)) && Number(limit) > 0;
+  const percentage = hasUsage
+    ? Math.min(100, Math.max(0, Math.round((Number(used) / Number(limit)) * 100)))
+    : 0;
+  const title = hasUsage
+    ? `Context in chat window: ${Number(used).toLocaleString()} / ${Number(limit).toLocaleString()} tokens · ${percentage}% used (last completed model request)`
+    : "Context usage will appear after the first completed model response.";
+  return (
+    <span
+      className={"context-usage-indicator" + (hasUsage ? "" : " unavailable")}
+      style={{ "--context-progress": percentage + "%" }}
+      title={title}
+      aria-label={title}
+      role="img"
+    />
   );
 }
 
@@ -656,7 +686,7 @@ export default function App() {
     const warning = "Remove memory file \"" + selectedFile.label + "\" and permanently delete its "
       + selectedFile.memoryCount + " saved entr" + (selectedFile.memoryCount === 1 ? "y" : "ies")
       + "? The three default Save Files cannot be removed.";
-    if (!window.confirm(warning)) return;
+    if (!(await confirmAction(warning, "Remove memory file"))) return;
     setMemoryBusy(true);
     setMemoryError("");
     setMemoryMessage("");
@@ -700,7 +730,7 @@ export default function App() {
   }
 
   async function deleteMemoryEntry(memory) {
-    if (!window.confirm("Delete the memory \"" + memory.title + "\"?")) return;
+    if (!(await confirmAction("Delete the memory \"" + memory.title + "\"?", "Delete memory"))) return;
     setMemoryBusy(true);
     setMemoryError("");
     try {
@@ -829,6 +859,18 @@ export default function App() {
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
   const llmModels = connection.models.filter((item) => item.type === "llm");
   const activeChatModel = loadedModels[0] || null;
+  const latestContextMetrics = [...messages].reverse().find((item) => (
+    item.role === "assistant"
+    && item.metrics?.context_tokens != null
+    && Number.isFinite(Number(item.metrics.context_tokens))
+  ));
+  const loadedContextLength = activeChatModel?.loaded_instances?.[0]?.config?.context_length;
+  const chatContextLimit = Number(
+    loadedContextLength
+    || modelSettingsById[activeChatModel?.id]?.contextLength
+    || DEFAULT_MODEL_SETTINGS.contextLength
+  );
+  const chatContextUsed = latestContextMetrics?.metrics?.context_tokens;
 
   function updateModelSettings(changes, modelId = selectedModel) {
     if (!modelId) return;
@@ -925,7 +967,7 @@ export default function App() {
 
   async function deleteSelectedModel() {
     if (!currentModel || isLoaded || modelBusy) return;
-    if (!window.confirm("Remove '" + currentModel.name + "' from Workspace model storage?")) return;
+    if (!(await confirmAction("Remove '" + currentModel.name + "' from Workspace model storage?", "Remove model"))) return;
     setModelBusy(true);
     setStatusMessage("");
     try {
@@ -1117,7 +1159,7 @@ export default function App() {
 
   async function deleteConversation(item, event) {
     if (chatSending) return;
-    if (!event?.shiftKey && !window.confirm("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.")) return;
+    if (!event?.shiftKey && !(await confirmAction("Delete \"" + item.title + "\" and all of its messages? This cannot be undone.", "Delete conversation"))) return;
     try {
       await apiJson("/api/conversations/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (activeConversationId === item.id) {
@@ -1628,17 +1670,6 @@ export default function App() {
                     <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
                       {currentModel.is_renamed ? "Rename" : "Set display name"}
                     </button>
-                    <label className="load-context">
-                      Context length
-                      <input
-                        type="number"
-                        min="256"
-                        max={currentModel.max_context_length || 1048576}
-                        value={currentModelSettings.contextLength}
-                        onChange={(event) => updateModelSettings({ contextLength: event.target.value })}
-                        disabled={isLoaded || modelBusy}
-                      />
-                    </label>
                     {isLoaded ? (
                       <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
                         {modelBusy ? "Working…" : "Unload"}
@@ -1666,6 +1697,17 @@ export default function App() {
                     <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
                   </div>
                   <div className="generation-grid">
+                    <label className="load-context">
+                      Context length
+                      <input
+                        type="number"
+                        min="256"
+                        max={currentModel.max_context_length || 1048576}
+                        value={currentModelSettings.contextLength}
+                        onChange={(event) => updateModelSettings({ contextLength: event.target.value })}
+                        disabled={isLoaded || modelBusy}
+                      />
+                    </label>
                     <label className="reasoning-budget-control">
                       <span>
                         <input
@@ -1746,36 +1788,6 @@ export default function App() {
           </div>
         ) : tab === "chat" ? (
           <div className="chat-page">
-            <div className="chat-top-controls">
-              <div className="chat-model-select">
-                <label htmlFor="chat-model">Model</label>
-                <select
-                  id="chat-model"
-                  value={activeChatModel?.id || ""}
-                  onChange={(event) => switchChatModel(event.target.value)}
-                  disabled={!connection.runtime?.installed || modelBusy || chatSending || !llmModels.length}
-                >
-                  {!activeChatModel && <option value="">Select a model to load</option>}
-                  {llmModels.map((item) => (
-                    <option value={item.id} key={item.id}>
-                      {item.name}{item.is_loaded ? " · Loaded" : ""}
-                    </option>
-                  ))}
-                </select>
-                {activeChatModel && (
-                  <button className="button secondary" type="button" onClick={unloadChatModel}
-                    disabled={modelBusy || chatSending}>Unload</button>
-                )}
-                <span className="chat-integrations-note">Changing the selection loads that model and unloads the previous one.</span>
-              </div>
-              {!llmModels.length && (
-                <button className="button primary" type="button" onClick={() => setTab("settings")}>Add a model</button>
-              )}
-              {llmModels.length > 0 && !connection.runtime?.installed && (
-                <button className="button primary" type="button" onClick={() => setTab("settings")}>Set up engine</button>
-              )}
-              <button className="button secondary" type="button" onClick={newConversation} disabled={chatSending}>New conversation</button>
-            </div>
             <section
               className="chat-area"
               ref={chatAreaRef}
@@ -1846,10 +1858,41 @@ export default function App() {
                 disabled={chatSending || !loadedModels.length}
               />
               <div className="composer-bottom">
-                <span>Enter to send · Shift + Enter for a new line</span>
+                <div className="chat-footer-controls">
+                  <div className="chat-top-controls">
+                    <div className="chat-model-select">
+                      <label htmlFor="chat-model">Model</label>
+                      <select
+                        id="chat-model"
+                        value={activeChatModel?.id || ""}
+                        onChange={(event) => switchChatModel(event.target.value)}
+                        disabled={!connection.runtime?.installed || modelBusy || chatSending || !llmModels.length}
+                      >
+                        {!activeChatModel && <option value="">Select a model to load</option>}
+                        {llmModels.map((item) => (
+                          <option value={item.id} key={item.id}>
+                            {item.name}{item.is_loaded ? " · Loaded" : ""}
+                          </option>
+                        ))}
+                      </select>
+                      {activeChatModel && (
+                        <button className="button secondary" type="button" onClick={unloadChatModel}
+                          disabled={modelBusy || chatSending}>Unload</button>
+                      )}
+                    </div>
+                    {activeChatModel && (
+                      <ContextUsageIndicator used={chatContextUsed} limit={chatContextLimit} />
+                    )}
+                    {!llmModels.length && (
+                      <button className="button primary" type="button" onClick={() => setTab("settings")}>Add a model</button>
+                    )}
+                    {llmModels.length > 0 && !connection.runtime?.installed && (
+                      <button className="button primary" type="button" onClick={() => setTab("settings")}>Set up engine</button>
+                    )}
+                  </div>
+                </div>
                 <div className="composer-actions">
                   <button className="button secondary" type="button" onClick={pasteChatText} disabled={chatSending || !loadedModels.length}>Paste</button>
-                  <button className="button secondary" type="button" onClick={() => copyText(chatDraft)} disabled={!chatDraft}>Copy draft</button>
                   {chatSending
                     ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
                     : <button className="button primary" type="submit" disabled={!chatDraft.trim() || !loadedModels.length}>Send</button>}
@@ -2065,7 +2108,7 @@ export default function App() {
               <div className="section-heading">
                 <div>
                   <h2>MCP servers</h2>
-                  <p>Select the folder that contains a local server.</p>
+                  <p>Select the folder that contains your MCP server to be added.</p>
                 </div>
                 <button className="button primary" type="button" onClick={addMcpServerFolder} disabled={Boolean(mcpBusy)}>
                   {mcpBusy === "add" ? "Adding…" : "Add server"}
@@ -2116,8 +2159,10 @@ export default function App() {
                               ? "Discovering…"
                               : tools.length ? "Refresh tools" : "Discover tools"}
                           </button>
-                          <button className="button secondary" type="button" onClick={() => {
-                            if (window.confirm("Remove " + server.name + "?")) deleteMcpServer(server);
+                          <button className="button secondary" type="button" onClick={async () => {
+                            if (await confirmAction("Remove " + server.name + "?", "Remove MCP server")) {
+                              await deleteMcpServer(server);
+                            }
                           }} disabled={Boolean(mcpBusy)}>
                             Remove
                           </button>
