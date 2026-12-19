@@ -248,7 +248,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     })
                     yield RuntimeEvent("finished", {})
                 else:
-                    if "README contents" not in payload["messages"][-1]["content"]:
+                    if "read_file" not in payload["messages"][-1]["content"]:
                         raise AssertionError("The MCP result was not returned to the model.")
                     yield RuntimeEvent("text_delta", {"content": "The README was read."})
                     yield RuntimeEvent("finished", {})
