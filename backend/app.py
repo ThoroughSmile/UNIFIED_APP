@@ -1286,6 +1286,35 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 3
+MAX_MCP_TOOL_DISCOVERY_CALLS = 3
+MCP_DISCOVERY_FUNCTION_NAME = "workspace_discover_mcp_tools"
+MCP_DISCOVERY_TOOL_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": MCP_DISCOVERY_FUNCTION_NAME,
+        "description": "Find connected, approved tools for a task. Use before concluding no tool is available.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Describe the task or capability you need.",
+                    "minLength": 1,
+                    "maxLength": 300,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum matching tools to return.",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 5,
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}
 MCP_TOOL_SSE_HEARTBEAT_SECONDS = 5.0
 
 
@@ -1332,11 +1361,7 @@ async def stream_chat_events_with_mcp_tools(
     catalog: MCPToolCatalog,
     orchestrator: MCPToolOrchestrator,
 ):
-    """Run bounded model -> approved MCP tool -> model rounds.
-
-    Tool calls are executed sequentially. The registry rechecks the live server
-    configuration and per-tool approval for every invocation.
-    """
+    """Expose relevant approved MCP tools on demand and route bounded tool rounds."""
     if runtime_adapter.api_mode != "openai_compatible" or not catalog.definitions:
         async for event in runtime_adapter.stream_chat(
             body,
@@ -1346,32 +1371,55 @@ async def stream_chat_events_with_mcp_tools(
         return
 
     messages = [dict(message) for message in body.get("messages", [])]
-    if catalog.definitions:
-        tool_guidance = (
-            "Connected MCP tools are available in this request. Tool availability is determined "
-            "by the functions listed with this message. When the user explicitly asks you to use "
-            "MCP, read or search files, or retrieve external information, call the relevant listed "
-            "tool instead of claiming you cannot access tools. Use only listed tools, inspect their "
-            "results, and never invent a result. If no listed tool is relevant, explain that limitation."
-        )
-        system_index = next(
-            (index for index, message in enumerate(messages) if message.get("role") == "system"),
-            None,
-        )
-        if system_index is None:
-            messages.insert(0, {"role": "system", "content": tool_guidance})
-        else:
-            existing = messages[system_index].get("content", "")
-            messages[system_index]["content"] = tool_guidance + (
-                "\n\n" + existing if isinstance(existing, str) and existing else ""
-            )
+    latest_user_text = next(
+        (
+            message.get("content", "")
+            for message in reversed(messages)
+            if message.get("role") == "user" and isinstance(message.get("content"), str)
+        ),
+        "",
+    )
+
+    # Make an inexpensive first pass against the latest user request. Only matching
+    # approved tools receive full schemas; the discovery function stays available
+    # for requests whose intent is indirect or was not matched by this pass.
+    initial_matches = orchestrator.find_relevant_tools(catalog, latest_user_text, limit=3)
+    active_definitions = list(initial_matches)
+    active_targets = {
+        definition["function"]["name"]: catalog.targets[definition["function"]["name"]]
+        for definition in initial_matches
+        if definition.get("function", {}).get("name") in catalog.targets
+    }
+    active_catalog = MCPToolCatalog(definitions=active_definitions, targets=active_targets)
+    discovered_names = set(active_targets)
+    discovery_calls = 0
     executed_calls = 0
+
+    tool_guidance = (
+        "Connected MCP tools can be found with workspace_discover_mcp_tools. "
+        "Use that function when a task needs a tool that is not already listed. "
+        "Only use tools returned by discovery; inspect their results and never invent results."
+    )
+    system_index = next(
+        (index for index, message in enumerate(messages) if message.get("role") == "system"),
+        None,
+    )
+    if system_index is None:
+        messages.insert(0, {"role": "system", "content": tool_guidance})
+    else:
+        existing = messages[system_index].get("content", "")
+        messages[system_index]["content"] = tool_guidance + (
+            "\n\n" + existing if isinstance(existing, str) and existing else ""
+        )
+
+    def model_tool_inventory() -> list[dict[str, Any]]:
+        return [MCP_DISCOVERY_TOOL_DEFINITION, *active_catalog.definitions]
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
         request_body = dict(body)
         request_body["messages"] = messages
         if tool_round < MAX_MCP_TOOL_ROUNDS:
-            request_body["tools"] = catalog.definitions
+            request_body["tools"] = model_tool_inventory()
             request_body["tool_choice"] = "auto"
         else:
             request_body.pop("tools", None)
@@ -1390,8 +1438,6 @@ async def stream_chat_events_with_mcp_tools(
                 requested_calls.append(event.data)
                 continue
             if event.kind == "finished":
-                # A provider's terminal event belongs after any requested MCP
-                # calls have completed, not before their tool_started events.
                 finished_event = event
                 continue
             if event.kind == "tool_call_rejected":
@@ -1449,7 +1495,88 @@ async def stream_chat_events_with_mcp_tools(
             if not isinstance(arguments, dict):
                 arguments = {}
 
-            target = catalog.targets.get(function_name)
+            try:
+                encoded_arguments = json.dumps(
+                    arguments,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                encoded_arguments = "{}"
+            assistant_tool_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": function_name, "arguments": encoded_arguments},
+            })
+
+            # Discovery is handled inside Workspace. It returns compact tool
+            # summaries; complete schemas are attached only to the next model call.
+            if function_name == MCP_DISCOVERY_FUNCTION_NAME:
+                discovery_calls += 1
+                query = arguments.get("query")
+                if not isinstance(query, str) or not query.strip():
+                    tool_content = json.dumps({
+                        "error": "Provide a short description of the capability or task you need."
+                    })
+                elif discovery_calls > MAX_MCP_TOOL_DISCOVERY_CALLS:
+                    tool_content = json.dumps({
+                        "error": "The discovery-call limit was reached. Use the tools already listed."
+                    })
+                else:
+                    try:
+                        requested_limit = arguments.get("limit", 5)
+                        if isinstance(requested_limit, bool):
+                            requested_limit = 5
+                        requested_limit = max(1, min(5, int(requested_limit)))
+                    except (TypeError, ValueError, OverflowError):
+                        requested_limit = 5
+                    matches = orchestrator.find_relevant_tools(
+                        catalog, query.strip(), limit=requested_limit
+                    )
+                    added = []
+                    for definition in matches:
+                        function = definition.get("function", {})
+                        alias = function.get("name")
+                        target = catalog.targets.get(alias)
+                        if not isinstance(alias, str) or target is None:
+                            continue
+                        if alias not in discovered_names:
+                            active_definitions.append(definition)
+                            active_targets[alias] = target
+                            discovered_names.add(alias)
+                            added.append(alias)
+                    active_catalog = MCPToolCatalog(
+                        definitions=list(active_definitions),
+                        targets=dict(active_targets),
+                    )
+                    summaries = []
+                    for definition in matches:
+                        function = definition.get("function", {})
+                        alias = function.get("name")
+                        target = catalog.targets.get(alias)
+                        if target is None:
+                            continue
+                        parameters = function.get("parameters", {}).get("properties", {})
+                        summaries.append({
+                            "tool": target.display_name,
+                            "description": str(function.get("description") or "")[:240],
+                            "parameters": list(parameters.keys())[:20] if isinstance(parameters, dict) else [],
+                        })
+                    tool_content = json.dumps({
+                        "matches": summaries,
+                        "instruction": (
+                            "Matching tool schemas are now available. Call the appropriate tool next."
+                            if summaries else
+                            "No approved connected tool matched. Try a more specific capability or answer without a tool."
+                        ),
+                    }, ensure_ascii=False, separators=(",", ":"))
+                tool_messages.append({
+                    "role": "tool", "tool_call_id": call_id, "content": tool_content,
+                })
+                continue
+
+            target = active_catalog.targets.get(function_name)
             display_name = target.display_name if target is not None else function_name
             call_data = {
                 "call_id": call_id,
@@ -1464,6 +1591,10 @@ async def stream_chat_events_with_mcp_tools(
                     raise MCPToolOrchestrationError(
                         f"The chat reached its {MAX_MCP_TOOL_CALLS_PER_TURN}-call MCP execution limit."
                     )
+                if target is None:
+                    raise MCPToolOrchestrationError(
+                        "This tool was not discovered for the current request; discover it before calling."
+                    )
                 executed_calls += 1
                 try:
                     config = orchestrator.config_service.repository.load()
@@ -1471,8 +1602,7 @@ async def stream_chat_events_with_mcp_tools(
                     selected_server = next(
                         (
                             item for item in configured_servers
-                            if isinstance(item, dict) and target is not None
-                            and item.get("id") == target.server_id
+                            if isinstance(item, dict) and item.get("id") == target.server_id
                         ),
                         None,
                     )
@@ -1490,7 +1620,7 @@ async def stream_chat_events_with_mcp_tools(
                     approval_future = asyncio.get_running_loop().create_future()
                     pending_mcp_approvals[approval_id] = {
                         "future": approval_future,
-                        "server_id": target.server_id if target is not None else "",
+                        "server_id": target.server_id,
                         "call_id": call_id,
                     }
                     yield RuntimeEvent("tool_approval_required", {
@@ -1518,21 +1648,16 @@ async def stream_chat_events_with_mcp_tools(
                 tool_task = asyncio.create_task(
                     asyncio.to_thread(
                         orchestrator.execute,
-                        catalog,
+                        active_catalog,
                         function_name,
                         arguments,
                         **tool_call_options,
                     )
                 )
                 try:
-                    # stream_with_heartbeats() keeps the outer SSE alive while
-                    # this worker runs, without coupling tool execution to the
-                    # lifetime of any one streamed model chunk.
                     result = await asyncio.shield(tool_task)
                 except (asyncio.CancelledError, GeneratorExit):
                     cancel_event.set()
-                    # The worker owns the blocking transport. Retrieve its
-                    # eventual exception without delaying chat cancellation.
                     tool_task.add_done_callback(
                         lambda finished: None if finished.cancelled() else finished.exception()
                     )
@@ -1556,9 +1681,6 @@ async def stream_chat_events_with_mcp_tools(
                     "reason": reason,
                 })
             except Exception as error:
-                # This exception used to be hidden behind a generic tool_failed
-                # event. Log its traceback for diagnosis, but redact credentials
-                # belonging to the server before writing to the desktop log.
                 secrets: set[str] = set()
                 if target is not None:
                     try:
@@ -1583,23 +1705,6 @@ async def stream_chat_events_with_mcp_tools(
                     "reason": reason,
                 })
 
-            try:
-                encoded_arguments = json.dumps(
-                    arguments,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                )
-            except (TypeError, ValueError):
-                encoded_arguments = "{}"
-            assistant_tool_calls.append({
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": function_name,
-                    "arguments": encoded_arguments,
-                },
-            })
             tool_messages.append({
                 "role": "tool",
                 "tool_call_id": call_id,
@@ -1614,6 +1719,8 @@ async def stream_chat_events_with_mcp_tools(
             "tool_calls": assistant_tool_calls,
         })
         messages.extend(tool_messages)
+
+
 
 
 def build_chat_request_body(request: ChatRequest, chat_messages: list[dict]) -> dict[str, Any]:
