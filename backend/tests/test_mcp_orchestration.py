@@ -97,6 +97,22 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         self.assertEqual(catalog.definitions, [])
         self.assertEqual(catalog.targets, {})
 
+    def test_relevance_search_returns_only_matching_approved_tool_schemas(self):
+        catalog = self.orchestrator.build_catalog()
+
+        matches = self.orchestrator.find_relevant_tools(catalog, "Please read my project file.")
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["function"]["description"], "Read a project file.")
+        self.assertNotIn("write_file", str(matches))
+
+    def test_relevance_search_returns_no_tool_for_unrelated_messages(self):
+        catalog = self.orchestrator.build_catalog()
+
+        matches = self.orchestrator.find_relevant_tools(catalog, "hello, how are you?")
+
+        self.assertEqual(matches, [])
+
     def test_model_alias_is_stable_and_routes_to_exact_approved_tool(self):
         first = self.orchestrator.build_catalog()
         second = self.orchestrator.build_catalog()
@@ -182,10 +198,15 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         import asyncio
         asyncio.run(collect())
         self.assertEqual(events, ["text_delta", "finished"])
-        self.assertEqual(adapter.requests[0]["tools"], catalog.definitions)
+        offered = adapter.requests[0]["tools"]
+        self.assertEqual(offered[0]["function"]["name"], "workspace_discover_mcp_tools")
+        self.assertEqual(
+            [item["function"]["description"] for item in offered[1:]],
+            ["Read a project file."],
+        )
         self.assertEqual(adapter.requests[0]["tool_choice"], "auto")
         self.assertEqual(adapter.requests[0]["messages"][0]["role"], "system")
-        self.assertIn("call the relevant listed tool", adapter.requests[0]["messages"][0]["content"])
+        self.assertIn("workspace_discover_mcp_tools", adapter.requests[0]["messages"][0]["content"])
 
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))
