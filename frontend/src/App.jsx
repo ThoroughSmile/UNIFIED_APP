@@ -29,6 +29,30 @@ function apiUrl(path) {
   return API_BASE_URL + (path.startsWith("/") ? path : "/" + path);
 }
 
+function formatApiErrorDetail(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (typeof item === "string") return item;
+      if (!item || typeof item !== "object") return String(item);
+      const location = Array.isArray(item.loc) ? item.loc.join(".") : "";
+      const message = typeof item.msg === "string"
+        ? item.msg
+        : (typeof item.message === "string" ? item.message : "");
+      return [location, message].filter(Boolean).join(": ") || JSON.stringify(item);
+    }).filter(Boolean).join("; ");
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.message === "string" && value.message.trim()) return value.message.trim();
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "The API returned an unreadable error object.";
+    }
+  }
+  return value == null ? "" : String(value);
+}
+
 async function apiJson(url, options = {}) {
   const response = await fetch(apiUrl(url), {
     ...options,
@@ -42,11 +66,11 @@ async function apiJson(url, options = {}) {
     let detail = raw;
     try {
       const body = JSON.parse(raw);
-      detail = body.detail || body.message || raw;
+      detail = formatApiErrorDetail(body.detail ?? body.message ?? raw);
     } catch {
       // Keep the plain-text response as the error detail.
     }
-    throw new Error(detail || "Workspace API returned HTTP " + response.status);
+    throw new Error(formatApiErrorDetail(detail) || "Workspace API returned HTTP " + response.status);
   }
   return response.status === 204 ? null : response.json();
 }
