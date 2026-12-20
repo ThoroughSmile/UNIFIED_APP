@@ -383,7 +383,7 @@ class LlamaRuntimeOwnershipTests(unittest.TestCase):
     def test_loading_requires_installed_runtime_and_managed_model(self):
         with tempfile.TemporaryDirectory(prefix="workspace-llama-owner-") as folder:
             manager = LlamaCppRuntimeManager(folder)
-            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\\x00" * 128)), "model.gguf")
+            model = manager.import_model(io.BytesIO(b"GGUF" + (b"\x00" * 128)), "model.gguf")
             # Keep the test independent of any locally installed llama.cpp.
             with patch.object(manager, "detect_existing_binary", return_value=None):
                 with self.assertRaisesRegex(LlamaRuntimeError, "not installed"):
