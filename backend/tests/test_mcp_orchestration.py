@@ -284,14 +284,14 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         asyncio.run(collect())
         self.assertEqual(events, ["text_delta", "finished"])
         offered = adapter.requests[0]["tools"]
-        self.assertEqual(offered[0]["function"]["name"], "workspace_discover_mcp_tools")
+        self.assertEqual(offered[0]["function"]["name"], "mcp_discover")
         self.assertEqual(
             [item["function"]["description"] for item in offered[1:]],
             ["Read a project file."],
         )
         self.assertEqual(adapter.requests[0]["tool_choice"], "auto")
         self.assertEqual(adapter.requests[0]["messages"][0]["role"], "system")
-        self.assertIn("workspace_discover_mcp_tools", adapter.requests[0]["messages"][0]["content"])
+        self.assertIn("mcp_discover", adapter.requests[0]["messages"][0]["content"])
 
     def test_chat_discovers_schema_only_after_a_compact_discovery_call(self):
         import asyncio
@@ -310,19 +310,19 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                 offered = payload["tools"]
                 names = [item["function"]["name"] for item in offered]
                 if len(self.requests) == 1:
-                    if names != ["workspace_discover_mcp_tools"]:
+                    if names != ["mcp_discover"]:
                         raise AssertionError("An unrelated message received full MCP schemas.")
                     yield RuntimeEvent("tool_call_requested", {
                         "id": "discover-1",
-                        "name": "workspace_discover_mcp_tools",
+                        "name": "mcp_discover",
                         "arguments": {"query": "read a project file"},
                     })
                     yield RuntimeEvent("finished", {})
                 elif len(self.requests) == 2:
-                    if len(names) != 2 or "workspace_discover_mcp_tools" not in names:
+                    if len(names) != 2 or "mcp_discover" not in names:
                         raise AssertionError("Discovery did not reveal only the matching schema.")
                     read_alias = next(
-                        name for name in names if name != "workspace_discover_mcp_tools"
+                        name for name in names if name != "mcp_discover"
                     )
                     if catalog.targets[read_alias].tool_name != "read_file":
                         raise AssertionError("The wrong MCP schema was revealed.")
@@ -339,7 +339,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                         item["function"]["name"]
                         for item in payload["tools"]
                     ]
-                    if len(available) != 2 or "workspace_discover_mcp_tools" not in available:
+                    if len(available) != 2 or "mcp_discover" not in available:
                         raise AssertionError("The compact discovery reply was not accompanied by the full matching schema.")
                     yield RuntimeEvent("text_delta", {"content": "The README was read."})
                     yield RuntimeEvent("finished", {})
