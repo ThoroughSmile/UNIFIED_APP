@@ -757,6 +757,22 @@ def is_stale_native_response_error(status_code: int, detail: str) -> bool:
     )
 
 
+class NativeInferenceAdapter(OpenAICompatibleAdapter):
+    """Experimental native engine API profile without MCP/tool-call support."""
+
+    api_mode = "native_inference"
+    provider_name = "Custom Inference Engine"
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        normalizes_reasoning_events=False,
+        chat_tool_calling=False,
+        chat_options=frozenset({
+            "temperature", "top_p", "top_k", "max_output_tokens", "system_prompt",
+        }),
+    )
+
+
 def create_runtime_adapter(
     api_mode: str,
     base_url: str,
@@ -769,6 +785,7 @@ def create_runtime_adapter(
     adapters: dict[str, type[_HTTPRuntimeAdapter]] = {
         "lm_studio_native": LMStudioNativeAdapter,
         "openai_compatible": OpenAICompatibleAdapter,
+        "native_inference": NativeInferenceAdapter,
     }
     adapter_type = adapters.get(api_mode)
     if adapter_type is None:
