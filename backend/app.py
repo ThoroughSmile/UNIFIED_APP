@@ -883,19 +883,39 @@ async def delete_model(model_id: str) -> dict:
 
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
-    runtime = llama_runtime_manager.status()
+    selected_provider = native_inference_runtime_manager.selected_provider
+    runtime = (
+        native_inference_runtime_manager.status()
+        if selected_provider == "native_inference"
+        else llama_runtime_manager.status()
+    )
     if not runtime.get("installed"):
-        raise HTTPException(status_code=409, detail="Install llama.cpp before loading a model.")
+        detail = (
+            "Import the native inference package in Manage Inference before loading a model."
+            if selected_provider == "native_inference"
+            else "Install llama.cpp before loading a model."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+
     memory_before = psutil.virtual_memory()
     try:
-        result = await asyncio.to_thread(
-            llama_runtime_manager.start_model,
-            request.model,
-            context_length=request.context_length or 10_240,
-            reasoning_budget=request.reasoning_budget,
-        )
-    except LlamaRuntimeError as error:
+        if selected_provider == "native_inference":
+            result = await asyncio.to_thread(
+                native_inference_runtime_manager.start_model,
+                request.model,
+                context_length=request.context_length or 4096,
+                reasoning_budget=request.reasoning_budget,
+            )
+        else:
+            result = await asyncio.to_thread(
+                llama_runtime_manager.start_model,
+                request.model,
+                context_length=request.context_length or 10_240,
+                reasoning_budget=request.reasoning_budget,
+            )
+    except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
     memory_after = psutil.virtual_memory()
     gb = 1024 ** 3
     resource_metrics = {
@@ -909,16 +929,25 @@ async def load_model(request: ModelLoadRequest) -> dict:
 
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
-    runtime = llama_runtime_manager.status()
+    selected_provider = native_inference_runtime_manager.selected_provider
+    runtime = (
+        native_inference_runtime_manager.status()
+        if selected_provider == "native_inference"
+        else llama_runtime_manager.status()
+    )
     active_model = runtime.get("active_model")
     if not runtime.get("running") or request.instance_id != active_model:
         raise HTTPException(status_code=409, detail="The requested model is not currently loaded by Workspace.")
     try:
-        result = await asyncio.to_thread(llama_runtime_manager.stop)
+        stop_manager = (
+            native_inference_runtime_manager
+            if selected_provider == "native_inference"
+            else llama_runtime_manager
+        )
+        result = await asyncio.to_thread(stop_manager.stop)
         return {"success": True, "result": result}
-    except LlamaRuntimeError as error:
+    except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
-
 
 @app.get("/api/conversations")
 def list_conversations(q: str = "") -> dict:
