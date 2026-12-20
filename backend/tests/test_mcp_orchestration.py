@@ -292,7 +292,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(adapter.requests[0]["tool_choice"], "auto")
         self.assertEqual(adapter.requests[0]["messages"][0]["role"], "system")
-        self.assertIn("mcp_discover", adapter.requests[0]["messages"][0]["content"])
+        self.assertNotIn("mcp_discover", adapter.requests[0]["messages"][0]["content"])
 
     def test_chat_discovers_schema_only_after_a_compact_discovery_call(self):
         import asyncio
@@ -310,6 +310,10 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                 self.requests.append(dict(payload))
                 offered = payload["tools"]
                 names = [item["function"]["name"] for item in offered]
+                yield RuntimeEvent("usage", {
+                    "prompt_tokens": len(self.requests) * 100,
+                    "completion_tokens": 5,
+                })
                 if len(self.requests) == 1:
                     if names != ["mcp_discover"]:
                         raise AssertionError("An unrelated message received full MCP schemas.")
@@ -334,8 +338,13 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     })
                     yield RuntimeEvent("finished", {})
                 else:
-                    if payload["messages"][-1]["content"] != "Matching tool schemas are now available.":
-                        raise AssertionError("Discovery returned redundant tool descriptions.")
+                    discovery_reply_present = any(
+                        message.get("role") == "tool"
+                        and message.get("content") == "Matching tool schemas are now available."
+                        for message in payload["messages"]
+                    )
+                    if not discovery_reply_present:
+                        raise AssertionError("The compact discovery reply was not preserved in the conversation.")
                     available = [
                         item["function"]["name"]
                         for item in payload["tools"]
@@ -346,6 +355,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     yield RuntimeEvent("finished", {})
 
         adapter = DiscoveryAdapter()
+        request_trace = []
         from app import stream_chat_events_with_mcp_tools
 
         async def collect():
@@ -357,11 +367,20 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     None,
                     catalog,
                     self.orchestrator,
+                    request_trace=request_trace,
                 )
             ]
 
         events = asyncio.run(collect())
         self.assertEqual(len(adapter.requests), 3)
+        self.assertEqual(
+            [item["input_tokens"] for item in request_trace],
+            [100, 200, 300],
+        )
+        self.assertEqual(
+            [item["mcp_tools_offered"] for item in request_trace],
+            [0, 1, 1],
+        )
         self.assertIn("tool_succeeded", events)
         self.assertIn("text_delta", events)
         self.assertEqual(

@@ -522,6 +522,28 @@ def merge_stream_aggregate(streamed: str, aggregate: str) -> tuple[str, str]:
     return streamed, ""
 
 
+def normalize_finished_usage(value: Any) -> dict[str, Any]:
+    """Normalize token-count names used by final runtime response aggregates."""
+    if not isinstance(value, dict):
+        return {}
+    normalized = dict(value)
+    aliases = {
+        "prompt_tokens": ("input_tokens",),
+        "completion_tokens": ("total_output_tokens",),
+        "reasoning_output_tokens": ("reasoning_tokens",),
+    }
+    for target, candidates in aliases.items():
+        if normalized.get(target) is None:
+            for candidate in candidates:
+                if normalized.get(candidate) is not None:
+                    normalized[target] = normalized[candidate]
+                    break
+    details = normalized.get("completion_tokens_details") or normalized.get("output_tokens_details")
+    if isinstance(details, dict) and normalized.get("reasoning_output_tokens") is None:
+        normalized["reasoning_output_tokens"] = details.get("reasoning_tokens")
+    return normalized
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
     content: str = Field(min_length=1)
@@ -1188,6 +1210,34 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                             "tokens_per_second": None,
                             "time_to_first_token_seconds": None,
                         }
+                    elif event.kind == "finished":
+                        aggregate_message = data.get("message")
+                        if isinstance(aggregate_message, str):
+                            response_text, missing = merge_stream_aggregate(
+                                response_text, aggregate_message
+                            )
+                            if missing:
+                                if first_output_at is None:
+                                    first_output_at = perf_counter()
+                                yield make_event({"type": "delta", "content": missing})
+                        aggregate_reasoning = data.get("reasoning")
+                        if isinstance(aggregate_reasoning, str):
+                            reasoning_text, missing = merge_stream_aggregate(
+                                reasoning_text, aggregate_reasoning
+                            )
+                            if missing:
+                                if first_output_at is None:
+                                    first_output_at = perf_counter()
+                                yield make_event({"type": "reasoning", "content": missing})
+                        final_usage = normalize_finished_usage(data.get("usage"))
+                        for source_key, target_key in (
+                            ("prompt_tokens", "input_tokens"),
+                            ("completion_tokens", "total_output_tokens"),
+                            ("reasoning_output_tokens", "reasoning_output_tokens"),
+                        ):
+                            value = final_usage.get(source_key)
+                            if value is not None and stats.get(target_key) is None:
+                                stats[target_key] = value
                     elif event.kind == "error":
                         error_message = data.get("message") or "The model reported an error."
                         yield make_event({"type": "error", "message": error_message})
@@ -1379,6 +1429,8 @@ async def stream_chat_events_with_mcp_tools(
     fallback_payload: dict[str, Any] | None,
     catalog: MCPToolCatalog,
     orchestrator: MCPToolOrchestrator,
+    *,
+    request_trace: list[dict[str, Any]] | None = None,
 ):
     """Expose relevant approved MCP tools on demand and route bounded tool rounds."""
     messages = [dict(message) for message in body.get("messages", [])]
@@ -1391,6 +1443,43 @@ async def stream_chat_events_with_mcp_tools(
         "",
     )
 
+    def begin_request(
+        request_number: int,
+        request_messages: list[dict[str, Any]],
+        tool_definitions: Any,
+    ) -> dict[str, Any]:
+        definitions = tool_definitions if isinstance(tool_definitions, list) else []
+        full_mcp_schema_count = sum(
+            1
+            for definition in definitions
+            if isinstance(definition, dict)
+            and isinstance(definition.get("function"), dict)
+            and isinstance(definition["function"].get("name"), str)
+            and definition["function"]["name"] != MCP_DISCOVERY_FUNCTION_NAME
+        )
+        record = {
+            "request": request_number,
+            "messages_sent": len(request_messages),
+            "mcp_tools_offered": full_mcp_schema_count,
+            "input_tokens": None,
+            "output_tokens": None,
+            "reasoning_tokens": None,
+        }
+        if request_trace is not None:
+            request_trace.append(record)
+        return record
+
+    def record_request_usage(record: dict[str, Any], raw_usage: Any) -> None:
+        normalized = normalize_finished_usage(raw_usage)
+        for source_key, target_key in (
+            ("prompt_tokens", "input_tokens"),
+            ("completion_tokens", "output_tokens"),
+            ("reasoning_output_tokens", "reasoning_tokens"),
+        ):
+            value = normalized.get(source_key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                record[target_key] = value
+
     # A greeting or acknowledgement has no useful MCP action. Avoid adding even
     # the compact discovery schema to these ordinary chat requests.
     if (
@@ -1398,10 +1487,16 @@ async def stream_chat_events_with_mcp_tools(
         or not catalog.definitions
         or is_non_tool_chat_message(latest_user_text)
     ):
+        request_record = begin_request(1, messages, body.get("tools"))
         async for event in runtime_adapter.stream_chat(
             body,
             fallback_payload=fallback_payload,
         ):
+            if isinstance(event, RuntimeEvent):
+                if event.kind == "usage":
+                    record_request_usage(request_record, event.data)
+                elif event.kind == "finished":
+                    record_request_usage(request_record, event.data.get("usage"))
             yield event
         return
 
@@ -1449,6 +1544,11 @@ async def stream_chat_events_with_mcp_tools(
             request_body.pop("tools", None)
             request_body.pop("tool_choice", None)
 
+        request_record = begin_request(
+            tool_round + 1,
+            request_body.get("messages", []),
+            request_body.get("tools"),
+        )
         requested_calls: list[dict[str, Any]] = []
         round_text = ""
         finished_event: RuntimeEvent | None = None
@@ -1462,8 +1562,11 @@ async def stream_chat_events_with_mcp_tools(
                 requested_calls.append(event.data)
                 continue
             if event.kind == "finished":
+                record_request_usage(request_record, event.data.get("usage"))
                 finished_event = event
                 continue
+            if event.kind == "usage":
+                record_request_usage(request_record, event.data)
             if event.kind == "tool_call_rejected":
                 data = event.data
                 yield RuntimeEvent("tool_failed", {
@@ -1804,6 +1907,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         prompt_started_at = None
         prompt_ended_at = None
         usage: dict[str, Any] = {}
+        request_trace: list[dict[str, Any]] = []
         latest_prompt_tokens: int | float | None = None
         latest_completion_tokens: int | float | None = None
         response_text = ""
@@ -1820,6 +1924,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 None,
                 mcp_tool_catalog,
                 mcp_tool_orchestrator,
+                request_trace=request_trace,
             )
             async for event in stream_with_heartbeats(event_source):
                 sample_resource_tracking(resource_tracking)
@@ -1934,6 +2039,29 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 elif event.kind == "error":
                     error_message = data.get("message") or "The model reported an error."
                     yield make_event({"type": "error", "message": error_message})
+                elif event.kind == "finished":
+                    aggregate_message = data.get("message")
+                    if isinstance(aggregate_message, str):
+                        response_text, missing = merge_stream_aggregate(
+                            response_text, aggregate_message
+                        )
+                        if missing:
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            yield make_event({"type": "delta", "content": missing})
+                    aggregate_reasoning = data.get("reasoning")
+                    if isinstance(aggregate_reasoning, str):
+                        reasoning_text, missing = merge_stream_aggregate(
+                            reasoning_text, aggregate_reasoning
+                        )
+                        if missing:
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            yield make_event({"type": "reasoning", "content": missing})
+                    final_usage = normalize_finished_usage(data.get("usage"))
+                    for key, value in final_usage.items():
+                        if key not in usage and value is not None:
+                            usage[key] = value
         except httpx.HTTPError as error:
             error_message = "Runtime request failed: " + str(error)
             yield make_event({"type": "error", "message": error_message})
@@ -1951,13 +2079,31 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         elapsed = finished - request_started
         completion_tokens = usage.get("completion_tokens") if usage else None
         prompt_tokens = usage.get("prompt_tokens") if usage else None
+        trace_inputs = [item.get("input_tokens") for item in request_trace]
+        trace_outputs = [item.get("output_tokens") for item in request_trace]
+        if request_trace and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in trace_inputs
+        ):
+            prompt_tokens = sum(trace_inputs)
+        if request_trace and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in trace_outputs
+        ):
+            completion_tokens = sum(trace_outputs)
         timing_details = usage.get("timings") or {}
         if not isinstance(timing_details, dict):
             timing_details = {}
         context_prompt_tokens = latest_prompt_tokens
+        context_completion_tokens = latest_completion_tokens
+        if request_trace:
+            latest_request = request_trace[-1]
+            if isinstance(latest_request.get("input_tokens"), (int, float)):
+                context_prompt_tokens = latest_request["input_tokens"]
+            if isinstance(latest_request.get("output_tokens"), (int, float)):
+                context_completion_tokens = latest_request["output_tokens"]
         if context_prompt_tokens is None:
             context_prompt_tokens = timing_details.get("prompt_n")
-        context_completion_tokens = latest_completion_tokens
         if context_completion_tokens is None:
             context_completion_tokens = timing_details.get("predicted_n")
         context_tokens = None
@@ -1986,6 +2132,12 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             if usage.get("reasoning_output_tokens") is not None
             else usage.get("reasoning_tokens", token_details.get("reasoning_tokens"))
         )
+        trace_reasoning = [item.get("reasoning_tokens") for item in request_trace]
+        if request_trace and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in trace_reasoning
+        ):
+            reasoning_tokens = sum(trace_reasoning)
         visible_output_tokens = (
             max(0, completion_tokens - reasoning_tokens)
             if isinstance(completion_tokens, (int, float))
@@ -2048,6 +2200,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "mcp_tools_available": len(mcp_tool_catalog.definitions),
             "mcp_catalog_error": mcp_catalog_error,
             "tool_calls": tool_calls,
+            "model_requests": len(request_trace),
+            "request_usage": request_trace,
             "usage_available": prompt_tokens is not None or completion_tokens is not None,
             **resource_metrics,
         }

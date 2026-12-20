@@ -120,11 +120,25 @@ function formatQuantization(value) {
 
 function ResponseMetrics({ metrics, compact = false }) {
   if (!metrics) return null;
+  const requestItems = Array.isArray(metrics.request_usage)
+    ? metrics.request_usage.flatMap((request) => {
+      const details = [];
+      if (request.input_tokens != null) {
+        details.push(["Input · req " + request.request, Number(request.input_tokens).toLocaleString()]);
+      }
+      if (request.mcp_tools_offered != null) {
+        details.push(["MCP schemas · req " + request.request, request.mcp_tools_offered]);
+      }
+      return details;
+    })
+    : [];
   const items = [
-    ["Input total", metrics.input_tokens ?? metrics.prompt_tokens],
-    ["Output total", metrics.total_output_tokens ?? metrics.completion_tokens],
+    ["Input tokens · all requests", metrics.input_tokens ?? metrics.prompt_tokens],
+    ["Output tokens · all requests", metrics.total_output_tokens ?? metrics.completion_tokens],
+    ["Last request context", metrics.context_tokens],
     ["Reasoning", metrics.reasoning_output_tokens ?? metrics.reasoning_tokens],
     ["Visible output", metrics.visible_output_tokens],
+    ["Model requests", metrics.model_requests],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
     ["Prompt speed", formatRate(metrics.prompt_tokens_per_second)],
     ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
@@ -142,7 +156,9 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["System CPU average", metrics.system_cpu_average_percent == null ? "—" : metrics.system_cpu_average_percent + "%"],
     ["System CPU peak", metrics.system_cpu_peak_percent == null ? "—" : metrics.system_cpu_peak_percent + "%"],
     ["Total", formatDuration(metrics.total_duration_ms)],
-  ];
+    ...requestItems,
+  ].filter(([, value]) => value != null && value !== "" && value !== "—");
+  if (!items.length) return null;
   return (
     <div className={"response-metrics" + (compact ? " compact" : "")}>
       <details>
@@ -151,7 +167,7 @@ function ResponseMetrics({ metrics, compact = false }) {
           {items.map(([label, value]) => (
             <div className="metric" key={label}>
               <span>{label}</span>
-              <strong>{value == null ? "—" : value}</strong>
+              <strong>{value}</strong>
             </div>
           ))}
         </div>
@@ -242,9 +258,8 @@ function ModelStatus({ loaded }) {
 function ContextUsageIndicator({ used, limit }) {
   const hasUsage = used != null && Number.isFinite(Number(used))
     && Number.isFinite(Number(limit)) && Number(limit) > 0;
-  const percentage = hasUsage
-    ? Math.min(100, Math.max(0, Math.round((Number(used) / Number(limit)) * 100)))
-    : 0;
+  if (!hasUsage) return null;
+  const percentage = Math.min(100, Math.max(0, Math.round((Number(used) / Number(limit)) * 100)));
   const title = hasUsage
     ? `Context in chat window: ${Number(used).toLocaleString()} / ${Number(limit).toLocaleString()} tokens · ${percentage}% used (last completed model request)`
     : "Context usage will appear after the first completed model response.";

@@ -1411,6 +1411,10 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                     # emit data heartbeats before the first model event.
                     await asyncio.sleep(0.06)
                     self.assert_tool_request(payload, alias)
+                    yield RuntimeEvent("usage", {
+                        "prompt_tokens": 11,
+                        "completion_tokens": 2,
+                    })
                     yield RuntimeEvent("tool_call_requested", {
                         "id": "call-approved-1",
                         "name": alias,
@@ -1430,9 +1434,15 @@ class MCPChatOrchestrationTests(unittest.TestCase):
                     raise AssertionError("Tool result was associated with the wrong call.")
                 if "README contents" not in messages[-1]["content"]:
                     raise AssertionError("The tool result was not returned to the model.")
-                yield RuntimeEvent("text_delta", {"content": "The README says hello."})
-                yield RuntimeEvent("usage", {"prompt_tokens": 20, "completion_tokens": 7})
-                yield RuntimeEvent("finished", {})
+                yield RuntimeEvent("finished", {
+                    "message": "The README says hello.",
+                    "reasoning": "The retrieved README confirms the answer.",
+                    "usage": {
+                        "input_tokens": 30,
+                        "total_output_tokens": 9,
+                        "reasoning_output_tokens": 4,
+                    },
+                })
 
             @staticmethod
             def assert_tool_request(payload, expected_name):
@@ -1482,6 +1492,10 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             for block in response.text.split("\n\n")
             if "data:" in block
         ]
+        self.assertEqual(
+            [event.get("content") for event in events if event.get("type") == "reasoning"],
+            ["The retrieved README confirms the answer."],
+        )
         self.assertTrue(any(event.get("type") == "heartbeat" for event in events))
         self.assertTrue(any(event.get("type") == "done" for event in events))
         tool_events = [event["call"] for event in events if event.get("type") == "tool_call"]
@@ -1491,6 +1505,17 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
         self.assertEqual(metrics["runtime_api"], "openai_compatible")
         self.assertEqual(metrics["tool_calls"][0]["status"], "complete")
+        self.assertEqual(metrics["input_tokens"], 41)
+        self.assertEqual(metrics["total_output_tokens"], 11)
+        self.assertEqual(metrics["model_requests"], 2)
+        self.assertEqual(
+            [item["input_tokens"] for item in metrics["request_usage"]],
+            [11, 30],
+        )
+        self.assertEqual(
+            [item["mcp_tools_offered"] for item in metrics["request_usage"]],
+            [1, 1],
+        )
 
 
 class ManagedLlamaRuntimeApiTests(unittest.TestCase):
