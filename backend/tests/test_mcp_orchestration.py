@@ -120,6 +120,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         alias = first.definitions[0]["function"]["name"]
 
         self.assertEqual(alias, second.definitions[0]["function"]["name"])
+        self.assertRegex(alias, r"^mcp_[0-9a-f]{16}$")
         self.assertLessEqual(len(alias), 64)
         self.orchestrator.execute(first, alias, {"path": "README.md"})
         self.assertEqual(self.registry.calls, [
@@ -180,7 +181,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
 
         self.assertEqual(
             self.orchestrator.result_for_model(result),
-            "Line 1\\nLine 2",
+            "Line 1\nLine 2",
         )
 
     def test_model_result_preserves_structured_content(self):
