@@ -67,7 +67,7 @@ class NativeRuntimePackageTests(unittest.TestCase):
             "platform": self.platform_id,
             "backend": "cpu",
             "model": "qwen3.5-0.8b",
-            "max_context": 4096,
+            "max_context": 32768,
             "files": files,
         }
         (self.package / "runtime-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -76,6 +76,7 @@ class NativeRuntimePackageTests(unittest.TestCase):
         status = self.manager.install_package(self.package)
         self.assertTrue(status["installed"])
         self.assertEqual(status["runtime_version"], "0.1.0-test")
+        self.assertEqual(status["max_context_length"], 32768)
         self.assertEqual(self.manager.selected_provider, "llama_cpp")
 
         selection = self.manager.select_provider("native_inference")
