@@ -1287,24 +1287,24 @@ def update_lab_run_feedback(run_id: str, request: LabFeedbackRequest) -> dict:
 MAX_MCP_TOOL_CALLS_PER_TURN = 8
 MAX_MCP_TOOL_ROUNDS = 4
 MAX_MCP_TOOL_DISCOVERY_CALLS = 3
-MCP_DISCOVERY_FUNCTION_NAME = "workspace_discover_mcp_tools"
+MCP_DISCOVERY_FUNCTION_NAME = "mcp_discover"
 MCP_DISCOVERY_TOOL_DEFINITION = {
     "type": "function",
     "function": {
         "name": MCP_DISCOVERY_FUNCTION_NAME,
-        "description": "Find connected, approved tools for a task. Use before concluding no tool is available.",
+        "description": "Find approved tools relevant to a task.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Describe the task or capability you need.",
+                    "description": "Task or capability needed.",
                     "minLength": 1,
                     "maxLength": 300,
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum matching tools to return.",
+                    "description": "Maximum matches (1-5).",
                     "minimum": 1,
                     "maximum": 5,
                     "default": 5,
@@ -1421,7 +1421,7 @@ async def stream_chat_events_with_mcp_tools(
     executed_calls = 0
 
     tool_guidance = (
-        "Use listed tools when useful; otherwise call discovery. "
+        "Use listed tools; discover when needed. Only call listed tools. "
         "Inspect results; never invent them."
     )
     system_index = next(
