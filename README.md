@@ -78,6 +78,8 @@ The current `main` source contains the **Settings → Manage Inference** interfa
 
 The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, packages and verifies the Windows runtime, runs the Workspace backend tests, then builds the Tauri NSIS installer. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
 
+**The build is resumable.** Once the engine package exists and its manifest, executable sizes and SHA-256 hashes verify, later runs reuse it and skip CMake compilation, CTest and PyInstaller packaging. This means a failure in the Workspace tests or installer stage does not send you back through the engine build. The Workspace tests now isolate their temporary app data and ignore unrelated llama.cpp installations on the developer's PATH. To deliberately rebuild the engine package, run `build-windows-release.bat -ForceEngineBuild`.
+
 If any step fails, the launcher opens `build-windows-release.log` automatically. The complete log is also kept beside `build-windows-release.bat`, so there is no need to copy console output by hand.
 
 Both deliverables are written to `UNIFIED_APP-main\release-output`:
