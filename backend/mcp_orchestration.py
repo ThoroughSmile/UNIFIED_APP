@@ -402,7 +402,8 @@ class MCPToolOrchestrator:
         content: str
         if isinstance(model_result, Mapping):
             blocks = model_result.get("content")
-            only_result_fields = set(model_result).issubset({"content", "isError"})
+            only_result_fields = set(model_result).issubset({"content", "isError", "resultType"})
+                and model_result.get("resultType") in (None, "complete")
             if (
                 only_result_fields
                 and model_result.get("isError") is not True

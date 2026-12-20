@@ -175,6 +175,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
             "server_id": "project-server",
             "tool": "read_file",
             "result": {
+                "resultType": "complete",
                 "content": [{"type": "text", "text": "Line 1\nLine 2"}],
             },
         }
@@ -349,8 +350,15 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                         item["function"]["name"]
                         for item in payload["tools"]
                     ]
-                    if len(available) != 2 or "mcp_discover" not in available:
-                        raise AssertionError("The compact discovery reply was not accompanied by the full matching schema.")
+                    if available != ["mcp_discover"]:
+                        raise AssertionError("A tool schema was repeated after its tool had already run.")
+                    final_instructions = [
+                        message.get("content", "")
+                        for message in payload["messages"]
+                        if message.get("role") == "system"
+                    ]
+                    if not any("Tool execution is closed for this turn" in value for value in final_instructions):
+                        raise AssertionError("The final request did not clearly disable further tool calls.")
                     yield RuntimeEvent("text_delta", {"content": "The README was read."})
                     yield RuntimeEvent("finished", {})
 
@@ -379,7 +387,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(
             [item["mcp_tools_offered"] for item in request_trace],
-            [0, 1, 1],
+            [0, 1, 0],
         )
         self.assertIn("tool_succeeded", events)
         self.assertIn("text_delta", events)

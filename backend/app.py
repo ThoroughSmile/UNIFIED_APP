@@ -1511,9 +1511,11 @@ async def stream_chat_events_with_mcp_tools(
         if definition.get("function", {}).get("name") in catalog.targets
     }
     active_catalog = MCPToolCatalog(definitions=active_definitions, targets=active_targets)
-    discovered_names = set(active_targets)
+    active_tool_names = set(active_targets)
     discovery_calls = 0
     executed_calls = 0
+    consecutive_failed_tool_rounds = 0
+    force_final_answer = False
 
     tool_guidance = (
         "Use listed tools; discover when needed. Only call listed tools. "
@@ -1532,17 +1534,35 @@ async def stream_chat_events_with_mcp_tools(
         )
 
     def model_tool_inventory() -> list[dict[str, Any]]:
-        return [MCP_DISCOVERY_TOOL_DEFINITION, *active_catalog.definitions]
+        return [
+            MCP_DISCOVERY_TOOL_DEFINITION,
+            *[
+                definition for definition in active_catalog.definitions
+                if definition.get("function", {}).get("name") in active_tool_names
+            ],
+        ]
 
     for tool_round in range(MAX_MCP_TOOL_ROUNDS + 1):
         request_body = dict(body)
         request_body["messages"] = messages
-        if tool_round < MAX_MCP_TOOL_ROUNDS:
+        allow_tools = tool_round < MAX_MCP_TOOL_ROUNDS and not force_final_answer
+        if allow_tools:
             request_body["tools"] = model_tool_inventory()
             request_body["tool_choice"] = "auto"
         else:
             request_body.pop("tools", None)
             request_body.pop("tool_choice", None)
+            request_body["messages"] = [
+                *messages,
+                {
+                    "role": "system",
+                    "content": (
+                        "Tool execution is closed for this turn. Do not call tools or emit raw tool-call syntax. "
+                        "Answer using the results already present in the conversation. If they are insufficient, "
+                        "state exactly what remains unknown instead of retrying a tool."
+                    ),
+                },
+            ]
 
         request_record = begin_request(
             tool_round + 1,
@@ -1587,6 +1607,22 @@ async def stream_chat_events_with_mcp_tools(
                 yield finished_event
             return
 
+        if not allow_tools:
+            for index, call in enumerate(requested_calls):
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = f"mcp-call-{tool_round}-{index}"
+                name = call.get("name")
+                yield RuntimeEvent("tool_failed", {
+                    "call_id": call_id,
+                    "tool": name if isinstance(name, str) else "Unknown MCP tool",
+                    "reason": "Tool execution is closed for this turn; no further calls were executed.",
+                    "provider_info": {"source": "workspace_mcp"},
+                })
+            if finished_event is not None:
+                yield finished_event
+            return
+
         if tool_round >= MAX_MCP_TOOL_ROUNDS:
             for index, call in enumerate(requested_calls):
                 call_id = call.get("id")
@@ -1611,6 +1647,9 @@ async def stream_chat_events_with_mcp_tools(
 
         assistant_tool_calls: list[dict[str, Any]] = []
         tool_messages: list[dict[str, Any]] = []
+        used_tool_names_this_round: set[str] = set()
+        round_tool_successes = 0
+        round_tool_failures = 0
         for index, call in enumerate(requested_calls):
             call_id = call.get("id")
             if not isinstance(call_id, str) or not call_id:
@@ -1667,10 +1706,10 @@ async def stream_chat_events_with_mcp_tools(
                         target = catalog.targets.get(alias)
                         if not isinstance(alias, str) or target is None:
                             continue
-                        if alias not in discovered_names:
+                        if alias not in active_tool_names:
                             active_definitions.append(definition)
                             active_targets[alias] = target
-                            discovered_names.add(alias)
+                            active_tool_names.add(alias)
                     active_catalog = MCPToolCatalog(
                         definitions=list(active_definitions),
                         targets=dict(active_targets),
@@ -1688,6 +1727,7 @@ async def stream_chat_events_with_mcp_tools(
                 })
                 continue
 
+            used_tool_names_this_round.add(function_name)
             target = active_catalog.targets.get(function_name)
             display_name = target.display_name if target is not None else function_name
             call_data = {
@@ -1775,6 +1815,7 @@ async def stream_chat_events_with_mcp_tools(
                     )
                     raise
                 tool_content = orchestrator.result_for_model(result)
+                round_tool_successes += 1
                 yield RuntimeEvent("tool_succeeded", {
                     **call_data,
                     "output": tool_content[:12_000],
@@ -1786,6 +1827,7 @@ async def stream_chat_events_with_mcp_tools(
                 MCPStdioProbeError,
                 CredentialStoreError,
             ) as error:
+                round_tool_failures += 1
                 reason = str(error)[:600]
                 tool_content = json.dumps({"error": reason}, ensure_ascii=False)
                 yield RuntimeEvent("tool_failed", {
@@ -1810,6 +1852,7 @@ async def stream_chat_events_with_mcp_tools(
                     f"exception={type(error).__name__}: {diagnostic}",
                     flush=True,
                 )
+                round_tool_failures += 1
                 reason = "The MCP tool execution failed; its result was discarded."
                 tool_content = json.dumps({"error": reason})
                 yield RuntimeEvent("tool_failed", {
@@ -1831,6 +1874,29 @@ async def stream_chat_events_with_mcp_tools(
             "tool_calls": assistant_tool_calls,
         })
         messages.extend(tool_messages)
+
+        # A full tool schema is offered for the call that needs it, then retired.
+        # The model can explicitly rediscover it for a later operation instead
+        # of paying the schema cost again on every follow-up request.
+        if used_tool_names_this_round:
+            active_tool_names.difference_update(used_tool_names_this_round)
+            active_catalog = MCPToolCatalog(
+                definitions=[
+                    definition for definition in active_catalog.definitions
+                    if definition.get("function", {}).get("name") in active_tool_names
+                ],
+                targets={
+                    name: target for name, target in active_catalog.targets.items()
+                    if name in active_tool_names
+                },
+            )
+
+        if round_tool_failures and not round_tool_successes:
+            consecutive_failed_tool_rounds += 1
+        else:
+            consecutive_failed_tool_rounds = 0
+        if consecutive_failed_tool_rounds >= 2:
+            force_final_answer = True
 
 
 

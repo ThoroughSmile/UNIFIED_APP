@@ -1514,7 +1514,7 @@ class MCPChatOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual(
             [item["mcp_tools_offered"] for item in metrics["request_usage"]],
-            [1, 1],
+            [1, 0],
         )
 
 
