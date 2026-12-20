@@ -472,7 +472,7 @@ async def get_runtime_snapshot() -> dict:
         for model in models:
             loaded = bool(runtime.get("ready") and model.get("id") == runtime.get("active_model"))
             model["is_loaded"] = loaded
-            model["max_context_length"] = 4096
+            model["max_context_length"] = 32768
             model["loaded_instances"] = (
                 [{"id": model["id"], "config": dict(runtime.get("load_config") or {})}]
                 if loaded else []
