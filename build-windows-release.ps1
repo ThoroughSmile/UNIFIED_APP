@@ -47,8 +47,8 @@ function Initialize-VisualStudioEnvironment {
     if (-not (Test-Path $developerCommand)) {
         throw "Visual Studio developer environment setup was not found at $developerCommand."
     }
-    $commandLine = '"' + $developerCommand + '" -arch=x64 -host_arch=x64 >nul && set'
-    $environmentLines = & $env:ComSpec /d /s /c $commandLine
+    $commandLine = 'call "' + $developerCommand + '" -arch=x64 -host_arch=x64 >nul && set'
+    $environmentLines = & $env:ComSpec /d /c $commandLine
     if ($LASTEXITCODE -ne 0) {
         throw "Visual Studio could not initialize its x64 compiler environment."
     }
@@ -118,6 +118,10 @@ if ($rustVersionText -notmatch 'rustc ([0-9]+\.[0-9]+\.[0-9]+)') {
 }
 if ([version]$Matches[1] -lt [version]"1.94.0") {
     throw "Rust 1.94 or newer is required; found $($Matches[1])."
+}
+$rustHost = (& rustc -vV | Where-Object { $_ -like "host: *" } | Select-Object -First 1)
+if ($rustHost -ne "host: x86_64-pc-windows-msvc") {
+    throw "Rust must use the x86_64-pc-windows-msvc host toolchain. Current value: $rustHost"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {

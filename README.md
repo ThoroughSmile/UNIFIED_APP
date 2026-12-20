@@ -2,9 +2,9 @@
 
 AI Workspace is a local-first Windows desktop application for chatting with local GGUF models and connecting MCP tools. Its main areas are **Chat**, **MCP**, and **Settings**.
 
-**[Download AI Workspace 1.0.0 for Windows](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/v1.0.0/Local-AI-Workspace-Setup.exe)**
+**[Download the published AI Workspace 1.0.0 installer](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/v1.0.0/Local-AI-Workspace-Setup.exe)**
 
-The installer is a normal Windows x64 setup executable. The source-code ZIP is for developers and does not contain the installer. This release is unsigned, so Windows may show a SmartScreen warning.
+That published installer predates the current Manage Inference interface. To use the Custom Inference Engine integration, build the updated installer from the current `main` source using the Windows build launcher below. The installer is a normal Windows x64 setup executable. The published release is unsigned, so Windows may show a SmartScreen warning.
 
 ## Chat
 
@@ -59,12 +59,33 @@ Requirements:
 - Windows 10 or later.
 - Python 3.11 or newer.
 - Node.js 22.16 or newer.
-- Rust 1.94 or newer (install through [rustup](https://rustup.rs)).
+- Rust 1.94 or newer with the `x86_64-pc-windows-msvc` host toolchain (install through [rustup](https://rustup.rs)).
+- Visual Studio 2022 or newer Build Tools with the **Desktop development with C++** workload.
+- CMake 3.24 or newer for the native inference engine package.
 
 1. Run `setup.bat` to install or update Python, the desktop sidecar builder, and frontend dependencies.
 2. Ensure Rust 1.94+ is installed and available on PATH.
 3. Run `start.bat`.
 4. Setup builds the local backend sidecar once. Subsequent runs of `start.bat` open the Tauri desktop window directly. Re-run `setup.bat` after updating the source or its dependencies so the sidecar is rebuilt. The Tauri host starts the backend automatically; do not start a second backend separately.
+
+## Build both Windows deliverables
+
+The current `main` source contains the **Settings → Manage Inference** interface. The published 1.0.0 installer does not. To build an updated Workspace installer together with the matching Custom Inference Engine package:
+
+1. Download and extract the current `main` source ZIPs for [UNIFIED_APP](https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip) and [NEW_1](https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip).
+2. Keep the extracted folders side by side, normally named `UNIFIED_APP-main` and `NEW_1-main`.
+3. Double-click `build-windows-release.bat` inside `UNIFIED_APP-main`.
+
+The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, packages and verifies the Windows runtime, runs the Workspace backend tests, then builds the Tauri NSIS installer. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
+
+Both deliverables are written to `UNIFIED_APP-main\release-output`:
+
+- `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
+- `engine\package-windows-x64-0.1.0-preview.2\` — extracted runtime folder to select in the app's Import runtime package dialog.
+- `engine\inference-runtime-windows-x64-0.1.0-preview.2.zip` — portable archive of the same runtime.
+- `HOW-TO-USE.txt` — the exact import and model-loading steps.
+
+This build is CPU-only. Passing automated tests and producing both artifacts do not replace a real Qwen3.5 0.8B model load, generation, performance measurement and Workspace chat smoke test.
 
 ## Local data
 
@@ -82,7 +103,7 @@ The current milestone packages the Windows x64 desktop application. macOS/Linux 
 - `frontend/` — React/Vite interface and Tauri 2 desktop host.
 - `setup.bat` — Python, PyInstaller sidecar-build, and frontend dependency setup.
 - `start.bat` — builds the Python backend sidecar, then starts the Tauri desktop development host (which starts Vite and the backend).
-- `.github/workflows/ci.yml` — Windows and Ubuntu backend/frontend validation plus Windows NSIS installer packaging and release publishing.
+- `build-windows-release.bat` — builds and tests both the inference runtime and the updated Windows Workspace installer locally.
 
 Backend tests from the repository root:
 
