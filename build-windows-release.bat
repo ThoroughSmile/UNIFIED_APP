@@ -5,7 +5,8 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-wind
 if errorlevel 1 goto :failed
 
 echo.
-echo Build completed. Open the release-output folder for both deliverables.
+echo Build completed. Opening the release-output folder.
+start "" explorer.exe "%~dp0release-output"
 pause
 exit /b 0
 
