@@ -1396,8 +1396,8 @@ async def stream_chat_events_with_mcp_tools(
     executed_calls = 0
 
     tool_guidance = (
-        "Use listed MCP tools when relevant. If none fit, call workspace_discover_mcp_tools. "
-        "Only use listed or discovered tools; inspect their results and never invent results."
+        "Use listed tools when useful; otherwise call discovery. "
+        "Inspect results; never invent them."
     )
     system_index = next(
         (index for index, message in enumerate(messages) if message.get("role") == "system"),
@@ -1533,7 +1533,6 @@ async def stream_chat_events_with_mcp_tools(
                     matches = orchestrator.find_relevant_tools(
                         catalog, query.strip(), limit=requested_limit
                     )
-                    added = []
                     for definition in matches:
                         function = definition.get("function", {})
                         alias = function.get("name")
@@ -1544,32 +1543,18 @@ async def stream_chat_events_with_mcp_tools(
                             active_definitions.append(definition)
                             active_targets[alias] = target
                             discovered_names.add(alias)
-                            added.append(alias)
                     active_catalog = MCPToolCatalog(
                         definitions=list(active_definitions),
                         targets=dict(active_targets),
                     )
-                    summaries = []
-                    for definition in matches:
-                        function = definition.get("function", {})
-                        alias = function.get("name")
-                        target = catalog.targets.get(alias)
-                        if target is None:
-                            continue
-                        parameters = function.get("parameters", {}).get("properties", {})
-                        summaries.append({
-                            "tool": target.display_name,
-                            "description": str(function.get("description") or "")[:240],
-                            "parameters": list(parameters.keys())[:20] if isinstance(parameters, dict) else [],
-                        })
-                    tool_content = json.dumps({
-                        "matches": summaries,
-                        "instruction": (
-                            "Matching tool schemas are now available. Call the appropriate tool next."
-                            if summaries else
-                            "No approved connected tool matched. Try a more specific capability or answer without a tool."
-                        ),
-                    }, ensure_ascii=False, separators=(",", ":"))
+                    # The next model request receives the complete matching schemas.
+                    # Repeating their names, descriptions, and parameter list here
+                    # would add context without supplying any additional capability.
+                    tool_content = (
+                        "Matching tool schemas are now available."
+                        if matches else
+                        "No matching approved tools were found."
+                    )
                 tool_messages.append({
                     "role": "tool", "tool_call_id": call_id, "content": tool_content,
                 })
