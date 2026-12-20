@@ -382,16 +382,63 @@ class MCPToolOrchestrator:
 
     @staticmethod
     def result_for_model(result: Mapping[str, Any]) -> str:
-        """Serialize a safe result and cap the amount reintroduced into model context."""
-        try:
-            content = json.dumps(
-                result,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            )
-        except (TypeError, ValueError) as error:
-            raise MCPToolOrchestrationError("The MCP tool result could not be serialized.") from error
+        """Return useful MCP content without repeating app-only routing metadata."""
+        model_result: Any = result
+
+        # Both local and remote invocation paths wrap the MCP result with routing
+        # metadata for the app. The model already knows the function name and call
+        # ID from the assistant tool-call message, so do not send that wrapper back.
+        nested_result = result.get("result")
+        if (
+            isinstance(result.get("server_id"), str)
+            and isinstance(result.get("tool"), str)
+            and isinstance(nested_result, Mapping)
+        ):
+            model_result = nested_result
+
+        # A single plain-text MCP block is already the complete user-facing result.
+        # Passing it as text avoids JSON quoting/escaping (especially escaped newlines)
+        # while retaining structured, annotated, and multi-part results as JSON.
+        content: str
+        if isinstance(model_result, Mapping):
+            blocks = model_result.get("content")
+            only_result_fields = set(model_result).issubset({"content", "isError"})
+            if (
+                only_result_fields
+                and model_result.get("isError") is not True
+                and isinstance(blocks, list)
+                and len(blocks) == 1
+                and isinstance(blocks[0], Mapping)
+                and set(blocks[0]) == {"type", "text"}
+                and blocks[0].get("type") == "text"
+                and isinstance(blocks[0].get("text"), str)
+            ):
+                content = blocks[0]["text"]
+            else:
+                try:
+                    content = json.dumps(
+                        model_result,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    )
+                except (TypeError, ValueError) as error:
+                    raise MCPToolOrchestrationError(
+                        "The MCP tool result could not be serialized."
+                    ) from error
+        else:
+            try:
+                content = json.dumps(
+                    model_result,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError) as error:
+                raise MCPToolOrchestrationError(
+                    "The MCP tool result could not be serialized."
+                ) from error
+
         encoded = content.encode("utf-8")
         if len(encoded) <= MAX_TOOL_RESULT_BYTES:
             return content
