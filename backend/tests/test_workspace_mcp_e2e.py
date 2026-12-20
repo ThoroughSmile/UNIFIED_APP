@@ -172,12 +172,20 @@ class WorkspaceMcpEndToEndTests(unittest.TestCase):
                                 tools = payload.get("tools")
                                 if not isinstance(tools, list) or not tools:
                                     raise AssertionError("The app did not offer connected MCP tools to the model.")
+                                def parameter_names(item):
+                                    function = item.get("function", {})
+                                    parameters = function.get("parameters", {})
+                                    properties = parameters.get("properties", {})
+                                    return set(properties) if isinstance(properties, dict) else set()
+
+                                # Identify the tools by their input contracts rather than
+                                # display wording, which can evolve independently of behavior.
                                 file_search = next(
-                                    (item for item in tools if "Search file names and text contents" in item["function"].get("description", "")),
+                                    (item for item in tools if {"path", "query", "limit"}.issubset(parameter_names(item))),
                                     None,
                                 )
                                 web_search = next(
-                                    (item for item in tools if "Search the public internet" in item["function"].get("description", "")),
+                                    (item for item in tools if {"query", "count"}.issubset(parameter_names(item))),
                                     None,
                                 )
                                 if file_search is None or web_search is None:
