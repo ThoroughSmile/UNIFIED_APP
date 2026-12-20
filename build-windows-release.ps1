@@ -3,6 +3,7 @@ param(
     [string]$EngineRepositoryPath = "",
     [string]$OutputDirectory = "",
     [string]$EngineVersion = "0.1.0-preview.2",
+    [switch]$ForceEngineBuild,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
 )
@@ -141,32 +142,76 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
-if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
-    $EngineRepositoryPath = Select-EngineRepository
+function Test-EnginePackage {
+    param([string]$PackageDirectory, [string]$ArchivePath)
+
+    try {
+        $manifestPath = Join-Path $PackageDirectory "runtime-manifest.json"
+        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $false }
+        if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { return $false }
+        if ((Get-Item -LiteralPath $ArchivePath).Length -lt 1024) { return $false }
+
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        if ($manifest.platform -ne "windows-x64" -or $manifest.backend -ne "cpu") { return $false }
+        foreach ($name in @("inference_daemon.exe", "inference_server.exe")) {
+            $binary = Join-Path $PackageDirectory "bin\\$name"
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { return $false }
+            $entryProperty = $manifest.files.PSObject.Properties[$name]
+            if (-not $entryProperty) { return $false }
+            $entry = $entryProperty.Value
+            $actualHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actualSize = (Get-Item -LiteralPath $binary).Length
+            if ($actualHash -ne $entry.sha256 -or $actualSize -ne $entry.size) { return $false }
+        }
+        return $true
+    }
+    catch {
+        return $false
+    }
 }
-else {
-    $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
-}
-$EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps1"
-if (-not (Test-Path $EngineBuilder)) {
-    throw "The engine build script was not found: $EngineBuilder"
-}
-if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
-    throw "The selected inference engine source is outdated. Replace the NEW_1-main folder with the latest main-branch source ZIP, then run this launcher again."
-}
-if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\r\n")' -Quiet)) {
-    throw "The selected inference engine source is missing the Windows CRLF startup regression test. Replace it with the latest main-branch source ZIP."
-}
-if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx") -Pattern "Manage Inference" -Quiet)) {
+
+if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\\src\\App.jsx") -Pattern "Manage Inference" -Quiet)) {
     throw "This Workspace source does not include the Manage Inference interface. Use the current main branch source."
 }
 
-Write-Host ""
-Write-Host "Step 1/4: Build and test the native inference engine." -ForegroundColor Yellow
 $EngineOutput = Join-Path $OutputDirectory "engine"
-& $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
+$EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
+$EngineZip = Join-Path $EngineOutput "inference-runtime-windows-x64-$EngineVersion.zip"
+$EngineBuilder = $null
+$EnginePackageReady = Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip
 
-Write-Host ""
+if ($ForceEngineBuild -or -not $EnginePackageReady) {
+    if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
+        $EngineRepositoryPath = Select-EngineRepository
+    }
+    else {
+        $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
+    }
+    $EngineBuilder = Join-Path $EngineRepositoryPath "tools\\build_windows_runtime.ps1"
+    if (-not (Test-Path $EngineBuilder)) {
+        throw "The engine build script was not found: $EngineBuilder"
+    }
+    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\\inference_server.py") -SimpleMatch 'ready.rstrip(b"\\r\\n") != b"READY"' -Quiet)) {
+        throw "The selected inference engine source is outdated. Replace the NEW_1-main folder with the latest main-branch source ZIP."
+    }
+    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\\r\\n")' -Quiet)) {
+        throw "The selected inference engine source is missing the Windows CRLF startup regression test."
+    }
+
+    Write-Host ""
+    Write-Host "Step 1/4: Build and test the native inference engine." -ForegroundColor Yellow
+    & $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
+    if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
+        throw "The engine build completed without a valid reusable runtime package."
+    }
+}
+else {
+    Write-Host ""
+    Write-Host "Step 1/4: Reusing the previously built and SHA-256-verified engine package." -ForegroundColor Green
+    Write-Host "  Package: $EnginePackageDirectory"
+    Write-Host "  Archive: $EngineZip"
+}
+
 Write-Host "Step 2/4: Prepare Workspace Python environment." -ForegroundColor Yellow
 $BackendDirectory = Join-Path $AppRoot "backend"
 $VenvDirectory = Join-Path $BackendDirectory ".venv"
@@ -199,11 +244,8 @@ if ($Installer.Length -lt 1MB) {
 $InstallerOutput = Join-Path $OutputDirectory "Local-AI-Workspace-Setup.exe"
 Copy-Item -LiteralPath $Installer.FullName -Destination $InstallerOutput -Force
 
-$EngineZip = Get-ChildItem -LiteralPath $EngineOutput -Filter "inference-runtime-windows-x64-$EngineVersion.zip" -File |
-    Select-Object -First 1
-$EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
-if (-not $EngineZip -or -not (Test-Path (Join-Path $EnginePackageDirectory "runtime-manifest.json"))) {
-    throw "The verified engine runtime package was not found under $EngineOutput."
+if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
+    throw "The engine runtime package failed its SHA-256 recheck before final output."
 }
 
 $Instructions = @"
@@ -220,7 +262,7 @@ AI Workspace + Custom Inference Engine build
 8. Load the model and open Chat.
 
 Runtime ZIP:
-$($EngineZip.FullName)
+$EngineZip
 
 The current engine package is CPU-only. Real-model correctness, performance and end-to-end UI testing still need to be completed with a Qwen3.5 0.8B model on the target PC.
 "@
