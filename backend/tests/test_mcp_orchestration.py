@@ -5,7 +5,12 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from mcp_orchestration import MCPToolOrchestrationError, MCPToolOrchestrator
+from mcp_orchestration import (
+    MCPToolCatalog,
+    MCPToolOrchestrationError,
+    MCPToolOrchestrator,
+    MCPToolTarget,
+)
 
 
 class FakeRepository:
@@ -390,6 +395,112 @@ class MCPToolOrchestratorTests(unittest.TestCase):
             self.registry.calls,
             [("project-server", "read_file", {"path": "README.md"})],
         )
+
+    def test_relevance_search_ignores_explicitly_negated_read_intent(self):
+        read_definition = {
+            "type": "function",
+            "function": {
+                "name": "mcp_read",
+                "description": "Read and inspect a file and return its contents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+        search_definition = {
+            "type": "function",
+            "function": {
+                "name": "mcp_search",
+                "description": "Search filenames and text content for matching lines.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                },
+            },
+        }
+        catalog = MCPToolCatalog(
+            definitions=[read_definition, search_definition],
+            targets={
+                "mcp_read": MCPToolTarget("project-server", "Project MCP", "read_file"),
+                "mcp_search": MCPToolTarget("project-server", "Project MCP", "search_files"),
+            },
+        )
+
+        matches = self.orchestrator.find_relevant_tools(
+            catalog,
+            "Search bot.py.txt for /rebirth. Do not read the entire file.",
+        )
+
+        self.assertEqual(
+            [item["function"]["name"] for item in matches],
+            ["mcp_search"],
+        )
+
+    def test_failed_tool_keeps_schema_available_for_corrected_retry(self):
+        import asyncio
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+        alias = catalog.definitions[0]["function"]["name"]
+
+        class RetryAdapter:
+            api_mode = "openai_compatible"
+
+            def __init__(self):
+                self.requests = []
+
+            async def stream_chat(self, payload):
+                self.requests.append(dict(payload))
+                if len(self.requests) == 1:
+                    yield RuntimeEvent("tool_call_requested", {
+                        "id": "read-bad",
+                        "name": alias,
+                        "arguments": {"path": 42},
+                    })
+                    yield RuntimeEvent("finished", {})
+                elif len(self.requests) == 2:
+                    offered = [
+                        item["function"]["name"] for item in payload["tools"]
+                    ]
+                    if alias not in offered:
+                        raise AssertionError(
+                            "A failed tool's schema was retired before correction."
+                        )
+                    yield RuntimeEvent("tool_call_requested", {
+                        "id": "read-good",
+                        "name": alias,
+                        "arguments": {"path": "README.md"},
+                    })
+                    yield RuntimeEvent("finished", {})
+                else:
+                    yield RuntimeEvent("text_delta", {"content": "Recovered."})
+                    yield RuntimeEvent("finished", {})
+
+        adapter = RetryAdapter()
+        events = []
+
+        async def collect():
+            async for event in __import__("app").stream_chat_events_with_mcp_tools(
+                adapter,
+                {"messages": [{"role": "user", "content": "Read the project file."}]},
+                None,
+                catalog,
+                self.orchestrator,
+            ):
+                events.append(event.kind)
+
+        asyncio.run(collect())
+        self.assertEqual(len(adapter.requests), 3)
+        self.assertIn("tool_failed", events)
+        self.assertIn("tool_succeeded", events)
+        self.assertIn("text_delta", events)
 
     def test_catalog_fails_closed_when_mcp_configuration_cannot_be_read(self):
         self.service.repository.load = lambda: (_ for _ in ()).throw(OSError("unavailable"))

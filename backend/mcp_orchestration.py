@@ -241,7 +241,23 @@ class MCPToolOrchestrator:
         """Return the best approved tool definitions for a short natural-language query."""
         if not isinstance(catalog, MCPToolCatalog) or not isinstance(query, str):
             return []
-        query_words = set(re.findall(r"[a-z0-9]{2,}", query.casefold()))
+        normalized_query = query.casefold()
+        # Explicitly negated operations are not task intent. For example,
+        # "Search this file; do not read it" must prefer search rather than read.
+        normalized_query = re.sub(
+            r"\b(?:do\s+not|don't|dont|never|avoid|not)\s+"
+            r"(?:read|reading|open|opening|inspect|inspecting|search|searching|"
+            r"find|finding|edit|editing|write|writing|delete|deleting)\b",
+            " ",
+            normalized_query,
+        )
+        normalized_query = re.sub(
+            r"\bwithout\s+(?:reading|opening|inspecting|searching|finding|"
+            r"editing|writing|deleting)\b",
+            " ",
+            normalized_query,
+        )
+        query_words = set(re.findall(r"[a-z0-9]{2,}", normalized_query))
         stop_words = {
             "about", "and", "are", "can", "could", "for", "from", "get", "give",
             "hello", "help", "hey", "hi", "how", "into", "just", "me", "please",

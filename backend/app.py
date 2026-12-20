@@ -1647,7 +1647,7 @@ async def stream_chat_events_with_mcp_tools(
 
         assistant_tool_calls: list[dict[str, Any]] = []
         tool_messages: list[dict[str, Any]] = []
-        used_tool_names_this_round: set[str] = set()
+        successful_tool_names_this_round: set[str] = set()
         round_tool_successes = 0
         round_tool_failures = 0
         for index, call in enumerate(requested_calls):
@@ -1727,7 +1727,6 @@ async def stream_chat_events_with_mcp_tools(
                 })
                 continue
 
-            used_tool_names_this_round.add(function_name)
             target = active_catalog.targets.get(function_name)
             display_name = target.display_name if target is not None else function_name
             call_data = {
@@ -1816,6 +1815,7 @@ async def stream_chat_events_with_mcp_tools(
                     raise
                 tool_content = orchestrator.result_for_model(result)
                 round_tool_successes += 1
+                successful_tool_names_this_round.add(function_name)
                 yield RuntimeEvent("tool_succeeded", {
                     **call_data,
                     "output": tool_content[:12_000],
@@ -1878,8 +1878,8 @@ async def stream_chat_events_with_mcp_tools(
         # A full tool schema is offered for the call that needs it, then retired.
         # The model can explicitly rediscover it for a later operation instead
         # of paying the schema cost again on every follow-up request.
-        if used_tool_names_this_round:
-            active_tool_names.difference_update(used_tool_names_this_round)
+        if successful_tool_names_this_round:
+            active_tool_names.difference_update(successful_tool_names_this_round)
             active_catalog = MCPToolCatalog(
                 definitions=[
                     definition for definition in active_catalog.definitions
