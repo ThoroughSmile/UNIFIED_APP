@@ -2,7 +2,7 @@
 param(
     [string]$EngineRepositoryPath = "",
     [string]$OutputDirectory = "",
-    [string]$EngineVersion = "0.1.0-preview.2",
+    [string]$EngineVersion = "0.1.0-preview.3",
     [switch]$ForceEngineBuild,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
