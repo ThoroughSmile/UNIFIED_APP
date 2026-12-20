@@ -524,6 +524,10 @@ async def get_runtime_snapshot() -> dict:
         else:
             message = None
 
+    runtime_capability_payload = capabilities.as_dict()
+    if selected_provider == "native_inference":
+        runtime_capability_payload["max_output_tokens_limit"] = 4096
+
     return {
         "connected": bool(runtime.get("ready")),
         "api_mode": api_mode,
@@ -542,7 +546,7 @@ async def get_runtime_snapshot() -> dict:
             },
         },
         "supports_model_management": bool(runtime.get("installed")),
-        "runtime_capabilities": capabilities.as_dict(),
+        "runtime_capabilities": runtime_capability_payload,
         "base_url": runtime.get("base_url"),
         "models": models,
         "integrations": [],
@@ -1283,7 +1287,10 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             if "top_p" in supported_options:
                 body["top_p"] = request.top_p
             if "max_output_tokens" in supported_options:
-                body["max_tokens"] = request.max_output_tokens
+                body["max_tokens"] = min(
+                    request.max_output_tokens,
+                    int(runtime_capabilities.get("max_output_tokens_limit", request.max_output_tokens)),
+                )
             if "repeat_penalty" in supported_options:
                 body["repeat_penalty"] = request.repeat_penalty
             if request.top_k is not None and "top_k" in supported_options:
@@ -2050,7 +2057,11 @@ def build_chat_request_body(
     if allows("top_p"):
         body["top_p"] = request.top_p
     if allows("max_output_tokens"):
-        body["max_tokens"] = request.max_output_tokens
+        max_output_tokens = request.max_output_tokens
+        maximum = runtime_capabilities.get("max_output_tokens_limit") if isinstance(runtime_capabilities, dict) else None
+        if isinstance(maximum, int) and not isinstance(maximum, bool) and maximum > 0:
+            max_output_tokens = min(max_output_tokens, maximum)
+        body["max_tokens"] = max_output_tokens
     if allows("repeat_penalty"):
         body["repeat_penalty"] = request.repeat_penalty
     if request.top_k > 0 and allows("top_k"):

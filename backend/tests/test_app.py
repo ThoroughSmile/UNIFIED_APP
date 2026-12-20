@@ -1733,10 +1733,27 @@ class NativeInferenceRuntimeApiTests(unittest.TestCase):
         self.assertEqual(body["temperature"], 0.4)
         self.assertEqual(body["top_p"], 0.8)
         self.assertEqual(body["top_k"], 32)
+        self.assertEqual(body["max_tokens"], 2048)
         self.assertIn("max_tokens", body)
         self.assertNotIn("min_p", body)
         self.assertNotIn("repeat_penalty", body)
         self.assertNotIn("chat_template_kwargs", body)
+
+        limited_body = workspace_module.build_chat_request_body(
+            request,
+            [{"role": "user", "content": "hello"}],
+            {
+                **capabilities,
+                "max_output_tokens_limit": 4096,
+            },
+        )
+        oversized_request = request.model_copy(update={"max_output_tokens": 8192})
+        limited_body = workspace_module.build_chat_request_body(
+            oversized_request,
+            [{"role": "user", "content": "hello"}],
+            {**capabilities, "max_output_tokens_limit": 4096},
+        )
+        self.assertEqual(limited_body["max_tokens"], 4096)
 
 
 if __name__ == "__main__":
