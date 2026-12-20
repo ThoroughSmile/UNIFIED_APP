@@ -154,7 +154,7 @@ function Test-EnginePackage {
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
         if ($manifest.platform -ne "windows-x64" -or $manifest.backend -ne "cpu") { return $false }
         foreach ($name in @("inference_daemon.exe", "inference_server.exe")) {
-            $binary = Join-Path $PackageDirectory "bin\\$name"
+            $binary = Join-Path $PackageDirectory "bin\$name"
             if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { return $false }
             $entryProperty = $manifest.files.PSObject.Properties[$name]
             if (-not $entryProperty) { return $false }
@@ -170,7 +170,7 @@ function Test-EnginePackage {
     }
 }
 
-if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\\src\\App.jsx") -Pattern "Manage Inference" -Quiet)) {
+if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx") -Pattern "Manage Inference" -Quiet)) {
     throw "This Workspace source does not include the Manage Inference interface. Use the current main branch source."
 }
 
@@ -187,14 +187,14 @@ if ($ForceEngineBuild -or -not $EnginePackageReady) {
     else {
         $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
     }
-    $EngineBuilder = Join-Path $EngineRepositoryPath "tools\\build_windows_runtime.ps1"
+    $EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps1"
     if (-not (Test-Path $EngineBuilder)) {
         throw "The engine build script was not found: $EngineBuilder"
     }
-    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\\inference_server.py") -SimpleMatch 'ready.rstrip(b"\\r\\n") != b"READY"' -Quiet)) {
+    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
         throw "The selected inference engine source is outdated. Replace the NEW_1-main folder with the latest main-branch source ZIP."
     }
-    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\\r\\n")' -Quiet)) {
+    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\r\n")' -Quiet)) {
         throw "The selected inference engine source is missing the Windows CRLF startup regression test."
     }
 
