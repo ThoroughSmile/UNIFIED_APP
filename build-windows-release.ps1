@@ -9,6 +9,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $AppRoot = $PSScriptRoot
+$BuildLogPath = Join-Path $AppRoot "build-windows-release.log"
+
+# Keep a durable transcript of the entire combined build, including native
+# compiler output and failures from the nested inference-engine build script.
+try {
+    Start-Transcript -LiteralPath $BuildLogPath -Append -Force | Out-Null
+    Write-Host "Build log: $BuildLogPath" -ForegroundColor Cyan
+}
+catch {
+    Write-Warning "Could not start the build transcript at $BuildLogPath. $($_.Exception.Message)"
+}
 
 function Invoke-Checked {
     param(
@@ -217,3 +228,5 @@ Write-Host "  Engine ZIP:          $($EngineZip.FullName)"
 Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
 Write-Host ""
 Write-Host "Automated app tests and engine tests passed before packaging. The final live model/chat check remains outstanding." -ForegroundColor Yellow
+
+try { Stop-Transcript | Out-Null } catch { }
