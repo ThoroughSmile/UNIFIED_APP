@@ -179,20 +179,37 @@ class NativeInferenceRuntimeManager:
             return None
         extension = ".exe" if os.name == "nt" else ""
         required = {f"inference_daemon{extension}", f"inference_server{extension}"}
-        if not required.issubset(files):
+        if set(files) != required:
+            return None
+        binary_root = root / "bin"
+        try:
+            if binary_root.is_symlink() or not binary_root.is_dir():
+                return None
+            resolved_binary_root = binary_root.resolve(strict=True)
+            if not resolved_binary_root.is_relative_to(root.resolve(strict=True)):
+                return None
+        except OSError:
             return None
         for filename in required:
             entry = files.get(filename)
-            binary = root / "bin" / filename
+            binary = binary_root / filename
             try:
+                resolved_binary = binary.resolve(strict=True)
+                expected_size = entry.get("size") if isinstance(entry, dict) else None
+                expected_hash = entry.get("sha256") if isinstance(entry, dict) else None
                 if (
                     not isinstance(entry, dict)
+                    or isinstance(expected_size, bool)
+                    or not isinstance(expected_size, int)
+                    or not isinstance(expected_hash, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
                     or binary.is_symlink()
                     or not binary.is_file()
-                    or binary.stat().st_size != entry.get("size")
+                    or not resolved_binary.is_relative_to(resolved_binary_root)
+                    or binary.stat().st_size != expected_size
                     or binary.stat().st_size <= 0
                     or binary.stat().st_size > self.MAX_BINARY_BYTES
-                    or _sha256(binary) != entry.get("sha256")
+                    or _sha256(binary) != expected_hash
                     or not _is_executable_for_host(binary)
                 ):
                     return None
@@ -249,19 +266,31 @@ class NativeInferenceRuntimeManager:
             staging = Path(tempfile.mkdtemp(prefix=".install-", dir=self.runtime_directory))
             try:
                 binary_root = source_root / "bin"
+                if binary_root.is_symlink() or not binary_root.is_dir():
+                    raise NativeInferenceRuntimeError("The runtime package bin folder is invalid.")
+                resolved_binary_root = binary_root.resolve(strict=True)
+                if not resolved_binary_root.is_relative_to(source_root):
+                    raise NativeInferenceRuntimeError("The runtime package bin folder escapes its package directory.")
                 target_binary_root = staging / "bin"
                 target_binary_root.mkdir()
                 for filename in sorted(required):
                     entry = files.get(filename)
                     candidate = binary_root / filename
+                    resolved_candidate = candidate.resolve(strict=True)
+                    expected_size = entry.get("size") if isinstance(entry, dict) else None
+                    expected_hash = entry.get("sha256") if isinstance(entry, dict) else None
                     if (
                         candidate.is_symlink()
+                        or not isinstance(expected_size, int)
+                        or isinstance(expected_size, bool)
+                        or not isinstance(expected_hash, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+                        or not resolved_candidate.is_relative_to(resolved_binary_root)
                         or not candidate.is_file()
-                        or not isinstance(entry, dict)
                         or candidate.stat().st_size <= 0
                         or candidate.stat().st_size > self.MAX_BINARY_BYTES
-                        or candidate.stat().st_size != entry.get("size")
-                        or _sha256(candidate) != entry.get("sha256")
+                        or candidate.stat().st_size != expected_size
+                        or _sha256(candidate) != expected_hash
                         or not _is_executable_for_host(candidate)
                     ):
                         raise NativeInferenceRuntimeError(f"Runtime package file failed verification: {filename}")
@@ -366,14 +395,42 @@ class NativeInferenceRuntimeManager:
             expected_server = str(Path(record["server"]).resolve())
             if os.path.normcase(str(Path(process.exe()).resolve())) != os.path.normcase(expected_server):
                 raise NativeInferenceRuntimeError("The recorded process is not the installed inference server.")
+            command_line = process.cmdline()
+
+            def has_argument(name: str, expected: str, *, path_value: bool = False) -> bool:
+                try:
+                    index = command_line.index(name)
+                    actual = command_line[index + 1]
+                except (ValueError, IndexError):
+                    return False
+                if path_value:
+                    return os.path.normcase(str(Path(actual).resolve())) == os.path.normcase(str(Path(expected).resolve()))
+                return actual == expected
+
+            model_id = str(record["model_id"])
             model_path = Path(record["model_path"]).resolve(strict=True)
-            if not model_path.is_file() or not model_path.is_relative_to(self.model_store.models_directory.resolve()):
+            model_root = self.model_store.models_directory.resolve(strict=True)
+            if not model_path.is_file() or not model_path.is_relative_to(model_root):
                 raise NativeInferenceRuntimeError("The recorded inference model is no longer in model storage.")
+            port = int(record["port"])
+            if not (1 <= port <= 65535):
+                raise NativeInferenceRuntimeError("The recorded inference port is invalid.")
+            _, daemon_binary = self._binaries()
+            if not (
+                has_argument("--daemon", str(daemon_binary), path_value=True)
+                and has_argument("--model", str(model_path), path_value=True)
+                and has_argument("--model-id", model_id)
+                and has_argument("--host", "127.0.0.1")
+                and has_argument("--port", str(port))
+            ):
+                raise NativeInferenceRuntimeError("The recorded server command no longer matches Workspace state.")
+            if self.model_store.resolve_model(model_id) != model_path:
+                raise NativeInferenceRuntimeError("The recorded model ID no longer resolves to the recorded model file.")
             self._process = process
             self._process_is_psutil = True
-            self._model_id = str(record["model_id"])
+            self._model_id = model_id
             self._model_path = model_path
-            self._base_url = f"http://127.0.0.1:{int(record['port'])}"
+            self._base_url = f"http://127.0.0.1:{port}"
             self._load_config = record.get("load_config") if isinstance(record.get("load_config"), dict) else {}
             self._load_started_at = None
         except FileNotFoundError:
@@ -555,6 +612,12 @@ class NativeInferenceRuntimeManager:
                 self._base_url = None
                 self._load_config = {}
                 self._process_state_cleanup()
+                if self._log_handle is not None:
+                    try:
+                        self._log_handle.close()
+                    except OSError:
+                        pass
+                    self._log_handle = None
             root = self._current_directory()
             manifest = self._manifest() or {}
             return {
