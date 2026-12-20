@@ -272,7 +272,7 @@ Write-Host ""
 Write-Host "Both Windows deliverables have been built:" -ForegroundColor Green
 Write-Host "  Workspace installer: $InstallerOutput"
 Write-Host "  Engine package:      $EnginePackageDirectory"
-Write-Host "  Engine ZIP:          $($EngineZip.FullName)"
+Write-Host "  Engine ZIP:          $EngineZip"
 Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
 Write-Host ""
 Write-Host "Automated app tests and engine tests passed before packaging. The final live model/chat check remains outstanding." -ForegroundColor Yellow
