@@ -1437,7 +1437,7 @@ class MCPChatOrchestrationTests(unittest.TestCase):
             @staticmethod
             def assert_tool_request(payload, expected_name):
                 names = [item["function"]["name"] for item in payload["tools"]]
-                if "workspace_discover_mcp_tools" not in names or expected_name not in names:
+                if "mcp_discover" not in names or expected_name not in names:
                     raise AssertionError("The discovery function and relevant approved MCP function were not sent to the model.")
                 if payload.get("tool_choice") != "auto":
                     raise AssertionError("MCP function calling was not enabled for this turn.")
