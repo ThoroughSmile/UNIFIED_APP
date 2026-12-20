@@ -560,6 +560,11 @@ class MCPApiRouteTests(unittest.TestCase):
         self.original_service = workspace_module.mcp_config_service
         self.original_memory_store = workspace_module.memory_store
         self.original_connection_registry = workspace_module.mcp_connection_registry
+        self.original_default_data_dir = workspace_module.DEFAULT_DATA_DIR
+        # Workspace controls persist under DEFAULT_DATA_DIR. Keep API tests fully
+        # hermetic so a user's real settings cannot affect test server IDs or
+        # return misleading validation failures.
+        workspace_module.DEFAULT_DATA_DIR = Path(self.temp_dir.name) / "app-data"
         workspace_module.memory_store = MemoryStore(Path(self.temp_dir.name) / "memory")
         workspace_module.mcp_config_service = MCPConfigService(
             MCPConfigRepository(Path(self.temp_dir.name) / "servers.json"), MemoryCredentialStore()
@@ -572,6 +577,7 @@ class MCPApiRouteTests(unittest.TestCase):
         workspace_module.mcp_config_service = self.original_service
         workspace_module.memory_store = self.original_memory_store
         workspace_module.mcp_connection_registry = self.original_connection_registry
+        workspace_module.DEFAULT_DATA_DIR = self.original_default_data_dir
         self.temp_dir.cleanup()
 
     def test_routes_create_list_patch_and_delete_without_returning_secrets(self):
