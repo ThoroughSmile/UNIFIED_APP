@@ -29,6 +29,7 @@ from runtime_adapters import (
     create_runtime_adapter,
 )
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
+from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
 from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
 
 from mcp_services import (
@@ -76,6 +77,7 @@ APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 DEFAULT_DATA_DIR = resolve_workspace_data_directory()
 llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
+native_inference_runtime_manager = NativeInferenceRuntimeManager(DEFAULT_DATA_DIR, llama_runtime_manager)
 LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MCP_CONFIG_PATH = Path(
     os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
@@ -391,10 +393,13 @@ def on_shutdown() -> None:
         llama_runtime_manager.shutdown()
     finally:
         try:
-            mcp_connection_registry.disconnect_all()
+            native_inference_runtime_manager.shutdown()
         finally:
-            # Also reap any child not retained by the connection registry after an error.
-            mcp_process_supervisor.stop_all()
+            try:
+                mcp_connection_registry.disconnect_all()
+            finally:
+                # Also reap any child not retained by the connection registry after an error.
+                mcp_process_supervisor.stop_all()
 
 
 def make_event(payload: dict) -> str:
@@ -622,6 +627,14 @@ class ModelDownloadRequest(BaseModel):
 
 class ModelDirectoryRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
+
+
+class NativeRuntimeInstallRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class RuntimeProviderRequest(BaseModel):
+    provider: Literal["llama_cpp", "native_inference"]
 
 
 class MCPApprovalModeRequest(BaseModel):
