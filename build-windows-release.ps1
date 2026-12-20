@@ -14,7 +14,7 @@ $BuildLogPath = Join-Path $AppRoot "build-windows-release.log"
 # Keep a durable transcript of the entire combined build, including native
 # compiler output and failures from the nested inference-engine build script.
 try {
-    Start-Transcript -LiteralPath $BuildLogPath -Append -Force | Out-Null
+    Start-Transcript -LiteralPath $BuildLogPath -Force | Out-Null
     Write-Host "Build log: $BuildLogPath" -ForegroundColor Cyan
 }
 catch {
