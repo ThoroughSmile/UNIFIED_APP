@@ -1224,7 +1224,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
     if not model_info.get("is_loaded"):
         raise HTTPException(status_code=409, detail="Load this model before running a test.")
     runtime_adapter = create_runtime_adapter(
-        "openai_compatible",
+        snapshot["api_mode"],
         snapshot["base_url"],
         timeout=HTTP_TIMEOUT,
     )
@@ -1268,6 +1268,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
 
         cancelled = False
         try:
+            supported_options = set(runtime_capabilities.get("chat_options", []))
             body = {
                 "model": request.model,
                 "messages": (
@@ -1276,14 +1277,18 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                 ),
                 "stream": True,
                 "stream_options": {"include_usage": True},
-                "temperature": request.temperature,
-                "top_p": request.top_p,
-                "max_tokens": request.max_output_tokens,
-                "repeat_penalty": request.repeat_penalty,
             }
-            if request.top_k is not None:
+            if "temperature" in supported_options:
+                body["temperature"] = request.temperature
+            if "top_p" in supported_options:
+                body["top_p"] = request.top_p
+            if "max_output_tokens" in supported_options:
+                body["max_tokens"] = request.max_output_tokens
+            if "repeat_penalty" in supported_options:
+                body["repeat_penalty"] = request.repeat_penalty
+            if request.top_k is not None and "top_k" in supported_options:
                 body["top_k"] = request.top_k
-            if request.min_p is not None:
+            if request.min_p is not None and "min_p" in supported_options:
                 body["min_p"] = request.min_p
 
             try:
@@ -2023,26 +2028,39 @@ async def stream_chat_events_with_mcp_tools(
 
 
 
-def build_chat_request_body(request: ChatRequest, chat_messages: list[dict]) -> dict[str, Any]:
-    """Translate Workspace generation settings into llama.cpp OpenAI-compatible options."""
+def build_chat_request_body(
+    request: ChatRequest,
+    chat_messages: list[dict],
+    runtime_capabilities: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Translate Workspace settings using only options supported by the selected provider."""
+    supported = (
+        set(runtime_capabilities.get("chat_options", []))
+        if isinstance(runtime_capabilities, dict) else None
+    )
+    allows = lambda name: supported is None or name in supported
     body: dict[str, Any] = {
         "model": request.model,
         "messages": chat_messages,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "temperature": request.temperature,
-        "top_p": request.top_p,
-        "max_tokens": request.max_output_tokens,
-        "repeat_penalty": request.repeat_penalty,
     }
-    if request.top_k > 0:
+    if allows("temperature"):
+        body["temperature"] = request.temperature
+    if allows("top_p"):
+        body["top_p"] = request.top_p
+    if allows("max_output_tokens"):
+        body["max_tokens"] = request.max_output_tokens
+    if allows("repeat_penalty"):
+        body["repeat_penalty"] = request.repeat_penalty
+    if request.top_k > 0 and allows("top_k"):
         body["top_k"] = request.top_k
-    if request.min_p > 0:
+    if request.min_p > 0 and allows("min_p"):
         body["min_p"] = request.min_p
-    if request.thinking_mode == "off":
+    if request.thinking_mode == "off" and allows("thinking_mode"):
         body["reasoning_effort"] = "none"
         body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif request.thinking_mode == "on":
+    elif request.thinking_mode == "on" and allows("thinking_mode"):
         body["chat_template_kwargs"] = {"enable_thinking": True}
     return body
 
@@ -2068,7 +2086,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
     mcp_catalog_error: str | None = None
     if (
-        mcp_connection_registry.config_service is mcp_config_service
+        snapshot["api_mode"] == "openai_compatible"
+        and mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
     ):
         try:
@@ -2080,10 +2099,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             mcp_catalog_error = str(error)[:600]
             mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
 
-    effective_api_mode = "openai_compatible"
+    effective_api_mode = snapshot["api_mode"]
 
     runtime_adapter = create_runtime_adapter(
-        "openai_compatible",
+        snapshot["api_mode"],
         snapshot["base_url"],
         timeout=HTTP_TIMEOUT,
     )
@@ -2103,7 +2122,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         tool_calls: list[dict[str, Any]] = []
         error_message = None
         chat_messages = [message.model_dump() for message in request.messages]
-        body = build_chat_request_body(request, chat_messages)
+        body = build_chat_request_body(
+            request, chat_messages, snapshot.get("runtime_capabilities")
+        )
 
         try:
             event_source = stream_chat_events_with_mcp_tools(
