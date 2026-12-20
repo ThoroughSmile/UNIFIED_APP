@@ -55,7 +55,7 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
     def test_model_directory_selection_persists_and_lists_existing_gguf_files(self):
         selected = Path(self.temp.name) / "lmstudio-models"
         selected.mkdir()
-        (selected / "existing-Q4_K_M.gguf").write_bytes(b"GGUF" + (b"\\x00" * 128))
+        (selected / "existing-Q4_K_M.gguf").write_bytes(b"GGUF" + (b"\x00" * 128))
 
         result = self.manager.set_models_directory(selected)
 
