@@ -78,7 +78,7 @@ The current `main` source contains the **Settings → Manage Inference** interfa
 2. Keep the extracted folders side by side, normally named `UNIFIED_APP-main` and `NEW_1-main`.
 3. Double-click `build-windows-release.bat` inside `UNIFIED_APP-main`.
 
-The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, packages and verifies the Windows runtime, runs the Workspace backend tests, then builds the Tauri NSIS installer. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
+The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, verifies the packaged Windows server with a separate daemon process, runs the complete Workspace backend tests, then loads the actual Qwen3.5 0.8B GGUF selected in a file picker and generates a real response at 10,240 context. The Tauri NSIS installer is produced only after all of those checks pass. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
 
 **The build is resumable.** Once the engine package exists and its manifest, executable sizes and SHA-256 hashes verify, later runs reuse it and skip CMake compilation, CTest and PyInstaller packaging. This means a failure in the Workspace tests or installer stage does not send you back through the engine build. The Workspace tests now isolate their temporary app data and ignore unrelated llama.cpp installations on the developer's PATH. To deliberately rebuild the engine package, run `build-windows-release.bat -ForceEngineBuild`.
 
@@ -87,11 +87,11 @@ If any step fails, the launcher opens `build-windows-release.log` automatically.
 Both deliverables are written to `UNIFIED_APP-main\release-output`:
 
 - `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
-- `engine\package-windows-x64-0.1.0-preview.3\` — extracted runtime folder to select in the app's Import runtime package dialog.
-- `engine\inference-runtime-windows-x64-0.1.0-preview.3.zip` — portable archive of the same runtime.
+- `engine\package-windows-x64-0.1.0-preview.4\` — extracted runtime folder to select in the app's Import runtime package dialog.
+- `engine\inference-runtime-windows-x64-0.1.0-preview.4.zip` — portable archive of the same runtime.
 - `HOW-TO-USE.txt` — the exact import and model-loading steps.
 
-This build is CPU-only. Passing automated tests and producing both artifacts do not replace a real Qwen3.5 0.8B model load, generation, performance measurement and Workspace chat smoke test.
+This build is CPU-only. A successful build now proves the selected GGUF loaded and generated text through the packaged engine before installer creation. After installation, the remaining check is that the Workspace UI imports the generated package, selects the custom provider, and chats with the already-validated model.
 
 ## Local data
 

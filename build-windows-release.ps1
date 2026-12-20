@@ -2,7 +2,8 @@
 param(
     [string]$EngineRepositoryPath = "",
     [string]$OutputDirectory = "",
-    [string]$EngineVersion = "0.1.0-preview.3",
+    [string]$ModelPath = "",
+    [string]$EngineVersion = "0.1.0-preview.4",
     [switch]$ForceEngineBuild,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
@@ -103,6 +104,25 @@ function Select-EngineRepository {
     return $selected
 }
 
+function Select-QwenModelPath {
+    if ([string]::IsNullOrWhiteSpace($ModelPath)) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $dialog = New-Object System.Windows.Forms.OpenFileDialog
+        $dialog.Title = "Select the Qwen3.5 0.8B GGUF for the release acceptance test"
+        $dialog.Filter = "GGUF model (*.gguf)|*.gguf"
+        $dialog.Multiselect = $false
+        if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
+            throw "A Qwen3.5 0.8B GGUF is required for the release acceptance test."
+        }
+        $ModelPath = $dialog.FileName
+    }
+    $resolved = (Resolve-Path -LiteralPath $ModelPath -ErrorAction Stop).Path
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        throw "The selected Qwen model path is not a file."
+    }
+    return $resolved
+}
+
 if ($env:OS -ne "Windows_NT" -or -not [Environment]::Is64BitOperatingSystem) {
     throw "This build launcher must run on 64-bit Windows."
 }
@@ -152,7 +172,16 @@ function Test-EnginePackage {
         if ((Get-Item -LiteralPath $ArchivePath).Length -lt 1024) { return $false }
 
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        if ($manifest.platform -ne "windows-x64" -or $manifest.backend -ne "cpu") { return $false }
+        if (
+            $manifest.format_version -ne 1
+            -or $manifest.engine -ne "custom-inference-engine"
+            -or $manifest.version -ne $EngineVersion
+            -or $manifest.platform -ne "windows-x64"
+            -or $manifest.backend -ne "cpu"
+            -or $manifest.model -ne "qwen3.5-0.8b"
+            -or $manifest.max_context -ne 32768
+        ) { return $false }
+        if (@($manifest.files.PSObject.Properties.Name).Count -ne 2) { return $false }
         foreach ($name in @("inference_daemon.exe", "inference_server.exe")) {
             $binary = Join-Path $PackageDirectory "bin\$name"
             if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { return $false }
@@ -177,42 +206,54 @@ if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx")
 $EngineOutput = Join-Path $OutputDirectory "engine"
 $EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
 $EngineZip = Join-Path $EngineOutput "inference-runtime-windows-x64-$EngineVersion.zip"
-$EngineBuilder = $null
+
+if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
+    $EngineRepositoryPath = Select-EngineRepository
+}
+else {
+    $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
+}
+$EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps1"
+if (-not (Test-Path -LiteralPath $EngineBuilder -PathType Leaf)) {
+    throw "The engine build script was not found: $EngineBuilder"
+}
+$requiredEngineFiles = @(
+    "tools\inference_server.py",
+    "tools\validate_real_model.py",
+    "tests\test_packaged_server.py",
+    "tests\fake_inference_daemon.cpp",
+    "src\model\qwen35_config.cpp",
+    "tests\test_qwen35_config.cpp"
+)
+foreach ($relativePath in $requiredEngineFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $EngineRepositoryPath $relativePath) -PathType Leaf)) {
+        throw "The selected NEW_1 source is incomplete or outdated: $relativePath is missing."
+    }
+}
+if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "src\model\qwen35_config.cpp") -SimpleMatch 'get_unsigned(key("full_attention_interval")).value_or(4)' -Quiet)) {
+    throw "The selected NEW_1 source does not contain the Qwen3.5 GGUF metadata compatibility fix. Download the latest main ZIP."
+}
+if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
+    throw "The selected NEW_1 source does not contain the Windows CRLF daemon-handshake fix. Download the latest main ZIP."
+}
+
 $EnginePackageReady = Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip
-
 if ($ForceEngineBuild -or -not $EnginePackageReady) {
-    if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
-        $EngineRepositoryPath = Select-EngineRepository
-    }
-    else {
-        $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
-    }
-    $EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps1"
-    if (-not (Test-Path $EngineBuilder)) {
-        throw "The engine build script was not found: $EngineBuilder"
-    }
-    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
-        throw "The selected inference engine source is outdated. Replace the NEW_1-main folder with the latest main-branch source ZIP."
-    }
-    if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\r\n")' -Quiet)) {
-        throw "The selected inference engine source is missing the Windows CRLF startup regression test."
-    }
-
     Write-Host ""
-    Write-Host "Step 1/4: Build and test the native inference engine." -ForegroundColor Yellow
+    Write-Host "Step 1/6: Build, test and package the Custom Inference Engine." -ForegroundColor Yellow
     & $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
     if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
-        throw "The engine build completed without a valid reusable runtime package."
+        throw "The engine build completed without a matching, SHA-256-verified runtime package."
     }
 }
 else {
     Write-Host ""
-    Write-Host "Step 1/4: Reusing the previously built and SHA-256-verified engine package." -ForegroundColor Green
+    Write-Host "Step 1/6: Reusing the matching, SHA-256-verified engine package." -ForegroundColor Green
     Write-Host "  Package: $EnginePackageDirectory"
     Write-Host "  Archive: $EngineZip"
 }
 
-Write-Host "Step 2/4: Prepare Workspace Python environment." -ForegroundColor Yellow
+Write-Host "Step 2/6: Prepare Workspace Python environment." -ForegroundColor Yellow
 $BackendDirectory = Join-Path $AppRoot "backend"
 $VenvDirectory = Join-Path $BackendDirectory ".venv"
 $VenvPython = Join-Path $VenvDirectory "Scripts\python.exe"
@@ -222,13 +263,29 @@ if (-not (Test-Path $VenvPython)) {
 Invoke-Checked $VenvPython @("-m", "pip", "install", "-r", (Join-Path $BackendDirectory "requirements-build.txt")) $AppRoot
 
 Write-Host ""
-Write-Host "Step 3/4: Run Workspace backend tests and prepare frontend dependencies." -ForegroundColor Yellow
+Write-Host "Step 3/6: Run the complete Workspace backend test suite." -ForegroundColor Yellow
 Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
+
+$ModelPath = Select-QwenModelPath
+Write-Host ""
+Write-Host "Step 4/6: Load the actual Qwen GGUF and generate a real response." -ForegroundColor Yellow
+Invoke-Checked $VenvPython @(
+    (Join-Path $EngineRepositoryPath "tools\validate_real_model.py"),
+    "--server-executable", (Join-Path $EnginePackageDirectory "bin\inference_server.exe"),
+    "--daemon-executable", (Join-Path $EnginePackageDirectory "bin\inference_daemon.exe"),
+    "--model-path", $ModelPath,
+    "--context-length", "10240",
+    "--startup-timeout", "600",
+    "--generation-timeout", "300"
+) $EngineRepositoryPath
+
 $FrontendDirectory = Join-Path $AppRoot "frontend"
+Write-Host ""
+Write-Host "Step 5/6: Restore frontend dependencies." -ForegroundColor Yellow
 Invoke-Checked "npm" @("install", "--no-audit", "--no-fund") $FrontendDirectory
 
 Write-Host ""
-Write-Host "Step 4/4: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
+Write-Host "Step 6/6: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
 Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
 
 $NsisDirectory = Join-Path $AppRoot "frontend\src-tauri\target\release\bundle\nsis"
@@ -258,13 +315,16 @@ AI Workspace + Custom Inference Engine build
 5. Choose this extracted folder:
    $EnginePackageDirectory
 6. Select Use Custom Inference Engine.
-7. Import a supported Qwen3.5 0.8B GGUF model under Settings > Models.
-8. Load the model and open Chat.
+7. Import the same Qwen3.5 0.8B GGUF model under Settings > Models (unless it is already in Workspace storage).
+8. Select the model and load it. The build already verified that this exact file loads and generates text through the packaged engine.
+
+Acceptance-tested model:
+$ModelPath
 
 Runtime ZIP:
 $EngineZip
 
-The current engine package is CPU-only. Real-model correctness, performance and end-to-end UI testing still need to be completed with a Qwen3.5 0.8B model on the target PC.
+The build tested the packaged Windows server process, the complete Workspace backend test suite, and a real model load plus generation at a 10,240-token context before creating this installer. The model weights are not bundled.
 "@
 Set-Content -LiteralPath (Join-Path $OutputDirectory "HOW-TO-USE.txt") -Value $Instructions -Encoding UTF8
 
@@ -275,6 +335,6 @@ Write-Host "  Engine package:      $EnginePackageDirectory"
 Write-Host "  Engine ZIP:          $EngineZip"
 Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
 Write-Host ""
-Write-Host "Automated app tests and engine tests passed before packaging. The final live model/chat check remains outstanding." -ForegroundColor Yellow
+Write-Host "Engine package smoke test, Workspace backend tests, and real Qwen model generation all passed before installer packaging." -ForegroundColor Green
 
 try { Stop-Transcript | Out-Null } catch { }
