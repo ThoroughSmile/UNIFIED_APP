@@ -1317,6 +1317,25 @@ MCP_DISCOVERY_TOOL_DEFINITION = {
 }
 MCP_TOOL_SSE_HEARTBEAT_SECONDS = 5.0
 
+_NON_TOOL_CHAT_MESSAGES = frozenset({
+    "hello", "hi", "hey", "hello there", "hi there", "hey there",
+    "good morning", "good afternoon", "good evening",
+    "how are you", "how are you doing", "how's it going", "what's up",
+    "thanks", "thank you", "thanks a lot", "thank you very much",
+    "ok", "okay", "got it", "understood", "sounds good", "great", "perfect",
+})
+
+
+def is_non_tool_chat_message(value: str) -> bool:
+    """Skip MCP discovery for unambiguous greetings, thanks, and acknowledgements."""
+    normalized = "".join(
+        character if character.isalnum() or character.isspace() or character == "'"
+        else " "
+        for character in value.casefold()
+    )
+    normalized = " ".join(normalized.split())
+    return normalized in _NON_TOOL_CHAT_MESSAGES
+
 
 async def stream_with_heartbeats(source: Any, *, interval_seconds: float | None = None):
     """Keep every phase of an SSE chat alive, including model prefill and MCP work."""
@@ -1362,14 +1381,6 @@ async def stream_chat_events_with_mcp_tools(
     orchestrator: MCPToolOrchestrator,
 ):
     """Expose relevant approved MCP tools on demand and route bounded tool rounds."""
-    if runtime_adapter.api_mode != "openai_compatible" or not catalog.definitions:
-        async for event in runtime_adapter.stream_chat(
-            body,
-            fallback_payload=fallback_payload,
-        ):
-            yield event
-        return
-
     messages = [dict(message) for message in body.get("messages", [])]
     latest_user_text = next(
         (
@@ -1379,6 +1390,20 @@ async def stream_chat_events_with_mcp_tools(
         ),
         "",
     )
+
+    # A greeting or acknowledgement has no useful MCP action. Avoid adding even
+    # the compact discovery schema to these ordinary chat requests.
+    if (
+        runtime_adapter.api_mode != "openai_compatible"
+        or not catalog.definitions
+        or is_non_tool_chat_message(latest_user_text)
+    ):
+        async for event in runtime_adapter.stream_chat(
+            body,
+            fallback_payload=fallback_payload,
+        ):
+            yield event
+        return
 
     # Make an inexpensive first pass against the latest user request. Only matching
     # approved tools receive full schemas; the discovery function stays available
