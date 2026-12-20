@@ -352,13 +352,8 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     ]
                     if available != ["mcp_discover"]:
                         raise AssertionError("A tool schema was repeated after its tool had already run.")
-                    final_instructions = [
-                        message.get("content", "")
-                        for message in payload["messages"]
-                        if message.get("role") == "system"
-                    ]
-                    if not any("Tool execution is closed for this turn" in value for value in final_instructions):
-                        raise AssertionError("The final request did not clearly disable further tool calls.")
+                    if "tool_choice" not in payload or payload["tool_choice"] != "auto":
+                        raise AssertionError("The discovery tool should remain available for a legitimate next operation.")
                     yield RuntimeEvent("text_delta", {"content": "The README was read."})
                     yield RuntimeEvent("finished", {})
 
