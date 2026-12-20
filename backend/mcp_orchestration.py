@@ -242,18 +242,11 @@ class MCPToolOrchestrator:
         if not isinstance(catalog, MCPToolCatalog) or not isinstance(query, str):
             return []
         normalized_query = query.casefold()
-        # Explicitly negated operations are not task intent. For example,
-        # "Search this file; do not read it" must prefer search rather than read.
+        # Drop the complete negated clause, not just the verb. Otherwise
+        # words like 'file' can still incorrectly score a read tool.
         normalized_query = re.sub(
-            r"\b(?:do\s+not|don't|dont|never|avoid|not)\s+"
-            r"(?:read|reading|open|opening|inspect|inspecting|search|searching|"
-            r"find|finding|edit|editing|write|writing|delete|deleting)\b",
-            " ",
-            normalized_query,
-        )
-        normalized_query = re.sub(
-            r"\bwithout\s+(?:reading|opening|inspecting|searching|finding|"
-            r"editing|writing|deleting)\b",
+            r"\b(?:do\s+not|don't|dont|never|avoid|without|not\s+to)\b"
+            r"[^.!?;,\n]*",
             " ",
             normalized_query,
         )
