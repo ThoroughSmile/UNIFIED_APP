@@ -78,6 +78,8 @@ The current `main` source contains the **Settings → Manage Inference** interfa
 
 The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, packages and verifies the Windows runtime, runs the Workspace backend tests, then builds the Tauri NSIS installer. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
 
+If any step fails, the launcher opens `build-windows-release.log` automatically. The complete log is also kept beside `build-windows-release.bat`, so there is no need to copy console output by hand.
+
 Both deliverables are written to `UNIFIED_APP-main\release-output`:
 
 - `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
