@@ -1625,5 +1625,119 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
         stop.assert_called_once_with()
 
 
+
+class NativeInferenceRuntimeApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client_context = TestClient(app, base_url="http://127.0.0.1:8000")
+        cls.client = cls.client_context.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client_context.__exit__(None, None, None)
+
+    def test_native_package_import_uses_verified_runtime_manager(self):
+        status = {
+            "provider": "Custom Inference Engine",
+            "installed": True,
+            "running": False,
+            "ready": False,
+            "runtime_version": "0.1.0-test",
+        }
+        with patch.object(
+            workspace_module.native_inference_runtime_manager,
+            "install_package",
+            return_value=status,
+        ) as install:
+            response = self.client.post(
+                "/api/runtime/native/install",
+                json={"path": "C:/packages/native-runtime"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["runtime"]["runtime_version"], "0.1.0-test")
+        install.assert_called_once_with("C:/packages/native-runtime")
+
+    def test_native_runtime_can_be_selected_only_when_both_runtimes_are_stopped(self):
+        stopped = {"running": False, "installed": True}
+        selected = {"provider": "native_inference", "runtime": {"installed": True}}
+        with (
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=stopped),
+            patch.object(workspace_module.native_inference_runtime_manager, "status", return_value=stopped),
+            patch.object(
+                workspace_module.native_inference_runtime_manager,
+                "select_provider",
+                return_value=selected,
+            ) as select,
+        ):
+            response = self.client.post(
+                "/api/runtime/provider",
+                json={"provider": "native_inference"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["success"])
+        select.assert_called_once_with("native_inference")
+
+    def test_native_runtime_load_routes_to_the_selected_engine(self):
+        runtime = {
+            "installed": True,
+            "running": False,
+            "ready": False,
+            "active_model": None,
+        }
+        loaded = {
+            "model_id": "qwen35-0.8b-Q4_K_M.gguf",
+            "load_time_seconds": 1.25,
+            "load_config": {"context_length": 4096, "backend": "native-cpu"},
+        }
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "native_inference"),
+            patch.object(workspace_module.native_inference_runtime_manager, "status", return_value=runtime),
+            patch.object(
+                workspace_module.native_inference_runtime_manager,
+                "start_model",
+                return_value=loaded,
+            ) as start,
+        ):
+            response = self.client.post("/api/models/load", json={
+                "model": "qwen35-0.8b-Q4_K_M.gguf",
+                "context_length": 4096,
+                "reasoning_budget": -1,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["result"]["model_id"], "qwen35-0.8b-Q4_K_M.gguf")
+        start.assert_called_once_with(
+            "qwen35-0.8b-Q4_K_M.gguf",
+            context_length=4096,
+            reasoning_budget=-1,
+        )
+
+    def test_native_chat_body_omits_unsupported_generation_controls(self):
+        request = workspace_module.ChatRequest(
+            model="qwen35-0.8b-Q4_K_M.gguf",
+            messages=[workspace_module.ChatMessage(role="user", content="hello")],
+            temperature=0.4,
+            top_p=0.8,
+            top_k=32,
+            min_p=0.2,
+            repeat_penalty=1.1,
+            thinking_mode="off",
+        )
+        capabilities = {
+            "chat_options": ["temperature", "top_p", "top_k", "max_output_tokens", "system_prompt"],
+        }
+        body = workspace_module.build_chat_request_body(
+            request,
+            [{"role": "user", "content": "hello"}],
+            capabilities,
+        )
+        self.assertEqual(body["temperature"], 0.4)
+        self.assertEqual(body["top_p"], 0.8)
+        self.assertEqual(body["top_k"], 32)
+        self.assertIn("max_tokens", body)
+        self.assertNotIn("min_p", body)
+        self.assertNotIn("repeat_penalty", body)
+        self.assertNotIn("chat_template_kwargs", body)
+
+
 if __name__ == "__main__":
     unittest.main()
