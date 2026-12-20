@@ -461,40 +461,86 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Return Workspace-owned llama.cpp state and its GGUF model inventory."""
-    runtime = llama_runtime_manager.status()
-    models = llama_runtime_manager.list_models()
-    connected = bool(runtime.get("ready"))
-    capabilities = RuntimeCapabilities(
-        model_inventory=True,
-        chat_stream=True,
-        model_load=bool(runtime.get("installed")),
-        model_unload=bool(runtime.get("installed")),
-        normalizes_reasoning_events=True,
-        chat_tool_calling=True,
-        chat_options=frozenset({
-            "temperature",
-            "top_p",
-            "top_k",
-            "min_p",
-            "repeat_penalty",
-            "max_output_tokens",
-            "thinking_mode",
-            "system_prompt",
-        }),
-        model_load_options=frozenset({"context_length", "threads", "reasoning_budget"}),
-    )
-    if not runtime.get("installed"):
-        message = "The AI engine needs setup."
-    elif not models:
-        message = "Add a model to get started."
-    elif not connected:
-        message = "Choose a model and load it to start chatting."
+    """Return the selected runtime, both provider states, and shared GGUF inventory."""
+    selected_provider = native_inference_runtime_manager.selected_provider
+    llama_status = llama_runtime_manager.status()
+    native_status = native_inference_runtime_manager.status()
+
+    if selected_provider == "native_inference":
+        runtime = native_status
+        models = llama_runtime_manager.list_models()
+        for model in models:
+            loaded = bool(runtime.get("ready") and model.get("id") == runtime.get("active_model"))
+            model["is_loaded"] = loaded
+            model["max_context_length"] = 4096
+            model["loaded_instances"] = (
+                [{"id": model["id"], "config": dict(runtime.get("load_config") or {})}]
+                if loaded else []
+            )
+        capabilities = RuntimeCapabilities(
+            model_inventory=True,
+            chat_stream=True,
+            model_load=bool(runtime.get("installed")),
+            model_unload=bool(runtime.get("installed")),
+            normalizes_reasoning_events=False,
+            chat_tool_calling=False,
+            chat_options=frozenset({
+                "temperature", "top_p", "top_k", "max_output_tokens", "system_prompt",
+            }),
+            model_load_options=frozenset({"context_length"}),
+        )
+        api_mode = "native_inference" if runtime.get("ready") else "unavailable"
+        if not runtime.get("installed"):
+            message = "Import the native inference package in Manage Inference."
+        elif not models:
+            message = "Add a supported Qwen3.5 0.8B GGUF model to the model library."
+        elif not runtime.get("ready"):
+            message = "Choose a model and select Load to start the native runtime."
+        else:
+            message = None
     else:
-        message = None
+        runtime = llama_status
+        models = llama_runtime_manager.list_models()
+        capabilities = RuntimeCapabilities(
+            model_inventory=True,
+            chat_stream=True,
+            model_load=bool(runtime.get("installed")),
+            model_unload=bool(runtime.get("installed")),
+            normalizes_reasoning_events=True,
+            chat_tool_calling=True,
+            chat_options=frozenset({
+                "temperature", "top_p", "top_k", "min_p", "repeat_penalty",
+                "max_output_tokens", "thinking_mode", "system_prompt",
+            }),
+            model_load_options=frozenset({"context_length", "threads", "reasoning_budget"}),
+        )
+        api_mode = "openai_compatible" if runtime.get("ready") else "unavailable"
+        if not runtime.get("installed"):
+            message = "The AI engine needs setup."
+        elif not models:
+            message = "Add a model to get started."
+        elif not runtime.get("ready"):
+            message = "Choose a model and load it to start chatting."
+        else:
+            message = None
+
     return {
-        "connected": connected,
-        "api_mode": "openai_compatible" if connected else "unavailable",
+        "connected": bool(runtime.get("ready")),
+        "api_mode": api_mode,
+        "runtime_provider": selected_provider,
+        "runtime_providers": {
+            "llama_cpp": {
+                "provider": "llama.cpp",
+                "installed": bool(llama_status.get("installed")),
+                "running": bool(llama_status.get("running")),
+            },
+            "native_inference": {
+                "provider": "Custom Inference Engine",
+                "installed": bool(native_status.get("installed")),
+                "running": bool(native_status.get("running")),
+                "version": native_status.get("runtime_version"),
+            },
+        },
         "supports_model_management": bool(runtime.get("installed")),
         "runtime_capabilities": capabilities.as_dict(),
         "base_url": runtime.get("base_url"),
@@ -504,7 +550,6 @@ async def get_runtime_snapshot() -> dict:
         "runtime": runtime,
         "message": runtime.get("message") or message,
     }
-
 
 def decode_json(value, fallback):
     if not value:
