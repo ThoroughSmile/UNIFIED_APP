@@ -52,6 +52,8 @@ Workspace manages the local inference lifecycle:
 
 The current runtime build is CPU-only. Vulkan/CUDA detection and GPU offload are not included. The installer does not bundle llama.cpp or model weights; Workspace installs the runtime when needed and users import their own GGUF files.
 
+The experimental Custom Inference Engine provider defaults to a 4,096-token context and currently allows up to 32,768. Qwen3.5 GGUF metadata advertises 262,144 tokens, but the custom CPU engine caps the first release lower because its float32 full-attention cache grows with the selected context length. This is a runtime memory policy, not the model's metadata limit.
+
 ## Run from source on Windows
 
 Requirements:
@@ -85,8 +87,8 @@ If any step fails, the launcher opens `build-windows-release.log` automatically.
 Both deliverables are written to `UNIFIED_APP-main\release-output`:
 
 - `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
-- `engine\package-windows-x64-0.1.0-preview.2\` — extracted runtime folder to select in the app's Import runtime package dialog.
-- `engine\inference-runtime-windows-x64-0.1.0-preview.2.zip` — portable archive of the same runtime.
+- `engine\package-windows-x64-0.1.0-preview.3\` — extracted runtime folder to select in the app's Import runtime package dialog.
+- `engine\inference-runtime-windows-x64-0.1.0-preview.3.zip` — portable archive of the same runtime.
 - `HOW-TO-USE.txt` — the exact import and model-loading steps.
 
 This build is CPU-only. Passing automated tests and producing both artifacts do not replace a real Qwen3.5 0.8B model load, generation, performance measurement and Workspace chat smoke test.
