@@ -11,6 +11,8 @@ exit /b 0
 
 :failed
 echo.
-echo Build did not complete. Read the error above.
+echo Build did not complete.
+echo Full diagnostic log: "%~dp0build-windows-release.log"
+if exist "%~dp0build-windows-release.log" start "" notepad.exe "%~dp0build-windows-release.log"
 pause
 exit /b 1
