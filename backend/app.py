@@ -761,6 +761,8 @@ async def desktop_shutdown(
 
 @app.get("/api/runtime/lifecycle")
 async def runtime_lifecycle() -> dict:
+    if native_inference_runtime_manager.selected_provider == "native_inference":
+        return native_inference_runtime_manager.status()
     return llama_runtime_manager.status()
 
 
@@ -770,6 +772,28 @@ async def install_runtime() -> dict:
         return await asyncio.to_thread(llama_runtime_manager.install_runtime)
     except LlamaRuntimeError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/runtime/native/install")
+async def install_native_runtime(request: NativeRuntimeInstallRequest) -> dict:
+    try:
+        status = await asyncio.to_thread(
+            native_inference_runtime_manager.install_package, request.path
+        )
+        return {"success": True, "runtime": status}
+    except NativeInferenceRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.post("/api/runtime/provider")
+async def select_runtime_provider(request: RuntimeProviderRequest) -> dict:
+    if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
+        raise HTTPException(status_code=409, detail="Unload the active model before changing inference runtimes.")
+    try:
+        result = native_inference_runtime_manager.select_provider(request.provider)
+        return {"success": True, **result}
+    except NativeInferenceRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.post("/api/runtime/start")
@@ -783,8 +807,10 @@ async def start_runtime() -> dict:
 @app.post("/api/runtime/stop")
 async def stop_runtime() -> dict:
     try:
+        if native_inference_runtime_manager.selected_provider == "native_inference":
+            return await asyncio.to_thread(native_inference_runtime_manager.stop)
         return await asyncio.to_thread(llama_runtime_manager.stop)
-    except LlamaRuntimeError as error:
+    except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
 
 
@@ -800,6 +826,8 @@ async def list_models() -> dict:
 
 @app.post("/api/models/directory")
 async def set_models_directory(request: ModelDirectoryRequest) -> dict:
+    if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
+        raise HTTPException(status_code=409, detail="Unload the active model before changing the model folder.")
     try:
         result = await asyncio.to_thread(llama_runtime_manager.set_models_directory, request.path)
         return {"success": True, **result}
@@ -839,6 +867,13 @@ async def download_model(request: ModelDownloadRequest) -> dict:
 
 @app.delete("/api/models/{model_id:path}")
 async def delete_model(model_id: str) -> dict:
+    active_runtime = (
+        native_inference_runtime_manager.status()
+        if native_inference_runtime_manager.selected_provider == "native_inference"
+        else llama_runtime_manager.status()
+    )
+    if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
+        raise HTTPException(status_code=409, detail="Unload this model before removing it.")
     try:
         await asyncio.to_thread(llama_runtime_manager.remove_model, model_id)
         return {"success": True, "model_id": model_id}
