@@ -87,11 +87,11 @@ class MCPToolOrchestrator:
 
     @classmethod
     def _function_name(cls, server_id: str, tool_name: str) -> str:
-        digest = hashlib.sha256(f"{server_id}\0{tool_name}".encode("utf-8")).hexdigest()[:12]
-        return (
-            f"mcp_{cls._slug(server_id, 10)}_"
-            f"{cls._slug(tool_name, 24)}_{digest}"
-        )
+        # The alias is internal to a chat turn. Human-readable server/tool names
+        # already exist in the tool description and UI, so repeat only a compact
+        # stable identifier in the model-facing function name.
+        digest = hashlib.sha256(f"{server_id}\0{tool_name}".encode("utf-8")).hexdigest()[:16]
+        return f"mcp_{digest}"
 
     def build_catalog(self) -> MCPToolCatalog:
         """Build an OpenAI function catalog from connected, explicitly approved tools."""
