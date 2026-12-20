@@ -151,6 +151,12 @@ $EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps
 if (-not (Test-Path $EngineBuilder)) {
     throw "The engine build script was not found: $EngineBuilder"
 }
+if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
+    throw "The selected inference engine source is outdated. Replace the NEW_1-main folder with the latest main-branch source ZIP, then run this launcher again."
+}
+if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tests\fake_inference_daemon.py") -SimpleMatch 'sys.stdout.buffer.write(b"READY\r\n")' -Quiet)) {
+    throw "The selected inference engine source is missing the Windows CRLF startup regression test. Replace it with the latest main-branch source ZIP."
+}
 if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx") -Pattern "Manage Inference" -Quiet)) {
     throw "This Workspace source does not include the Manage Inference interface. Use the current main branch source."
 }
