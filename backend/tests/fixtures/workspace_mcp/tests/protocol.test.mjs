@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('real stdio server follows app discovery, initialize and dynamic tools/list protocol', { timeout: 10000 }, async () => {
+test('real stdio server negotiates modern discovery and dynamic tool listing/calls', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'workspace-mcp-protocol-'));
   const workspace = path.join(root, 'workspace');
   const data = path.join(root, 'data');
@@ -50,21 +50,30 @@ test('real stdio server follows app discovery, initialize and dynamic tools/list
 
   try {
     const discovery = await request({
-      jsonrpc: '2.0', id: 1, method: 'server/discover', params: {},
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'server/discover',
+      params: {
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'AI Workspace', version: 'test' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
     });
-    assert.equal(discovery.error?.code, -32601);
+    assert.equal(discovery.result?.resultType, 'complete');
+    assert.deepEqual(discovery.result?.supportedVersions, ['2026-07-28']);
+    assert.deepEqual(discovery.result?.capabilities?.tools, { listChanged: false });
 
-    const initialized = await request({
-      jsonrpc: '2.0', id: 2, method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'AI Workspace', version: 'test' } },
+    const modernMeta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name: 'AI Workspace', version: 'test' },
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    const safeList = await request({
+      jsonrpc: '2.0', id: 2, method: 'tools/list', params: { _meta: modernMeta },
     });
-    assert.equal(initialized.result?.protocolVersion, '2025-03-26');
-
-    child.stdin.write(JSON.stringify({
-      jsonrpc: '2.0', method: 'notifications/initialized',
-    }) + '\n');
-
-    const safeList = await request({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+    assert.equal(safeList.result?.resultType, 'complete');
     assert.deepEqual(
       safeList.result.tools.map(tool => tool.name),
       ['read', 'search', 'web_search'],
@@ -72,16 +81,20 @@ test('real stdio server follows app discovery, initialize and dynamic tools/list
 
     settings.permissionMode = 'operator';
     await writeFile(settingsPath, JSON.stringify(settings));
-    const operatorList = await request({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
+    const operatorList = await request({
+      jsonrpc: '2.0', id: 3, method: 'tools/list', params: { _meta: modernMeta },
+    });
+    assert.equal(operatorList.result?.resultType, 'complete');
     assert.deepEqual(
       operatorList.result.tools.map(tool => tool.name),
       ['read', 'search', 'edit', 'web_search'],
     );
 
     const searchResult = await request({
-      jsonrpc: '2.0', id: 5, method: 'tools/call',
-      params: { name: 'search', arguments: { query: 'protocol marker' } },
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'search', arguments: { query: 'protocol marker' }, _meta: modernMeta },
     });
+    assert.equal(searchResult.result?.resultType, 'complete');
     assert.equal(searchResult.result?.isError, undefined);
     assert.match(searchResult.result.content[0].text, /search-target\.txt:1: protocol marker line/);
   } finally {

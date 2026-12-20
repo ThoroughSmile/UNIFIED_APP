@@ -1,16 +1,15 @@
 This fixture mirrors the production Workspace MCP source and tests for cross-platform app integration CI.
 
 Upstream repository: https://github.com/ThoroughSmile/WorkspaceMCP
-Upstream source checkpoint: 37bc3f04d1e178106202a1a1f694bd8aa6abaaf5
+Upstream source checkpoint: a48d624b56391edb8d189d2f469c682ffe51e8b0
 
-Source file revisions:
-- server.mjs: 461e71e738435f5841b85faa6ad18774645e630b
-- workspace.mjs: 93ca1f01e55b63706b507fea95d9953d29e9788d
-- workspace-core.mjs: 093ffcfbcca184195f2ee0d3e56aaac0bcc88a9b
-
-Test file revisions:
-- tests/protocol.test.mjs: a0bee0ff924f0b9e80791cb46e3e9334800341e7
-- tests/workspace.test.mjs: c82cde7816ed8cd8e41df9a5204e49a472a3e0e3
+File revisions:
+- package.json: 1951afc0940b92e25e752ce39bcc5dde8628eed1
+- server.mjs: ca28a1a23fe895b311a0a965445a831f94cefe4e
+- workspace.mjs: e4ca5b4f7de0ff4232bed046a088d23d7f68f288
+- workspace-core.mjs: c052b099dac08b550808333bff7ed95fdb56de05
+- tests/protocol.test.mjs: 23e10ea0b4cffbe092a7e54cceeba6ca1587c2ce
 - tests/web-search.test.mjs: 7d9cf3382b130a58cc713c70c2423e7d19637a5f
+- tests/workspace.test.mjs: c15cc18c1fabdbe3ab6672b0264b9b1e28d30519
 
-The fixture mirrors the unchanged Workspace search implementation plus its first-party web_search handler and protocol tests. The web_search handler converts timeouts and provider connectivity failures into structured MCP error results; it does not expose raw JavaScript object coercions. The app orchestrator interprets standard MCP isError results as failed tool calls and extracts their text content.
+The fixture is synchronized from the upstream main branch at the checkpoint above. Keep these files in sync when WorkspaceMCP changes so application CI exercises the standalone implementation, not a stale copy.

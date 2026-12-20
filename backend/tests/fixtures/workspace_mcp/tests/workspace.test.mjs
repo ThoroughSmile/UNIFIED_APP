@@ -38,12 +38,44 @@ test('read supports line ranges and focused context excerpts', async t => {
   assert.match(focused.content[0].text, /Focused results/);
   assert.match(focused.content[0].text, /gamma/);
   assert.equal(focused.isError, undefined);
+  const mixed = await handleWorkspaceTool('read', {
+    path: 'sample.txt', query: 'target', start_line: 1, end_line: 1,
+  });
+  assert.equal(mixed.isError, undefined);
+  assert.match(mixed.content[0].text, /beta target/);
 });
 
 test('search returns file path, matching line number and content', async t => {
   await fixture(t);
   const result = await handleWorkspaceTool('search', { query: 'beta target' });
   assert.match(result.content[0].text, /sample\.txt:2: beta target/);
+});
+
+
+test('focused reads and searches include later matches instead of only early comments', async t => {
+  const { workspace } = await fixture(t);
+  const lines = Array.from({ length: 80 }, (_, index) => 'ordinary line ' + (index + 1));
+  const hitLines = [2, 4, 8, 20, 40, 60, 70, 78];
+  for (const lineNumber of hitLines) lines[lineNumber - 1] = 'rebirth implementation marker ' + lineNumber;
+  await writeFile(path.join(workspace, 'long-source.txt'), lines.join('\n'));
+
+  const focused = await handleWorkspaceTool('read', {
+    path: 'long-source.txt', query: 'rebirth', context_lines: 0,
+  });
+  assert.equal(focused.isError, undefined);
+  assert.match(focused.content[0].text, /Matched line 2/);
+  assert.match(focused.content[0].text, /Matched line 4/);
+  assert.match(focused.content[0].text, /Matched line 70/);
+  assert.match(focused.content[0].text, /Matched line 78/);
+  assert.match(focused.content[0].text, /6 of 8 matching lines/);
+  assert.match(focused.content[0].text, /first 2 and last 4 matches/);
+
+  const searched = await handleWorkspaceTool('search', {
+    path: 'long-source.txt', query: 'rebirth', limit: 5,
+  });
+  assert.match(searched.content[0].text, /long-source\.txt:2:/);
+  assert.match(searched.content[0].text, /long-source\.txt:78:/);
+  assert.match(searched.content[0].text, /first 2 and last 3/);
 });
 
 test('restricted paths cannot escape selected folder', async t => {

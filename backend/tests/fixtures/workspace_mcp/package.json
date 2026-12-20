@@ -1,7 +1,13 @@
 {
-  "name": "ai-workspace-workspace-mcp-ci-fixture",
+  "name": "ai-workspace-workspace-mcp",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
+  "main": "server.mjs",
+  "description": "AI Workspace Workspace MCP. File read, search and edit tools.",
+  "aiWorkspace": {
+    "integration": "workspace"
+  },
   "scripts": {
     "test": "node --test"
   },

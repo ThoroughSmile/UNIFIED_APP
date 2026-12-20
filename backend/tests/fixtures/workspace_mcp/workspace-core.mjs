@@ -23,6 +23,15 @@ const MAX_INDEXED_LINES = 2_000_000;
 const MAX_CACHED_LINE_ENTRIES = 5_000_000;
 const INDEX_CHUNK_BYTES = 256 * 1024;
 
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  const error = new Error(typeof signal.reason === 'string' && signal.reason.trim()
+    ? signal.reason.trim() : 'The file read was cancelled.');
+  error.name = 'AbortError';
+  throw error;
+}
+
 const lineIndexCache = new Map();
 let cachedLineEntries = 0;
 
@@ -69,7 +78,7 @@ function cacheLineIndex(filePath, key, index) {
   cachedLineEntries += index.offsets.length;
 }
 
-async function buildLineIndex(filePath, expectedInfo) {
+async function buildLineIndex(filePath, expectedInfo, signal) {
   const handle = await open(filePath, 'r');
   try {
     const offsets = [0];
@@ -77,6 +86,7 @@ async function buildLineIndex(filePath, expectedInfo) {
     let position = 0;
     let lastByte = -1;
     while (position < expectedInfo.size) {
+      throwIfAborted(signal);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
       if (!bytesRead) break;
       for (let i = 0; i < bytesRead; i += 1) {
@@ -88,6 +98,7 @@ async function buildLineIndex(filePath, expectedInfo) {
       lastByte = buffer[bytesRead - 1];
       position += bytesRead;
     }
+    throwIfAborted(signal);
     const after = await handle.stat();
     if (signature(after) !== signature(expectedInfo)) return null;
     if (expectedInfo.size === 0) offsets.length = 0;
@@ -98,7 +109,8 @@ async function buildLineIndex(filePath, expectedInfo) {
   }
 }
 
-async function getLineIndex(filePath, info) {
+async function getLineIndex(filePath, info, signal) {
+  throwIfAborted(signal);
   const key = signature(info);
   const cached = lineIndexCache.get(filePath);
   if (cached?.key === key) {
@@ -112,7 +124,7 @@ async function getLineIndex(filePath, info) {
   // large file. Stream the requested range instead; the default read limit is
   // only 100 lines / 8,000 characters.
   if (info.size > MAX_INDEXED_FILE_BYTES) return null;
-  const index = await buildLineIndex(filePath, info);
+  const index = await buildLineIndex(filePath, info, signal);
   if (index) cacheLineIndex(filePath, key, index);
   return index;
 }
@@ -169,8 +181,12 @@ function formatCompleteLines(raw, firstLine, maxReadChars, byteTruncated) {
   };
 }
 
-async function readLineRangeSequential(filePath, firstLine, lastLine, maxReadChars) {
-  const input = createReadStream(filePath, { encoding: 'utf8' });
+async function readLineRangeSequential(filePath, firstLine, lastLine, maxReadChars, signal) {
+  throwIfAborted(signal);
+  const input = createReadStream(filePath, {
+    encoding: 'utf8',
+    ...(signal ? { signal } : {}),
+  });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const selected = [];
   let lineNumber = 0;
@@ -182,6 +198,7 @@ async function readLineRangeSequential(filePath, firstLine, lastLine, maxReadCha
   let truncated = false;
   try {
     for await (const line of lines) {
+      throwIfAborted(signal);
       lineNumber += 1;
       totalLines = lineNumber;
       if (lineNumber < firstLine) continue;
@@ -210,6 +227,7 @@ async function readLineRangeSequential(filePath, firstLine, lastLine, maxReadCha
     lines.close();
     input.destroy();
   }
+  throwIfAborted(signal);
   const lineCountKnown = totalLines !== null;
   if (nextLine === null && selected.length) nextLine = firstLine + selected.length;
   return {
@@ -230,14 +248,18 @@ async function readLineRangeSequential(filePath, firstLine, lastLine, maxReadCha
 export async function readFileRange(filePath, firstLine, requestedEndLine, limits = {}) {
   const maxReadLines = limits.maxReadLines ?? DEFAULT_MAX_READ_LINES;
   const maxReadChars = limits.maxReadChars ?? DEFAULT_MAX_READ_CHARS;
+  const signal = limits.signal;
+  throwIfAborted(signal);
   if (!Number.isInteger(firstLine) || firstLine < 1) throw new Error('start_line must be a positive whole number.');
   if (!Number.isInteger(requestedEndLine) || requestedEndLine < firstLine) throw new Error('end_line must be greater than or equal to start_line.');
   const cappedEnd = Math.min(requestedEndLine, firstLine + maxReadLines - 1);
   const info = await stat(filePath);
-  const index = await getLineIndex(filePath, info);
+  throwIfAborted(signal);
+  const index = await getLineIndex(filePath, info, signal);
+  throwIfAborted(signal);
 
   if (!index) {
-    const sequential = await readLineRangeSequential(filePath, firstLine, cappedEnd, maxReadChars);
+    const sequential = await readLineRangeSequential(filePath, firstLine, cappedEnd, maxReadChars, signal);
     return {
       ...sequential,
       requestedEndLine,
@@ -263,6 +285,7 @@ export async function readFileRange(filePath, firstLine, requestedEndLine, limit
   // UTF-8 can use up to four bytes per Unicode code point. Extra room accounts
   // for the line-number prefixes while keeping the read bounded.
   const maxBytes = Math.min(byteLength, maxReadChars * 4 + maxReadLines * 16 + 4);
+  throwIfAborted(signal);
   const handle = await open(filePath, 'r');
   let raw;
   try {
@@ -274,6 +297,7 @@ export async function readFileRange(filePath, firstLine, requestedEndLine, limit
     const buffer = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await handle.read(buffer, 0, maxBytes, startByte);
     raw = buffer.subarray(0, bytesRead).toString('utf8');
+    throwIfAborted(signal);
     const after = await handle.stat();
     if (signature(after) !== index.key) {
       removeCachedIndex(filePath);
@@ -283,6 +307,7 @@ export async function readFileRange(filePath, firstLine, requestedEndLine, limit
     await handle.close();
   }
 
+  throwIfAborted(signal);
   const byteTruncated = maxBytes < byteLength;
   const formatted = formatCompleteLines(raw, firstLine, maxReadChars, byteTruncated);
   const endLine = formatted.selected.length ? firstLine + formatted.selected.length - 1 : firstLine - 1;
