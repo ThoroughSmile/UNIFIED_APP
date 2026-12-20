@@ -174,7 +174,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
             "server_id": "project-server",
             "tool": "read_file",
             "result": {
-                "content": [{"type": "text", "text": "Line 1\\nLine 2"}],
+                "content": [{"type": "text", "text": "Line 1\nLine 2"}],
             },
         }
 
@@ -210,6 +210,47 @@ class MCPToolOrchestratorTests(unittest.TestCase):
         self.assertEqual(
             json.loads(self.orchestrator.result_for_model(content)),
             content,
+        )
+
+    def test_greeting_bypasses_mcp_tool_advertising(self):
+        import asyncio
+        from runtime_adapters import RuntimeEvent
+
+        catalog = self.orchestrator.build_catalog()
+
+        class GreetingAdapter:
+            api_mode = "openai_compatible"
+
+            def __init__(self):
+                self.requests = []
+
+            async def stream_chat(self, payload, *, fallback_payload=None):
+                self.requests.append(dict(payload))
+                yield RuntimeEvent("text_delta", {"content": "Hello!"})
+                yield RuntimeEvent("finished", {})
+
+        adapter = GreetingAdapter()
+
+        async def collect():
+            return [
+                event.kind
+                async for event in __import__("app").stream_chat_events_with_mcp_tools(
+                    adapter,
+                    {"messages": [{"role": "user", "content": "Hello!!!"}]},
+                    None,
+                    catalog,
+                    self.orchestrator,
+                )
+            ]
+
+        events = asyncio.run(collect())
+        self.assertEqual(events, ["text_delta", "finished"])
+        self.assertEqual(len(adapter.requests), 1)
+        self.assertNotIn("tools", adapter.requests[0])
+        self.assertNotIn("tool_choice", adapter.requests[0])
+        self.assertEqual(
+            adapter.requests[0]["messages"],
+            [{"role": "user", "content": "Hello!!!"}],
         )
 
     def test_terminal_finished_event_is_forwarded_when_no_tool_call_is_requested(self):
@@ -311,7 +352,7 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                 event.kind
                 async for event in stream_chat_events_with_mcp_tools(
                     adapter,
-                    {"messages": [{"role": "user", "content": "hello"}]},
+                    {"messages": [{"role": "user", "content": "What is in bot.py.txt?"}]},
                     None,
                     catalog,
                     self.orchestrator,
