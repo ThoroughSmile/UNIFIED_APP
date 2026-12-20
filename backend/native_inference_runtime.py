@@ -24,6 +24,9 @@ import httpx
 import psutil
 
 
+MAX_NATIVE_CONTEXT_TOKENS = 32_768
+
+
 class NativeInferenceRuntimeError(RuntimeError):
     """A native inference package or managed process operation failed."""
 
@@ -172,7 +175,7 @@ class NativeInferenceRuntimeManager:
             return None
         if document.get("platform") != _platform_id() or document.get("backend") != "cpu":
             return None
-        if document.get("model") != "qwen3.5-0.8b" or document.get("max_context") != 4096:
+        if document.get("model") != "qwen3.5-0.8b" or document.get("max_context") != MAX_NATIVE_CONTEXT_TOKENS:
             return None
         files = document.get("files")
         if not isinstance(files, dict):
@@ -250,7 +253,7 @@ class NativeInferenceRuntimeManager:
         version = manifest.get("version")
         if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", version):
             raise NativeInferenceRuntimeError("The runtime package version is invalid.")
-        if manifest.get("backend") != "cpu" or manifest.get("model") != "qwen3.5-0.8b" or manifest.get("max_context") != 4096:
+        if manifest.get("backend") != "cpu" or manifest.get("model") != "qwen3.5-0.8b" or manifest.get("max_context") != MAX_NATIVE_CONTEXT_TOKENS:
             raise NativeInferenceRuntimeError("The runtime package is not compatible with the supported first-release profile.")
         files = manifest.get("files")
         extension = ".exe" if os.name == "nt" else ""
@@ -448,8 +451,8 @@ class NativeInferenceRuntimeManager:
 
     def start_model(self, model_id: str, *, context_length: int = 4096, reasoning_budget: int = -1) -> dict[str, Any]:
         with self._lock:
-            if context_length < 256 or context_length > 4096:
-                raise NativeInferenceRuntimeError("The native inference runtime supports context lengths from 256 to 4096 tokens.")
+            if context_length < 256 or context_length > MAX_NATIVE_CONTEXT_TOKENS:
+                raise NativeInferenceRuntimeError(f"The native inference runtime supports context lengths from 256 to {MAX_NATIVE_CONTEXT_TOKENS:,} tokens.")
             if reasoning_budget not in {-1, 0}:
                 raise NativeInferenceRuntimeError("Reasoning-token budgets are not supported by this first native runtime.")
             server_binary, daemon_binary = self._binaries()
@@ -640,7 +643,7 @@ class NativeInferenceRuntimeManager:
                     shutil.disk_usage(self.model_store.models_directory).free
                     if self.model_store.models_directory.exists() else None
                 ),
-                "max_context_length": 4096,
+                "max_context_length": MAX_NATIVE_CONTEXT_TOKENS,
                 "message": self._last_error,
                 "install_directory": str(root) if root is not None else None,
             }
