@@ -1,6 +1,7 @@
 """Tests for model-facing MCP tool catalog and routing."""
 from __future__ import annotations
 
+import json
 import unittest
 from types import SimpleNamespace
 
@@ -168,6 +169,49 @@ class MCPToolOrchestratorTests(unittest.TestCase):
 
         self.assertEqual(self.registry.calls, [])
 
+    def test_model_result_unwraps_routing_metadata_and_flattens_plain_text(self):
+        result = {
+            "server_id": "project-server",
+            "tool": "read_file",
+            "result": {
+                "content": [{"type": "text", "text": "Line 1\\nLine 2"}],
+            },
+        }
+
+        self.assertEqual(
+            self.orchestrator.result_for_model(result),
+            "Line 1\\nLine 2",
+        )
+
+    def test_model_result_preserves_structured_content(self):
+        structured = {
+            "content": [{"type": "text", "text": "Summary"}],
+            "structuredContent": {"count": 2, "items": ["a", "b"]},
+        }
+        result = {
+            "server_id": "project-server",
+            "tool": "read_file",
+            "result": structured,
+        }
+
+        self.assertEqual(
+            json.loads(self.orchestrator.result_for_model(result)),
+            structured,
+        )
+
+    def test_model_result_preserves_multiple_content_blocks(self):
+        content = {
+            "content": [
+                {"type": "text", "text": "First block"},
+                {"type": "text", "text": "Second block"},
+            ],
+        }
+
+        self.assertEqual(
+            json.loads(self.orchestrator.result_for_model(content)),
+            content,
+        )
+
     def test_terminal_finished_event_is_forwarded_when_no_tool_call_is_requested(self):
         class FinishedAdapter:
             api_mode = "openai_compatible"
@@ -248,8 +292,14 @@ class MCPToolOrchestratorTests(unittest.TestCase):
                     })
                     yield RuntimeEvent("finished", {})
                 else:
-                    if "read_file" not in payload["messages"][-1]["content"]:
-                        raise AssertionError("The MCP result was not returned to the model.")
+                    if payload["messages"][-1]["content"] != "Matching tool schemas are now available.":
+                        raise AssertionError("Discovery returned redundant tool descriptions.")
+                    available = [
+                        item["function"]["name"]
+                        for item in payload["tools"]
+                    ]
+                    if len(available) != 2 or "workspace_discover_mcp_tools" not in available:
+                        raise AssertionError("The compact discovery reply was not accompanied by the full matching schema.")
                     yield RuntimeEvent("text_delta", {"content": "The README was read."})
                     yield RuntimeEvent("finished", {})
 
