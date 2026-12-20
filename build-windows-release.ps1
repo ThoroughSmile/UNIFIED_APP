@@ -1,0 +1,215 @@
+[CmdletBinding()]
+param(
+    [string]$EngineRepositoryPath = "",
+    [string]$OutputDirectory = "",
+    [string]$EngineVersion = "0.1.0-preview.2",
+    [ValidateRange(1, 64)]
+    [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
+)
+
+$ErrorActionPreference = "Stop"
+$AppRoot = $PSScriptRoot
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$Executable,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+    )
+    Write-Host ""
+    Write-Host ("> " + $Executable + " " + ($Arguments -join " ")) -ForegroundColor Cyan
+    Push-Location $WorkingDirectory
+    try {
+        & $Executable @Arguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Executable failed with exit code $LASTEXITCODE."
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+function Initialize-VisualStudioEnvironment {
+    if ((Get-Command cl -ErrorAction SilentlyContinue) -and (Get-Command link -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+    $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) {
+        throw "Visual Studio Build Tools were not found. Install Visual Studio 2022 or newer with the Desktop development with C++ workload."
+    }
+    $installation = (& $vswhere -latest -products "*" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($installation)) {
+        throw "The Visual Studio C++ x64 build tools are missing. Install the Desktop development with C++ workload."
+    }
+    $developerCommand = Join-Path $installation "Common7\Tools\VsDevCmd.bat"
+    if (-not (Test-Path $developerCommand)) {
+        throw "Visual Studio developer environment setup was not found at $developerCommand."
+    }
+    $commandLine = '"' + $developerCommand + '" -arch=x64 -host_arch=x64 >nul && set'
+    $environmentLines = & $env:ComSpec /d /s /c $commandLine
+    if ($LASTEXITCODE -ne 0) {
+        throw "Visual Studio could not initialize its x64 compiler environment."
+    }
+    foreach ($line in $environmentLines) {
+        $separator = $line.IndexOf("=")
+        if ($separator -gt 0 -and -not $line.StartsWith("=")) {
+            $name = $line.Substring(0, $separator)
+            $value = $line.Substring($separator + 1)
+            [Environment]::SetEnvironmentVariable($name, $value, "Process")
+        }
+    }
+    if (-not (Get-Command cl -ErrorAction SilentlyContinue) -or -not (Get-Command link -ErrorAction SilentlyContinue)) {
+        throw "Visual Studio did not expose cl.exe and link.exe after initialization."
+    }
+}
+
+function Select-EngineRepository {
+    $parent = Split-Path -Parent $AppRoot
+    foreach ($candidate in @(
+        (Join-Path $parent "NEW_1-main"),
+        (Join-Path $parent "NEW_1"),
+        (Join-Path $parent "NEW_1-tested-source\NEW_1-main")
+    )) {
+        if (Test-Path (Join-Path $candidate "tools\build_windows_runtime.ps1")) {
+            return (Resolve-Path $candidate).Path
+        }
+    }
+
+    Add-Type -AssemblyName System.Windows.Forms
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = "Select the extracted NEW_1 inference engine source folder."
+    $dialog.ShowNewFolderButton = $false
+    if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
+        throw "No inference engine source folder was selected."
+    }
+    $selected = (Resolve-Path $dialog.SelectedPath).Path
+    if (-not (Test-Path (Join-Path $selected "tools\build_windows_runtime.ps1"))) {
+        throw "The selected folder is not the updated NEW_1 source folder. Its tools\build_windows_runtime.ps1 file is missing."
+    }
+    return $selected
+}
+
+if ($env:OS -ne "Windows_NT" -or -not [Environment]::Is64BitOperatingSystem) {
+    throw "This build launcher must run on 64-bit Windows."
+}
+Initialize-VisualStudioEnvironment
+
+$pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+$nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+$npmCommand = Get-Command npm -ErrorAction SilentlyContinue
+$rustcCommand = Get-Command rustc -ErrorAction SilentlyContinue
+$cargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $pythonCommand) { throw "Python 3.11+ was not found on PATH." }
+if (-not $nodeCommand -or -not $npmCommand) { throw "Node.js 22.12+ and npm were not found on PATH." }
+if (-not $rustcCommand -or -not $cargoCommand) { throw "Rust 1.94+ (rustc and cargo) was not found. Install it using rustup." }
+
+& python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.11 or newer is required." }
+
+$nodeVersionText = (& node --version).Trim().TrimStart("v")
+if ([version]$nodeVersionText -lt [version]"22.12.0") {
+    throw "Node.js 22.12 or newer is required; found $nodeVersionText."
+}
+$rustVersionText = (& rustc --version | Select-Object -First 1)
+if ($rustVersionText -notmatch 'rustc ([0-9]+\.[0-9]+\.[0-9]+)') {
+    throw "Could not determine the installed Rust version."
+}
+if ([version]$Matches[1] -lt [version]"1.94.0") {
+    throw "Rust 1.94 or newer is required; found $($Matches[1])."
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = Join-Path $AppRoot "release-output"
+}
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
+if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
+    $EngineRepositoryPath = Select-EngineRepository
+}
+else {
+    $EngineRepositoryPath = (Resolve-Path $EngineRepositoryPath).Path
+}
+$EngineBuilder = Join-Path $EngineRepositoryPath "tools\build_windows_runtime.ps1"
+if (-not (Test-Path $EngineBuilder)) {
+    throw "The engine build script was not found: $EngineBuilder"
+}
+if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx") -Pattern "Manage Inference" -Quiet)) {
+    throw "This Workspace source does not include the Manage Inference interface. Use the current main branch source."
+}
+
+Write-Host ""
+Write-Host "Step 1/4: Build and test the native inference engine." -ForegroundColor Yellow
+$EngineOutput = Join-Path $OutputDirectory "engine"
+& $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
+
+Write-Host ""
+Write-Host "Step 2/4: Prepare Workspace Python environment." -ForegroundColor Yellow
+$BackendDirectory = Join-Path $AppRoot "backend"
+$VenvDirectory = Join-Path $BackendDirectory ".venv"
+$VenvPython = Join-Path $VenvDirectory "Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    Invoke-Checked "python" @("-m", "venv", $VenvDirectory) $AppRoot
+}
+Invoke-Checked $VenvPython @("-m", "pip", "install", "-r", (Join-Path $BackendDirectory "requirements-build.txt")) $AppRoot
+
+Write-Host ""
+Write-Host "Step 3/4: Run Workspace backend tests and prepare frontend dependencies." -ForegroundColor Yellow
+Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
+$FrontendDirectory = Join-Path $AppRoot "frontend"
+Invoke-Checked "npm" @("install", "--no-audit", "--no-fund") $FrontendDirectory
+
+Write-Host ""
+Write-Host "Step 4/4: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
+Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
+
+$NsisDirectory = Join-Path $AppRoot "frontend\src-tauri\target\release\bundle\nsis"
+$Installer = Get-ChildItem -LiteralPath $NsisDirectory -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $Installer) {
+    throw "Tauri finished without producing an NSIS installer in $NsisDirectory."
+}
+if ($Installer.Length -lt 1MB) {
+    throw "The generated installer is unexpectedly small ($($Installer.Length) bytes)."
+}
+$InstallerOutput = Join-Path $OutputDirectory "Local-AI-Workspace-Setup.exe"
+Copy-Item -LiteralPath $Installer.FullName -Destination $InstallerOutput -Force
+
+$EngineZip = Get-ChildItem -LiteralPath $EngineOutput -Filter "inference-runtime-windows-x64-$EngineVersion.zip" -File |
+    Select-Object -First 1
+$EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
+if (-not $EngineZip -or -not (Test-Path (Join-Path $EnginePackageDirectory "runtime-manifest.json"))) {
+    throw "The verified engine runtime package was not found under $EngineOutput."
+}
+
+$Instructions = @"
+AI Workspace + Custom Inference Engine build
+
+1. Install Local-AI-Workspace-Setup.exe.
+2. Open AI Workspace and go to Settings.
+3. Open Manage Inference.
+4. Select Import runtime package.
+5. Choose this extracted folder:
+   $EnginePackageDirectory
+6. Select Use Custom Inference Engine.
+7. Import a supported Qwen3.5 0.8B GGUF model under Settings > Models.
+8. Load the model and open Chat.
+
+Runtime ZIP:
+$($EngineZip.FullName)
+
+The current engine package is CPU-only. Real-model correctness, performance and end-to-end UI testing still need to be completed with a Qwen3.5 0.8B model on the target PC.
+"@
+Set-Content -LiteralPath (Join-Path $OutputDirectory "HOW-TO-USE.txt") -Value $Instructions -Encoding UTF8
+
+Write-Host ""
+Write-Host "Both Windows deliverables have been built:" -ForegroundColor Green
+Write-Host "  Workspace installer: $InstallerOutput"
+Write-Host "  Engine package:      $EnginePackageDirectory"
+Write-Host "  Engine ZIP:          $($EngineZip.FullName)"
+Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
+Write-Host ""
+Write-Host "Automated app tests and engine tests passed before packaging. The final live model/chat check remains outstanding." -ForegroundColor Yellow
