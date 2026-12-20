@@ -383,6 +383,9 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
+  const [manageInferenceOpen, setManageInferenceOpen] = useState(false);
+  const [nativeRuntimeBusy, setNativeRuntimeBusy] = useState(false);
+  const [providerBusy, setProviderBusy] = useState(false);
   const [modelImportBusy, setModelImportBusy] = useState(false);
   const [modelSettingsById, setModelSettingsById] = useState(readSavedModelSettings);
   const [statusMessage, setStatusMessage] = useState("");
@@ -992,6 +995,52 @@ export default function App() {
     }
   }
 
+  async function importNativeRuntimePackage() {
+    if (nativeRuntimeBusy || connection.runtime?.running) return;
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Select extracted Custom Inference Engine package",
+      });
+      if (typeof selected !== "string" || !selected) return;
+      setNativeRuntimeBusy(true);
+      setStatusMessage("Verifying and installing the native inference package…");
+      const result = await apiJson("/api/runtime/native/install", {
+        method: "POST",
+        body: JSON.stringify({ path: selected }),
+      });
+      await refreshConnection();
+      setStatusMessage(
+        "Custom Inference Engine " + (result.runtime?.runtime_version || "") +
+        " installed. Select it below to make it active.",
+      );
+    } catch (error) {
+      setStatusMessage("Could not install the native inference package: " + error.message);
+    } finally {
+      setNativeRuntimeBusy(false);
+    }
+  }
+
+  async function selectInferenceProvider(provider) {
+    if (providerBusy || connection.runtime?.running) return;
+    setProviderBusy(true);
+    try {
+      await apiJson("/api/runtime/provider", {
+        method: "POST",
+        body: JSON.stringify({ provider }),
+      });
+      await refreshConnection();
+      setStatusMessage(provider === "native_inference"
+        ? "Custom Inference Engine selected. Choose a supported Qwen3.5 0.8B GGUF and load it."
+        : "llama.cpp selected.");
+    } catch (error) {
+      setStatusMessage("Could not change inference runtime: " + error.message);
+    } finally {
+      setProviderBusy(false);
+    }
+  }
+
   async function chooseModelDirectory() {
     if (isLoaded || modelBusy || modelImportBusy) {
       setStatusMessage("Unload the active model before changing the model folder.");
@@ -1080,8 +1129,12 @@ export default function App() {
       method: "POST",
       body: JSON.stringify({
         model: modelId,
-        context_length: settings.contextLength ? Number(settings.contextLength) : undefined,
-        reasoning_budget: Number(settings.reasoningBudget ?? -1),
+        context_length: settings.contextLength
+          ? Math.min(Number(settings.contextLength), connection.runtime?.max_context_length || Number(settings.contextLength))
+          : undefined,
+        reasoning_budget: connection.runtime_provider === "native_inference"
+          ? -1
+          : Number(settings.reasoningBudget ?? -1),
       }),
     });
   }
@@ -1661,17 +1714,71 @@ export default function App() {
                 </span>
               </div>
               <div className="settings-actions">
-                {!connection.runtime?.installed && (
+                {connection.runtime_provider !== "native_inference" && !connection.runtime_providers?.llama_cpp?.installed && (
                   <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
-                    {runtimeBusy ? "Setting up…" : "Set up engine"}
+                    {runtimeBusy ? "Setting up…" : "Set up llama.cpp"}
                   </button>
                 )}
-                <button className="button secondary" type="button" onClick={refreshConnection} disabled={runtimeBusy || modelBusy}>
+                <button className="button secondary" type="button" onClick={() => setManageInferenceOpen((current) => !current)}
+                  disabled={runtimeBusy || nativeRuntimeBusy || providerBusy}>
+                  {manageInferenceOpen ? "Close Manage Inference" : "Manage Inference"}
+                </button>
+                <button className="button secondary" type="button" onClick={refreshConnection}
+                  disabled={runtimeBusy || modelBusy || nativeRuntimeBusy || providerBusy}>
                   Check again
                 </button>
               </div>
-              {runtimeBusy && <p className="inline-hint">Setting up the engine. Keep Workspace open.</p>}
+              {runtimeBusy && <p className="inline-hint">Setting up llama.cpp. Keep Workspace open.</p>}
             </section>
+
+            {manageInferenceOpen && (
+              <section className="panel settings-section">
+                <div className="section-heading">
+                  <div>
+                    <h2>Manage Inference</h2>
+                    <p>Choose which engine Workspace uses. Only one runtime can be active at a time.</p>
+                  </div>
+                  <span className="engine-state ready">
+                    {connection.runtime_provider === "native_inference" ? "Native selected" : "llama.cpp selected"}
+                  </span>
+                </div>
+                <div className="settings-actions">
+                  <button
+                    className={connection.runtime_provider === "llama_cpp" ? "button primary" : "button secondary"}
+                    type="button"
+                    onClick={() => selectInferenceProvider("llama_cpp")}
+                    disabled={providerBusy || connection.runtime?.running}
+                  >
+                    {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Use llama.cpp"}
+                  </button>
+                  <button
+                    className={connection.runtime_provider === "native_inference" ? "button primary" : "button secondary"}
+                    type="button"
+                    onClick={() => selectInferenceProvider("native_inference")}
+                    disabled={!connection.runtime_providers?.native_inference?.installed || providerBusy || connection.runtime?.running}
+                  >
+                    {providerBusy && connection.runtime_provider === "native_inference" ? "Switching…" : "Use Custom Inference Engine"}
+                  </button>
+                </div>
+                <div className="model-storage-location">
+                  <div>
+                    <strong>Custom Inference Engine</strong>
+                    <span>{connection.runtime_providers?.native_inference?.installed
+                      ? "Installed version " + (connection.runtime_providers.native_inference.version || "unknown")
+                      : "Not installed"}</span>
+                    <small>CPU-only Qwen3.5 0.8B GGUF runtime. Import an extracted package folder containing runtime-manifest.json.</small>
+                  </div>
+                  <button className="button secondary" type="button" onClick={importNativeRuntimePackage}
+                    disabled={nativeRuntimeBusy || connection.runtime?.running}>
+                    {nativeRuntimeBusy ? "Verifying package…" : "Import runtime package"}
+                  </button>
+                </div>
+                {connection.runtime?.running && (
+                  <p className="inline-hint">Unload the active model before switching providers or importing an updated package.</p>
+                )}
+                {statusMessage && <p className="status-message">{statusMessage}</p>}
+              </section>
+            )}
 
             <section className="panel settings-section">
               <div className="section-heading">
@@ -1782,29 +1889,31 @@ export default function App() {
                         disabled={isLoaded || modelBusy}
                       />
                     </label>
-                    <label className="reasoning-budget-control">
-                      <span>
+                    {connection.runtime_provider !== "native_inference" && (
+                      <label className="reasoning-budget-control">
+                        <span>
+                          <input
+                            type="checkbox"
+                            checked={Number(currentModelSettings.reasoningBudget) >= 0}
+                            onChange={(event) => updateModelSettings({
+                              reasoningBudget: event.target.checked ? "256" : "-1",
+                            })}
+                            disabled={isLoaded || modelBusy}
+                          />
+                          Reasoning token limit
+                          <button className="info-button" type="button" aria-label="About reasoning token limit"
+                            title="0 = none; unchecked = unlimited." tabIndex={0}>?</button>
+                        </span>
                         <input
-                          type="checkbox"
-                          checked={Number(currentModelSettings.reasoningBudget) >= 0}
-                          onChange={(event) => updateModelSettings({
-                            reasoningBudget: event.target.checked ? "256" : "-1",
-                          })}
-                          disabled={isLoaded || modelBusy}
+                          type="number"
+                          min="0"
+                          max="32768"
+                          value={Number(currentModelSettings.reasoningBudget) >= 0 ? currentModelSettings.reasoningBudget : "256"}
+                          onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
+                          disabled={isLoaded || modelBusy || Number(currentModelSettings.reasoningBudget) < 0}
                         />
-                        Reasoning token limit
-                        <button className="info-button" type="button" aria-label="About reasoning token limit"
-                          title="0 = none; unchecked = unlimited." tabIndex={0}>?</button>
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        max="32768"
-                        value={Number(currentModelSettings.reasoningBudget) >= 0 ? currentModelSettings.reasoningBudget : "256"}
-                        onChange={(event) => updateModelSettings({ reasoningBudget: event.target.value })}
-                        disabled={isLoaded || modelBusy || Number(currentModelSettings.reasoningBudget) < 0}
-                      />
-                    </label>
+                      </label>
+                    )}
                     <label>
                       Maximum response tokens
                       <input
@@ -1815,17 +1924,19 @@ export default function App() {
                         onChange={(event) => updateModelSettings({ maxOutputTokens: event.target.value })}
                       />
                     </label>
-                    <label>
-                      Thinking
-                      <select
-                        value={currentModelSettings.thinkingMode}
-                        onChange={(event) => updateModelSettings({ thinkingMode: event.target.value })}
-                      >
-                        <option value="auto">Model default</option>
-                        <option value="on">On</option>
-                        <option value="off">Off</option>
-                      </select>
-                    </label>
+                    {connection.runtime_provider !== "native_inference" && (
+                      <label>
+                        Thinking
+                        <select
+                          value={currentModelSettings.thinkingMode}
+                          onChange={(event) => updateModelSettings({ thinkingMode: event.target.value })}
+                        >
+                          <option value="auto">Model default</option>
+                          <option value="on">On</option>
+                          <option value="off">Off</option>
+                        </select>
+                      </label>
+                    )}
                     <label>
                       Temperature
                       <input type="number" min="0" max="2" step="0.05" value={currentModelSettings.temperature}
@@ -1841,16 +1952,20 @@ export default function App() {
                       <input type="number" min="0" max="1000" step="1" value={currentModelSettings.topK}
                         onChange={(event) => updateModelSettings({ topK: event.target.value })} />
                     </label>
-                    <label>
-                      Min P
-                      <input type="number" min="0" max="1" step="0.01" value={currentModelSettings.minP}
-                        onChange={(event) => updateModelSettings({ minP: event.target.value })} />
-                    </label>
-                    <label>
-                      Repeat penalty
-                      <input type="number" min="0.5" max="2" step="0.05" value={currentModelSettings.repeatPenalty}
-                        onChange={(event) => updateModelSettings({ repeatPenalty: event.target.value })} />
-                    </label>
+                    {connection.runtime_provider !== "native_inference" && (
+                      <>
+                        <label>
+                          Min P
+                          <input type="number" min="0" max="1" step="0.01" value={currentModelSettings.minP}
+                            onChange={(event) => updateModelSettings({ minP: event.target.value })} />
+                        </label>
+                        <label>
+                          Repeat penalty
+                          <input type="number" min="0.5" max="2" step="0.05" value={currentModelSettings.repeatPenalty}
+                            onChange={(event) => updateModelSettings({ repeatPenalty: event.target.value })} />
+                        </label>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
