@@ -87,8 +87,8 @@ If any step fails, the launcher opens `build-windows-release.log` automatically.
 Both deliverables are written to `UNIFIED_APP-main\release-output`:
 
 - `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
-- `engine\package-windows-x64-0.1.0-preview.4\` — extracted runtime folder to select in the app's Import runtime package dialog.
-- `engine\inference-runtime-windows-x64-0.1.0-preview.4.zip` — portable archive of the same runtime.
+- `engine\package-windows-x64-0.1.0-preview.5\` — extracted runtime folder to select in the app's Import runtime package dialog.
+- `engine\inference-runtime-windows-x64-0.1.0-preview.5.zip` — portable archive of the same runtime.
 - `HOW-TO-USE.txt` — the exact import and model-loading steps.
 
 This build is CPU-only. A successful build now proves the selected GGUF loaded and generated text through the packaged engine before installer creation. After installation, the remaining check is that the Workspace UI imports the generated package, selects the custom provider, and chats with the already-validated model.
