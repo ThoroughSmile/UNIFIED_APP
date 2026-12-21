@@ -1,0 +1,96 @@
+name: Temporary Windows Release Acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/windows-release-acceptance.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temporary-windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-accept:
+    name: Build and validate Windows release
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out AI Workspace
+        uses: actions/checkout@v4
+
+      - name: Check out Custom Inference Engine
+        uses: actions/checkout@v4
+        with:
+          repository: ThoroughSmile/NEW_1
+          ref: main
+          path: engine
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify and prepare Windows build tools
+        shell: powershell
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --yes --no-progress
+            $env:PATH += ";C:\Program Files\CMake\bin"
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --yes --no-progress
+            $nsis = "C:\Program Files (x86)\NSIS"
+            if (Test-Path $nsis) { $env:PATH += ";$nsis" }
+          }
+          cmake --version
+          python --version
+          node --version
+          rustc --version
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw "CMake is unavailable." }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw "NSIS makensis is unavailable." }
+
+      - name: Download and verify Qwen3.5 0.8B Q4_K_M
+        shell: powershell
+        run: |
+          $model = Join-Path $env:GITHUB_WORKSPACE "Qwen3.5-0.8B-Q4_K_M.gguf"
+          $url = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          curl.exe --fail --location --retry 5 --retry-all-errors --retry-delay 3 --output $model $url
+          if ($LASTEXITCODE -ne 0) { throw "Hugging Face model download failed (curl exit $LASTEXITCODE)." }
+          $item = Get-Item -LiteralPath $model
+          if ($item.Length -lt 500MB) { throw "Downloaded GGUF is incomplete ($($item.Length) bytes)." }
+          $hash = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          if ($hash -ne $expected) { throw "Qwen GGUF SHA-256 mismatch: $hash" }
+          Write-Host "Verified model: $($item.Name), $($item.Length) bytes, SHA-256 $hash"
+
+      - name: Build engine, test package, validate real model, and build Workspace installer
+        shell: powershell
+        run: |
+          & .\build-windows-release.ps1 -EngineRepositoryPath "$env:GITHUB_WORKSPACE\engine" -OutputDirectory "$env:GITHUB_WORKSPACE\release-output" -ModelPath "$env:GITHUB_WORKSPACE\Qwen3.5-0.8B-Q4_K_M.gguf" -EngineVersion "0.1.0-preview.5" -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release deliverables and build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-workspace-windows-release
+          path: |
+            release-output/
+            build-windows-release.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 7
