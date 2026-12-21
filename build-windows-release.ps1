@@ -85,7 +85,14 @@ function Select-EngineRepository {
         (Join-Path $parent "NEW_1"),
         (Join-Path $parent "NEW_1-tested-source\NEW_1-main")
     )) {
-        if (Test-Path (Join-Path $candidate "tools\build_windows_runtime.ps1")) {
+        $isCurrentSource = (
+            (Test-Path -LiteralPath (Join-Path $candidate "tools\build_windows_runtime.ps1") -PathType Leaf)
+            -and (Test-Path -LiteralPath (Join-Path $candidate "tools\validate_real_model.py") -PathType Leaf)
+            -and (Test-Path -LiteralPath (Join-Path $candidate "tests\test_packaged_server.py") -PathType Leaf)
+            -and (Test-Path -LiteralPath (Join-Path $candidate "tests\fake_inference_daemon.cpp") -PathType Leaf)
+            -and (Select-String -LiteralPath (Join-Path $candidate "src\model\qwen35_config.cpp") -SimpleMatch 'get_unsigned(key("full_attention_interval")).value_or(4)' -Quiet -ErrorAction SilentlyContinue)
+        )
+        if ($isCurrentSource) {
             return (Resolve-Path $candidate).Path
         }
     }
