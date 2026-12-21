@@ -85,13 +85,21 @@ function Select-EngineRepository {
         (Join-Path $parent "NEW_1"),
         (Join-Path $parent "NEW_1-tested-source\NEW_1-main")
     )) {
-        $isCurrentSource = (
-            (Test-Path -LiteralPath (Join-Path $candidate "tools\build_windows_runtime.ps1") -PathType Leaf)
-            -and (Test-Path -LiteralPath (Join-Path $candidate "tools\validate_real_model.py") -PathType Leaf)
-            -and (Test-Path -LiteralPath (Join-Path $candidate "tests\test_packaged_server.py") -PathType Leaf)
-            -and (Test-Path -LiteralPath (Join-Path $candidate "tests\fake_inference_daemon.cpp") -PathType Leaf)
-            -and (Select-String -LiteralPath (Join-Path $candidate "src\model\qwen35_config.cpp") -SimpleMatch 'get_unsigned(key("full_attention_interval")).value_or(4)' -Quiet -ErrorAction SilentlyContinue)
-        )
+        # Windows PowerShell 5.1 requires line continuations to end with the
+        # operator; keep each source check independent to avoid parser ambiguity.
+        $isCurrentSource = Test-Path -LiteralPath (Join-Path $candidate "tools\build_windows_runtime.ps1") -PathType Leaf
+        if ($isCurrentSource) {
+            $isCurrentSource = Test-Path -LiteralPath (Join-Path $candidate "tools\validate_real_model.py") -PathType Leaf
+        }
+        if ($isCurrentSource) {
+            $isCurrentSource = Test-Path -LiteralPath (Join-Path $candidate "tests\test_packaged_server.py") -PathType Leaf
+        }
+        if ($isCurrentSource) {
+            $isCurrentSource = Test-Path -LiteralPath (Join-Path $candidate "tests\fake_inference_daemon.cpp") -PathType Leaf
+        }
+        if ($isCurrentSource) {
+            $isCurrentSource = [bool](Select-String -LiteralPath (Join-Path $candidate "src\model\qwen35_config.cpp") -SimpleMatch 'get_unsigned(key("full_attention_interval")).value_or(4)' -Quiet -ErrorAction SilentlyContinue)
+        }
         if ($isCurrentSource) {
             return (Resolve-Path $candidate).Path
         }
@@ -179,15 +187,13 @@ function Test-EnginePackage {
         if ((Get-Item -LiteralPath $ArchivePath).Length -lt 1024) { return $false }
 
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        if (
-            $manifest.format_version -ne 1
-            -or $manifest.engine -ne "custom-inference-engine"
-            -or $manifest.version -ne $EngineVersion
-            -or $manifest.platform -ne "windows-x64"
-            -or $manifest.backend -ne "cpu"
-            -or $manifest.model -ne "qwen3.5-0.8b"
-            -or $manifest.max_context -ne 32768
-        ) { return $false }
+        if ($manifest.format_version -ne 1) { return $false }
+        if ($manifest.engine -ne "custom-inference-engine") { return $false }
+        if ($manifest.version -ne $EngineVersion) { return $false }
+        if ($manifest.platform -ne "windows-x64") { return $false }
+        if ($manifest.backend -ne "cpu") { return $false }
+        if ($manifest.model -ne "qwen3.5-0.8b") { return $false }
+        if ($manifest.max_context -ne 32768) { return $false }
         if (@($manifest.files.PSObject.Properties.Name).Count -ne 2) { return $false }
         foreach ($name in @("inference_daemon.exe", "inference_server.exe")) {
             $binary = Join-Path $PackageDirectory "bin\$name"
