@@ -1,4 +1,5 @@
 name: Temporary Windows Release Acceptance
+# Re-run with the Windows subprocess-mocking regression fix from NEW_1 main.
 
 on:
   workflow_dispatch:
