@@ -81,7 +81,7 @@ jobs:
       - name: Build engine, test package, validate real model, and build Workspace installer
         shell: powershell
         run: |
-          & .\build-windows-release.ps1 -EngineRepositoryPath "$env:GITHUB_WORKSPACE\engine" -OutputDirectory "$env:GITHUB_WORKSPACE\release-output" -ModelPath "$env:GITHUB_WORKSPACE\Qwen3.5-0.8B-Q4_K_M.gguf" -EngineVersion "0.1.0-preview.7" -Jobs 4
+          & .\build-windows-release.ps1 -EngineRepositoryPath "$env:GITHUB_WORKSPACE\engine" -OutputDirectory "$env:GITHUB_WORKSPACE\release-output" -ModelPath "$env:GITHUB_WORKSPACE\Qwen3.5-0.8B-Q4_K_M.gguf" -EngineVersion "0.1.0-preview.8" -Jobs 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release deliverables and build log
