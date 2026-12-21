@@ -3,7 +3,7 @@ param(
     [string]$EngineRepositoryPath = "",
     [string]$OutputDirectory = "",
     [string]$ModelPath = "",
-    [string]$EngineVersion = "0.1.0-preview.4",
+    [string]$EngineVersion = "0.1.0-preview.5",
     [switch]$ForceEngineBuild,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
@@ -246,24 +246,21 @@ foreach ($relativePath in $requiredEngineFiles) {
 if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "src\model\qwen35_config.cpp") -SimpleMatch 'get_unsigned(key("full_attention_interval")).value_or(4)' -Quiet)) {
     throw "The selected NEW_1 source does not contain the Qwen3.5 GGUF metadata compatibility fix. Download the latest main ZIP."
 }
+if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "src\model\qwen35_config.cpp") -SimpleMatch 'const auto recurrent = file.get_boolean_array' -Quiet)) {
+    throw "The selected NEW_1 source has an invalid Qwen3.5 metadata declaration. Download the latest main ZIP."
+}
 if (-not (Select-String -LiteralPath (Join-Path $EngineRepositoryPath "tools\inference_server.py") -SimpleMatch 'ready.rstrip(b"\r\n") != b"READY"' -Quiet)) {
     throw "The selected NEW_1 source does not contain the Windows CRLF daemon-handshake fix. Download the latest main ZIP."
 }
 
-$EnginePackageReady = Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip
-if ($ForceEngineBuild -or -not $EnginePackageReady) {
-    Write-Host ""
-    Write-Host "Step 1/6: Build, test and package the Custom Inference Engine." -ForegroundColor Yellow
-    & $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
-    if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
-        throw "The engine build completed without a matching, SHA-256-verified runtime package."
-    }
-}
-else {
-    Write-Host ""
-    Write-Host "Step 1/6: Reusing the matching, SHA-256-verified engine package." -ForegroundColor Green
-    Write-Host "  Package: $EnginePackageDirectory"
-    Write-Host "  Archive: $EngineZip"
+# Always rebuild the engine from the selected source. A package with a matching
+# version and hash may still have been produced from different source; reusing it
+# would allow an unverified binary to bypass the current acceptance checks.
+Write-Host ""
+Write-Host "Step 1/6: Build, test and package the Custom Inference Engine from current source." -ForegroundColor Yellow
+& $EngineBuilder -Version $EngineVersion -OutputDirectory $EngineOutput -Jobs $Jobs
+if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
+    throw "The engine build completed without a matching, SHA-256-verified runtime package."
 }
 
 Write-Host "Step 2/6: Prepare Workspace Python environment." -ForegroundColor Yellow
