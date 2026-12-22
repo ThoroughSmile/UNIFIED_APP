@@ -216,6 +216,16 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "Nested Q5_K_M",
         )
 
+    def test_friendly_model_names_preserve_decimal_versions_and_model_family(self):
+        self.assertEqual(
+            self.manager._friendly_model_name("Qwen3.5-4B-Q4_K_M.gguf"),
+            "Qwen 3.5 4B Q4_K_M",
+        )
+        self.assertEqual(
+            self.manager._friendly_model_name("Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"),
+            "Qwen 2.5 Coder 14B Instruct Q4_K_M",
+        )
+
     def test_model_inventory_hides_projectors_and_collapses_duplicate_copies(self):
         selected = Path(self.temp.name) / "lmstudio-models"
         canonical = selected / "lmstudio-community" / "Qwen3.5-4B-GGUF" / "Qwen3.5-4B-Q4_K_M.gguf"

@@ -1607,7 +1607,12 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         start_model.assert_called_once_with(
-            "fixture.gguf", context_length=8192, reasoning_budget=512
+            "fixture.gguf",
+            context_length=8192,
+            reasoning_budget=512,
+            concurrent_predictions=1,
+            batch_size=512,
+            ubatch_size=128,
         )
 
     def test_runtime_stop_dispatches_to_workspace_manager(self):

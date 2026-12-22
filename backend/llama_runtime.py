@@ -716,7 +716,9 @@ class LlamaCppRuntimeManager:
         base = stem[:quantization_match.start()].strip(" -_.") if quantization_match else stem
         base = re.sub(r"(?i)\bqwen(?=\d)", "Qwen ", base)
         base = re.sub(r"(?i)(\d+(?:\.\d+)?)[b]\b", r"\1B", base)
-        base = re.sub(r"[-_.]+", " ", base)
+        # A period between digits is part of decimal model versions (for example Qwen3.5).
+        base = re.sub(r"(?<!\d)\.(?!\d)", " ", base)
+        base = re.sub(r"[-_]+", " ", base)
         base = re.sub(r"\s+", " ", base).strip()
         acronyms = {
             "gpt": "GPT", "llama": "LLaMA", "oss": "OSS", "gguf": "GGUF",
