@@ -100,6 +100,22 @@ class NativeRuntimePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "not " + self.platform_id):
             self.manager.install_package(self.package)
 
+    def test_saved_native_provider_falls_back_to_llama_cpp_when_package_is_missing(self):
+        provider_config = self.root / "workspace-data" / "runtime-provider.json"
+        provider_config.parent.mkdir(parents=True, exist_ok=True)
+        provider_config.write_text(json.dumps({"provider": "native_inference"}), encoding="utf-8")
+
+        restored = NativeInferenceRuntimeManager(
+            self.root / "workspace-data",
+            self.models,
+        )
+
+        self.assertEqual(restored.selected_provider, "llama_cpp")
+        self.assertEqual(
+            json.loads(provider_config.read_text(encoding="utf-8"))["provider"],
+            "llama_cpp",
+        )
+
     def test_unavailable_native_provider_cannot_be_selected(self):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "Import"):
             self.manager.select_provider("native_inference")

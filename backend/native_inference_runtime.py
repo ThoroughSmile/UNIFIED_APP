@@ -105,6 +105,14 @@ class NativeInferenceRuntimeManager:
                 directory.chmod(0o700)
         self._provider = self._read_provider()
         self._recover_owned_process()
+        # Never strand the user on an optional engine whose package is missing or invalid.
+        # Keep an actually running managed process untouched; otherwise restore llama.cpp.
+        if (
+            self._provider == "native_inference"
+            and not self._is_process_running()
+            and not self.installed
+        ):
+            self.select_provider("llama_cpp")
 
     def _read_provider(self) -> str:
         try:

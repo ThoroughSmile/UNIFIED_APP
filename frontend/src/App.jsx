@@ -1773,9 +1773,16 @@ export default function App() {
                 </span>
               </div>
               <div className="settings-actions">
-                {connection.runtime_provider !== "native_inference" && !connection.runtime_providers?.llama_cpp?.installed && (
+                {!connection.runtime_providers?.llama_cpp?.installed && (
                   <button className="button primary" type="button" onClick={installRuntime} disabled={runtimeBusy}>
                     {runtimeBusy ? "Setting up…" : "Set up llama.cpp"}
+                  </button>
+                )}
+                {connection.runtime_provider === "native_inference" && (
+                  <button className="button secondary" type="button"
+                    onClick={() => selectInferenceProvider("llama_cpp")}
+                    disabled={providerBusy || connection.runtime?.running}>
+                    {providerBusy ? "Switching…" : "Use llama.cpp instead"}
                   </button>
                 )}
                 <button className="button secondary" type="button" onClick={() => setManageInferenceOpen((current) => !current)}
