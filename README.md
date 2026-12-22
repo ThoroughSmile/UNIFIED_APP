@@ -70,28 +70,17 @@ Requirements:
 3. Run `start.bat`.
 4. Setup builds the local backend sidecar once. Subsequent runs of `start.bat` open the Tauri desktop window directly. Re-run `setup.bat` after updating the source or its dependencies so the sidecar is rebuilt. The Tauri host starts the backend automatically; do not start a second backend separately.
 
-## Build both Windows deliverables
+## Build the Windows installer
 
-The current `main` source contains the **Settings → Manage Inference** interface. The published 1.0.0 installer does not. To build an updated Workspace installer together with the matching Custom Inference Engine package:
+Run `setup.bat` first if the Python, Node.js, or Rust project dependencies are not set up. Then double-click `build-windows-release.bat` from the repository root.
 
-1. Download and extract the current `main` source ZIPs for [UNIFIED_APP](https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip) and [NEW_1](https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip).
-2. Keep the extracted folders side by side, normally named `UNIFIED_APP-main` and `NEW_1-main`.
-3. Double-click `build-windows-release.bat` inside `UNIFIED_APP-main`.
+**Default behavior:** builds the Local AI Workspace installer using llama.cpp. It does not require the separate NEW_1 repository, does not build the experimental Custom Inference Engine, and does not ask you to choose a Qwen3.5 test model.
 
-The launcher initializes the Visual Studio x64 compiler environment, builds and tests the CPU inference engine, verifies the packaged Windows server with a separate daemon process, runs the complete Workspace backend tests, then loads the actual Qwen3.5 0.8B GGUF selected in a file picker and generates a real response at 10,240 context. The Tauri NSIS installer is produced only after all of those checks pass. It uses the existing local Python, Node.js, Rust, Visual Studio and CMake toolchains; Python and npm dependencies are restored automatically when needed.
+The build restores dependencies, runs the complete Workspace backend test suite, and creates the Windows installer in `release-output\Local-AI-Workspace-Setup.exe`. The llama.cpp runtime and model weights are not bundled; Workspace can install llama.cpp and use GGUF files from the selected model folder.
 
-**The build is resumable.** Once the engine package exists and its manifest, executable sizes and SHA-256 hashes verify, later runs reuse it and skip CMake compilation, CTest and PyInstaller packaging. This means a failure in the Workspace tests or installer stage does not send you back through the engine build. The Workspace tests now isolate their temporary app data and ignore unrelated llama.cpp installations on the developer's PATH. To deliberately rebuild the engine package, run `build-windows-release.bat -ForceEngineBuild`.
+The Custom Inference Engine is optional. Only run `build-windows-release.bat -IncludeCustomEngine` when deliberately building that separate experimental runtime and when its full source folder and Qwen3.5 0.8B GGUF are available.
 
-If any step fails, the launcher opens `build-windows-release.log` automatically. The complete log is also kept beside `build-windows-release.bat`, so there is no need to copy console output by hand.
-
-Both deliverables are written to `UNIFIED_APP-main\release-output`:
-
-- `Local-AI-Workspace-Setup.exe` — updated Workspace installer containing Manage Inference.
-- `engine\package-windows-x64-0.1.0-preview.5\` — extracted runtime folder to select in the app's Import runtime package dialog.
-- `engine\inference-runtime-windows-x64-0.1.0-preview.5.zip` — portable archive of the same runtime.
-- `HOW-TO-USE.txt` — the exact import and model-loading steps.
-
-This build is CPU-only. A successful build now proves the selected GGUF loaded and generated text through the packaged engine before installer creation. After installation, the remaining check is that the Workspace UI imports the generated package, selects the custom provider, and chats with the already-validated model.
+If any step fails, diagnostics are saved to `build-windows-release.log` beside the build script.
 
 ## Local data
 

@@ -5,6 +5,7 @@ param(
     [string]$ModelPath = "",
     [string]$EngineVersion = "0.1.0-preview.9",
     [switch]$ForceEngineBuild,
+    [switch]$IncludeCustomEngine,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(4, [Math]::Max(1, [Environment]::ProcessorCount))
 )
@@ -220,6 +221,7 @@ $EngineOutput = Join-Path $OutputDirectory "engine"
 $EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
 $EngineZip = Join-Path $EngineOutput "inference-runtime-windows-x64-$EngineVersion.zip"
 
+if (IncludeCustomEngine) {
 if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
     $EngineRepositoryPath = Select-EngineRepository
 }
@@ -263,7 +265,14 @@ if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchiveP
     throw "The engine build completed without a matching, SHA-256-verified runtime package."
 }
 
-Write-Host "Step 2/6: Prepare Workspace Python environment." -ForegroundColor Yellow
+}
+else {
+    Write-Host ""
+    Write-Host "Building the llama.cpp-based Workspace only. No custom engine source folder or separate model file is required." -ForegroundColor Green
+}
+
+
+Write-Host "Step 1/4: Prepare Workspace Python environment." -ForegroundColor Yellow
 $BackendDirectory = Join-Path $AppRoot "backend"
 $VenvDirectory = Join-Path $BackendDirectory ".venv"
 $VenvPython = Join-Path $VenvDirectory "Scripts\python.exe"
@@ -273,9 +282,10 @@ if (-not (Test-Path $VenvPython)) {
 Invoke-Checked $VenvPython @("-m", "pip", "install", "-r", (Join-Path $BackendDirectory "requirements-build.txt")) $AppRoot
 
 Write-Host ""
-Write-Host "Step 3/6: Run the complete Workspace backend test suite." -ForegroundColor Yellow
+Write-Host "Step 2/4: Run the complete Workspace backend test suite." -ForegroundColor Yellow
 Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
 
+if (IncludeCustomEngine) {
 $ModelPath = Select-QwenModelPath
 Write-Host ""
 Write-Host "Step 4/6: Load the actual Qwen GGUF and generate a real response." -ForegroundColor Yellow
@@ -289,13 +299,20 @@ Invoke-Checked $VenvPython @(
     "--generation-timeout", "300"
 ) $EngineRepositoryPath
 
+}
+else {
+    Write-Host ""
+    Write-Host "Skipping the optional Custom Inference Engine model acceptance test." -ForegroundColor Green
+}
+
+
 $FrontendDirectory = Join-Path $AppRoot "frontend"
 Write-Host ""
-Write-Host "Step 5/6: Restore frontend dependencies." -ForegroundColor Yellow
+Write-Host "Step 3/4: Restore frontend dependencies." -ForegroundColor Yellow
 Invoke-Checked "npm" @("install", "--no-audit", "--no-fund") $FrontendDirectory
 
 Write-Host ""
-Write-Host "Step 6/6: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
+Write-Host "Step 4/4: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
 Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
 
 $NsisDirectory = Join-Path $AppRoot "frontend\src-tauri\target\release\bundle\nsis"
@@ -311,22 +328,27 @@ if ($Installer.Length -lt 1MB) {
 $InstallerOutput = Join-Path $OutputDirectory "Local-AI-Workspace-Setup.exe"
 Copy-Item -LiteralPath $Installer.FullName -Destination $InstallerOutput -Force
 
+if (IncludeCustomEngine) {
 if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
     throw "The engine runtime package failed its SHA-256 recheck before final output."
 }
 
-$Instructions = @"
-AI Workspace + Custom Inference Engine build
+}
+else {
+    Write-Host "The optional engine package is not included in this llama.cpp-only build." -ForegroundColor Green
+}
+
+
+if ($IncludeCustomEngine) {
+    $Instructions = @"
+Local AI Workspace with optional Custom Inference Engine
 
 1. Install Local-AI-Workspace-Setup.exe.
-2. Open AI Workspace and go to Settings.
-3. Open Manage Inference.
-4. Select Import runtime package.
-5. Choose this extracted folder:
+2. Open Local AI Workspace and go to Settings.
+3. The default inference provider is llama.cpp. Set it up if needed.
+4. To use the optional engine, open Manage Inference and import:
    $EnginePackageDirectory
-6. Select Use Custom Inference Engine.
-7. Import the same Qwen3.5 0.8B GGUF model under Settings > Models (unless it is already in Workspace storage).
-8. Select the model and load it. The build already verified that this exact file loads and generates text through the packaged engine.
+5. Select Use Custom Inference Engine and load a supported model.
 
 Acceptance-tested model:
 $ModelPath
@@ -334,17 +356,36 @@ $ModelPath
 Runtime ZIP:
 $EngineZip
 
-The build tested the packaged Windows server process, the complete Workspace backend test suite, and a real model load plus generation at a 10,240-token context before creating this installer. The model weights are not bundled.
+The optional engine package and real-model generation were tested. The complete Workspace backend test suite also passed. Model weights are not bundled.
 "@
+}
+else {
+    $Instructions = @"
+Local AI Workspace (llama.cpp build)
+
+1. Install Local-AI-Workspace-Setup.exe.
+2. Open Local AI Workspace and go to Settings.
+3. Under AI engine, select Set up llama.cpp if the engine is not already installed.
+4. Open Settings > Models, select a GGUF model, and choose Load.
+5. Start chatting. The Custom Inference Engine is optional and is not required by this build.
+
+The complete Workspace backend test suite runs before the Windows installer is created.
+The llama.cpp runtime and model weights are not bundled; Workspace can install llama.cpp and use GGUF files from your selected model folder.
+"@
+}
 Set-Content -LiteralPath (Join-Path $OutputDirectory "HOW-TO-USE.txt") -Value $Instructions -Encoding UTF8
 
 Write-Host ""
-Write-Host "Both Windows deliverables have been built:" -ForegroundColor Green
+Write-Host "Workspace Windows installer has been built:" -ForegroundColor Green
 Write-Host "  Workspace installer: $InstallerOutput"
-Write-Host "  Engine package:      $EnginePackageDirectory"
-Write-Host "  Engine ZIP:          $EngineZip"
+if ($IncludeCustomEngine) {
+    Write-Host "  Optional engine package: $EnginePackageDirectory"
+    Write-Host "  Optional engine ZIP:     $EngineZip"
+    Write-Host "  Optional engine and real-model acceptance checks passed."
+}
+else {
+    Write-Host "  Inference provider: llama.cpp (default; custom engine omitted)"
+}
 Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
-Write-Host ""
-Write-Host "Engine package smoke test, Workspace backend tests, and real Qwen model generation all passed before installer packaging." -ForegroundColor Green
 
 try { Stop-Transcript | Out-Null } catch { }
