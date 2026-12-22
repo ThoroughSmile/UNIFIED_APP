@@ -221,7 +221,7 @@ $EngineOutput = Join-Path $OutputDirectory "engine"
 $EnginePackageDirectory = Join-Path $EngineOutput "package-windows-x64-$EngineVersion"
 $EngineZip = Join-Path $EngineOutput "inference-runtime-windows-x64-$EngineVersion.zip"
 
-if (IncludeCustomEngine) {
+if ($IncludeCustomEngine) {
 if ([string]::IsNullOrWhiteSpace($EngineRepositoryPath)) {
     $EngineRepositoryPath = Select-EngineRepository
 }
@@ -285,7 +285,7 @@ Write-Host ""
 Write-Host "Step 2/4: Run the complete Workspace backend test suite." -ForegroundColor Yellow
 Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
 
-if (IncludeCustomEngine) {
+if ($IncludeCustomEngine) {
 $ModelPath = Select-QwenModelPath
 Write-Host ""
 Write-Host "Step 4/6: Load the actual Qwen GGUF and generate a real response." -ForegroundColor Yellow
@@ -328,7 +328,7 @@ if ($Installer.Length -lt 1MB) {
 $InstallerOutput = Join-Path $OutputDirectory "Local-AI-Workspace-Setup.exe"
 Copy-Item -LiteralPath $Installer.FullName -Destination $InstallerOutput -Force
 
-if (IncludeCustomEngine) {
+if ($IncludeCustomEngine) {
 if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchivePath $EngineZip)) {
     throw "The engine runtime package failed its SHA-256 recheck before final output."
 }
