@@ -1127,8 +1127,24 @@ class LlamaCppRuntimeManager:
             return False
         try:
             response = httpx.get(f"{self._base_url}/health", timeout=self.http_timeout)
-            # llama-server returns 200 only when its model is ready to serve requests.
-            return response.status_code == 200
+            if response.status_code != 200:
+                return False
+            models_response = httpx.get(
+                f"{self._base_url}/v1/models",
+                timeout=self.http_timeout,
+            )
+            if models_response.status_code != 200:
+                return False
+            payload = models_response.json()
+            available = payload.get("data") if isinstance(payload, dict) else None
+            expected_alias = Path(self._model_id or "").name
+            return (
+                isinstance(available, list)
+                and any(
+                    isinstance(item, dict) and item.get("id") == expected_alias
+                    for item in available
+                )
+            )
         except (httpx.HTTPError, ValueError, TypeError):
             return False
 

@@ -1980,7 +1980,16 @@ export default function App() {
                             max="8192"
                             step="32"
                             value={currentModelSettings.batchSize}
-                            onChange={(event) => updateModelSettings({ batchSize: event.target.value })}
+                            onChange={(event) => {
+                              const nextBatch = Math.max(32, Number(event.target.value) || 512);
+                              updateModelSettings({
+                                batchSize: String(nextBatch),
+                                ubatchSize: String(Math.min(
+                                  Number(currentModelSettings.ubatchSize) || 128,
+                                  nextBatch,
+                                )),
+                              });
+                            }}
                             disabled={isLoaded || modelBusy}
                           />
                         </label>

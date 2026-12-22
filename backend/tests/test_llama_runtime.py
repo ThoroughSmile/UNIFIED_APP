@@ -240,10 +240,19 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
 
         class Response:
             status_code = 200
+            def __init__(self, payload=None):
+                self.payload = payload
+            def json(self):
+                return self.payload
 
-        with patch("llama_runtime.httpx.get", return_value=Response()) as request:
+        with patch("llama_runtime.httpx.get", side_effect=[
+            Response(),
+            Response({"data": [{"id": "nested-model.gguf"}]}),
+        ]) as request:
             self.assertTrue(self.manager._probe_health())
-        request.assert_called_once_with("http://127.0.0.1:12345/health", timeout=1.5)
+        self.assertEqual(request.call_count, 2)
+        request.assert_any_call("http://127.0.0.1:12345/health", timeout=1.5)
+        request.assert_any_call("http://127.0.0.1:12345/v1/models", timeout=1.5)
 
     def test_startup_can_be_cancelled_without_taking_the_startup_lock(self):
         event = threading.Event()
