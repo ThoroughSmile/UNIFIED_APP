@@ -307,6 +307,7 @@ class LlamaCppRuntimeManager:
         self._load_started_at: float | None = None
         self._last_model_load_time_ms: float | None = None
         self._last_error: str | None = None
+        self._startup_cancel_event: threading.Event | None = None
 
         for directory in (self.runtime_directory, self.default_models_directory, self.logs_directory):
             directory.mkdir(parents=True, exist_ok=True)
@@ -704,6 +705,59 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError("The model display-name settings file has an unsupported format.")
         return document
 
+    @staticmethod
+    def _friendly_model_name(filename: str) -> str:
+        """Create a concise display name from a GGUF filename, not its repository path."""
+        stem = Path(filename).stem
+        quantization_match = re.search(
+            r"(?:[-_. ]+)(Q[0-9]+(?:_[A-Z0-9]+)+)$", stem, re.IGNORECASE
+        )
+        quantization = quantization_match.group(1).upper() if quantization_match else None
+        base = stem[:quantization_match.start()].strip(" -_.") if quantization_match else stem
+        base = re.sub(r"(?i)\bqwen(?=\d)", "Qwen ", base)
+        base = re.sub(r"(?i)(\d+(?:\.\d+)?)[b]\b", r"\1B", base)
+        base = re.sub(r"[-_.]+", " ", base)
+        base = re.sub(r"\s+", " ", base).strip()
+        acronyms = {
+            "gpt": "GPT", "llama": "LLaMA", "oss": "OSS", "gguf": "GGUF",
+            "bf16": "BF16", "f16": "F16", "fp16": "FP16", "glm": "GLM",
+            "yi": "Yi", "qwen": "Qwen",
+        }
+        words = []
+        for token in base.split():
+            folded = token.casefold()
+            if folded in acronyms:
+                token = acronyms[folded]
+            elif re.fullmatch(r"\d+(?:\.\d+)?b", token, re.IGNORECASE):
+                token = token[:-1] + "B"
+            elif token.isalpha():
+                token = token.capitalize()
+            words.append(token)
+        label = " ".join(words).strip() or stem
+        return f"{label} {quantization}" if quantization else label
+
+    @staticmethod
+    def _model_duplicate_identity(path: Path) -> tuple[str, str | None]:
+        """Return a filename-based identity and optional quantization for duplicate detection."""
+        stem = path.stem
+        match = re.search(
+            r"(?:[-_. ]+)(Q[0-9]+(?:_[A-Z0-9]+)+)$", stem, re.IGNORECASE
+        )
+        quantization = match.group(1).upper() if match else None
+        base = stem[:match.start()].strip(" -_.") if match else stem
+        identity = re.sub(r"[^a-z0-9]+", "", base.casefold())
+        return identity, quantization
+
+    @staticmethod
+    def _duplicate_preference(model: dict[str, Any]) -> tuple[int, int, int, int]:
+        """Prefer loaded or user-renamed copies, then the most informative filename."""
+        return (
+            int(bool(model.get("is_loaded"))),
+            int(bool(model.get("is_renamed"))),
+            int(bool(model.get("quantization"))),
+            len(str(model.get("id") or "")),
+        )
+
     def _model_display_names_for_folder(self) -> dict[str, str]:
         document = self._read_model_display_names_document()
         raw = document["folders"].get(str(self.models_directory.resolve()), {})
@@ -746,12 +800,12 @@ class LlamaCppRuntimeManager:
             else:
                 names.pop(model_id, None)
             self._write_model_display_names(names)
-            default_name = str(Path(model_id).with_suffix("")).replace("\\", "/")
+            default_name = self._friendly_model_name(Path(model_id).name)
             return {"id": model_id, "name": name or default_name, "path": model_id, "is_renamed": bool(name)}
 
     def list_models(self) -> list[dict[str, Any]]:
-        """Discover GGUF models recursively under the selected storage folder."""
-        models = []
+        """Discover loadable GGUF models and collapse duplicate copies in the inventory."""
+        models: list[dict[str, Any]] = []
         display_names = self._model_display_names_for_folder()
         root = self.models_directory.resolve()
         active = self._model_id if self._is_process_running() else None
@@ -759,6 +813,9 @@ class LlamaCppRuntimeManager:
             for path in sorted(root.rglob("*.gguf"), key=lambda item: item.as_posix().casefold()):
                 try:
                     if path.is_symlink() or not path.is_file():
+                        continue
+                    # mmproj files are companion vision projectors, not standalone language models.
+                    if path.stem.casefold().startswith("mmproj"):
                         continue
                     relative = path.relative_to(root)
                     cursor = root
@@ -782,12 +839,42 @@ class LlamaCppRuntimeManager:
                     if model_id in display_names:
                         entry["name"] = display_names[model_id]
                         entry["is_renamed"] = True
-                    models.append(entry)
+
+                    identity, quantization = self._model_duplicate_identity(resolved)
+                    duplicate_index = None
+                    for index, existing in enumerate(models):
+                        existing_path = root.joinpath(*str(existing["id"]).split("/"))
+                        existing_identity, existing_quantization = self._model_duplicate_identity(existing_path)
+                        if identity != existing_identity:
+                            continue
+                        if quantization and existing_quantization and quantization != existing_quantization:
+                            continue
+                        existing_size = int(existing.get("size_bytes") or 0)
+                        candidate_size = int(entry.get("size_bytes") or 0)
+                        largest = max(existing_size, candidate_size)
+                        if largest and abs(existing_size - candidate_size) / largest <= 0.005:
+                            duplicate_index = index
+                            break
+
+                    if duplicate_index is None:
+                        models.append(entry)
+                        continue
+
+                    existing = models[duplicate_index]
+                    previous_duplicates = list(existing.get("duplicate_paths") or [])
+                    if self._duplicate_preference(entry) > self._duplicate_preference(existing):
+                        entry["duplicate_paths"] = previous_duplicates + [existing["id"]]
+                        entry["duplicate_count"] = len(entry["duplicate_paths"])
+                        models[duplicate_index] = entry
+                    else:
+                        previous_duplicates.append(entry["id"])
+                        existing["duplicate_paths"] = previous_duplicates
+                        existing["duplicate_count"] = len(previous_duplicates)
                 except (OSError, ValueError):
                     continue
         except OSError:
             return []
-        return models
+        return sorted(models, key=lambda item: (str(item.get("name", "")).casefold(), str(item.get("id", "")).casefold()))
 
     @staticmethod
     def _model_entry(
@@ -797,7 +884,7 @@ class LlamaCppRuntimeManager:
         model_id: str | None = None,
     ) -> dict[str, Any]:
         stable_id = model_id or path.name
-        display_name = str(Path(stable_id).with_suffix("")).replace("\\", "/")
+        display_name = LlamaCppRuntimeManager._friendly_model_name(path.name)
         match = re.search(r"(Q[0-9]+(?:_[A-Z0-9]+)+)", path.stem, re.IGNORECASE)
         quantization = match.group(1).upper() if match else None
         return {
@@ -845,6 +932,20 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError("The selected model is not present in Workspace storage.")
         return path
 
+    def reveal_model_in_file_manager(self, model_id: str) -> dict[str, Any]:
+        """Reveal a validated model file in the host file manager."""
+        path = self.resolve_model(model_id)
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer.exe", f"/select,{path}"], close_fds=True)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(path)], close_fds=True)
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)], close_fds=True)
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not open the model in the file manager: {error}") from error
+        return {"path": str(path)}
+
     def remove_model(self, model_id: str) -> None:
         with self._lock:
             if self._is_process_running() and self._model_id == model_id:
@@ -871,6 +972,9 @@ class LlamaCppRuntimeManager:
         threads: int,
         gpu_layers: int = 0,
         reasoning_budget: int = -1,
+        concurrent_predictions: int = 1,
+        batch_size: int = 512,
+        ubatch_size: int = 128,
     ) -> list[str]:
         arguments = [
             str(binary),
@@ -881,6 +985,9 @@ class LlamaCppRuntimeManager:
             "--threads", str(threads),
             "--n-gpu-layers", str(gpu_layers),
             "--alias", Path(model_path).name,
+            "--parallel", str(concurrent_predictions),
+            "--batch-size", str(batch_size),
+            "--ubatch-size", str(ubatch_size),
             "--jinja",
         ]
         if reasoning_budget >= 0:
@@ -891,10 +998,13 @@ class LlamaCppRuntimeManager:
         self,
         model_id: str,
         *,
-        context_length: int = 10_240,
+        context_length: int = 8_192,
         threads: int | None = None,
         gpu_layers: int = 0,
         reasoning_budget: int = -1,
+        concurrent_predictions: int = 1,
+        batch_size: int = 512,
+        ubatch_size: int = 128,
     ) -> dict[str, Any]:
         with self._lock:
             if context_length < 256 or context_length > 1_048_576:
@@ -905,6 +1015,12 @@ class LlamaCppRuntimeManager:
                 raise LlamaRuntimeError("GPU layer count must be between 0 and 512.")
             if reasoning_budget < -1 or reasoning_budget > 32768:
                 raise LlamaRuntimeError("Reasoning token budget must be -1 or between 0 and 32,768.")
+            if concurrent_predictions < 1 or concurrent_predictions > 16:
+                raise LlamaRuntimeError("Concurrent predictions must be between 1 and 16.")
+            if batch_size < 32 or batch_size > 8192:
+                raise LlamaRuntimeError("Batch size must be between 32 and 8,192.")
+            if ubatch_size < 32 or ubatch_size > batch_size:
+                raise LlamaRuntimeError("Micro-batch size must be between 32 and the batch size.")
             if self.binary_path is None:
                 raise LlamaRuntimeError("The llama.cpp runtime is not installed. Set it up before loading a model.")
             model_path = self.resolve_model(model_id)
@@ -927,9 +1043,14 @@ class LlamaCppRuntimeManager:
                 threads=selected_threads,
                 gpu_layers=gpu_layers,
                 reasoning_budget=reasoning_budget,
+                concurrent_predictions=concurrent_predictions,
+                batch_size=batch_size,
+                ubatch_size=ubatch_size,
             )
             safe_log_name = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:16]
             log_path = self.logs_directory / f"llama-server-{safe_log_name}.log"
+            startup_cancel_event = threading.Event()
+            self._startup_cancel_event = startup_cancel_event
             try:
                 self._log_handle = log_path.open("a", encoding="utf-8", errors="replace")
                 creationflags = 0
@@ -957,6 +1078,9 @@ class LlamaCppRuntimeManager:
                     "threads": selected_threads,
                     "gpu_layers": gpu_layers,
                     "reasoning_budget": reasoning_budget,
+                    "concurrent_predictions": concurrent_predictions,
+                    "batch_size": batch_size,
+                    "ubatch_size": ubatch_size,
                     "backend": "cpu",
                 }
                 self._load_started_at = time.monotonic()
@@ -964,12 +1088,16 @@ class LlamaCppRuntimeManager:
                 self._write_process_record()
                 deadline = time.monotonic() + self.startup_timeout
                 while time.monotonic() < deadline:
+                    if startup_cancel_event.is_set():
+                        raise LlamaRuntimeError("Model loading was cancelled.")
                     if not self._is_process_running():
                         raise LlamaRuntimeError(
                             "llama-server exited while loading the model. Recent log output: "
                             + self._read_log_tail(log_path)
                         )
                     if self._probe_health():
+                        if startup_cancel_event.is_set():
+                            raise LlamaRuntimeError("Model loading was cancelled.")
                         elapsed = time.monotonic() - (self._load_started_at or time.monotonic())
                         self._last_model_load_time_ms = round(elapsed * 1000, 1)
                         return {
@@ -989,29 +1117,18 @@ class LlamaCppRuntimeManager:
                 if isinstance(error, LlamaRuntimeError):
                     raise
                 raise LlamaRuntimeError(f"Could not start llama-server: {error}") from error
+            finally:
+                if self._startup_cancel_event is startup_cancel_event:
+                    self._startup_cancel_event = None
 
     def _probe_health(self) -> bool:
+        """Use llama-server readiness; its API alias is a filename, not the storage ID."""
         if not self._base_url:
             return False
         try:
             response = httpx.get(f"{self._base_url}/health", timeout=self.http_timeout)
-            if response.status_code != 200:
-                return False
-            models_response = httpx.get(
-                f"{self._base_url}/v1/models",
-                timeout=self.http_timeout,
-            )
-            if models_response.status_code != 200:
-                return False
-            payload = models_response.json()
-            available = payload.get("data") if isinstance(payload, dict) else None
-            return (
-                isinstance(available, list)
-                and any(
-                    isinstance(item, dict) and item.get("id") == self._model_id
-                    for item in available
-                )
-            )
+            # llama-server returns 200 only when its model is ready to serve requests.
+            return response.status_code == 200
         except (httpx.HTTPError, ValueError, TypeError):
             return False
 
@@ -1142,6 +1259,14 @@ class LlamaCppRuntimeManager:
             self._load_config = {}
             self._load_started_at = None
             self.process_state_path.unlink(missing_ok=True)
+
+    def cancel_startup(self) -> dict[str, Any]:
+        """Request cancellation without waiting for the startup lock held by start_model."""
+        event = self._startup_cancel_event
+        if event is None:
+            return {"cancelling": False, "message": "No model load is currently starting."}
+        event.set()
+        return {"cancelling": True, "message": "Stopping the model load."}
 
     def stop(self) -> dict[str, Any]:
         with self._lock:

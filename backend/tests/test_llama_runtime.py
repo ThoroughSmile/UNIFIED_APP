@@ -5,6 +5,7 @@ import subprocess
 import tarfile
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -212,8 +213,46 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         )
         self.assertEqual(
             models["publisher/Qwen-Model/nested-Q5_K_M.gguf"]["name"],
-            "publisher/Qwen-Model/nested-Q5_K_M",
+            "Nested Q5_K_M",
         )
+
+    def test_model_inventory_hides_projectors_and_collapses_duplicate_copies(self):
+        selected = Path(self.temp.name) / "lmstudio-models"
+        canonical = selected / "lmstudio-community" / "Qwen3.5-4B-GGUF" / "Qwen3.5-4B-Q4_K_M.gguf"
+        canonical.parent.mkdir(parents=True)
+        payload = b"GGUF" + bytes(1024)
+        canonical.write_bytes(payload)
+        (selected / "qwen 3.5-4b.gguf").write_bytes(payload)
+        projector = selected / "lmstudio-community" / "Qwen3.5-4B-GGUF" / "mmproj-Qwen3.5-4B-BF16.gguf"
+        projector.write_bytes(b"GGUF" + bytes(256))
+        self.manager.set_models_directory(selected)
+
+        models = self.manager.list_models()
+
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["id"], "lmstudio-community/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
+        self.assertEqual(models[0]["name"], "Qwen 3.5 4B Q4_K_M")
+        self.assertEqual(models[0]["duplicate_count"], 1)
+
+    def test_health_check_accepts_llama_server_ready_without_comparing_storage_id_to_api_alias(self):
+        self.manager._base_url = "http://127.0.0.1:12345"
+        self.manager._model_id = "publisher/nested-model.gguf"
+
+        class Response:
+            status_code = 200
+
+        with patch("llama_runtime.httpx.get", return_value=Response()) as request:
+            self.assertTrue(self.manager._probe_health())
+        request.assert_called_once_with("http://127.0.0.1:12345/health", timeout=1.5)
+
+    def test_startup_can_be_cancelled_without_taking_the_startup_lock(self):
+        event = threading.Event()
+        self.manager._startup_cancel_event = event
+
+        result = self.manager.cancel_startup()
+
+        self.assertTrue(result["cancelling"])
+        self.assertTrue(event.is_set())
 
     def test_model_id_cannot_escape_managed_model_directory(self):
         nested = Path(self.temp.name) / "models" / "folder"
@@ -261,6 +300,9 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "--threads", "4",
             "--n-gpu-layers", "0",
             "--alias", "test.gguf",
+            "--parallel", "1",
+            "--batch-size", "512",
+            "--ubatch-size", "128",
             "--jinja",
         ])
 
@@ -360,11 +402,11 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         (second_folder / "qwen").mkdir(parents=True)
         (second_folder / "qwen" / "model-Q4_K_M.gguf").write_bytes(b"GGUF" + bytes(128))
         restored.set_models_directory(second_folder)
-        self.assertEqual(restored.list_models()[0]["name"], "qwen/model-Q4_K_M")
+        self.assertEqual(restored.list_models()[0]["name"], "Model Q4_K_M")
 
         restored.rename_model("qwen/model-Q4_K_M.gguf", "")
         self.assertFalse(restored.list_models()[0]["is_renamed"])
-        self.assertEqual(restored.list_models()[0]["name"], "qwen/model-Q4_K_M")
+        self.assertEqual(restored.list_models()[0]["name"], "Model Q4_K_M")
 
 
 class LlamaRuntimeOwnershipTests(unittest.TestCase):

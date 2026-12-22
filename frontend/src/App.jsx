@@ -5,8 +5,11 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "
 const IS_DESKTOP_BUILD = import.meta.env.MODE === "desktop";
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
 const DEFAULT_MODEL_SETTINGS = Object.freeze({
-  contextLength: "10240",
+  contextLength: "8192",
   reasoningBudget: "256",
+  concurrentPredictions: "1",
+  batchSize: "512",
+  ubatchSize: "128",
   maxOutputTokens: "2048",
   thinkingMode: "auto",
   temperature: "0.7",
@@ -19,7 +22,27 @@ const DEFAULT_MODEL_SETTINGS = Object.freeze({
 function readSavedModelSettings() {
   try {
     const saved = JSON.parse(window.localStorage.getItem(MODEL_SETTINGS_STORAGE_KEY) || "{}");
-    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    if (Number(saved.__schemaVersion || 1) >= 2) return saved;
+
+    // Older installs may have been using automatic server slots and larger contexts.
+    // Migrate once to a conservative desktop baseline; users can raise values later.
+    const migrated = { ...saved, __schemaVersion: 2 };
+    Object.entries(saved).forEach(([modelId, settings]) => {
+      if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
+      const previousContext = Number(settings.contextLength);
+      migrated[modelId] = {
+        ...settings,
+        contextLength: String(Number.isFinite(previousContext)
+          ? Math.min(8192, Math.max(256, previousContext))
+          : 8192),
+        concurrentPredictions: "1",
+        batchSize: "512",
+        ubatchSize: "128",
+      };
+    });
+    window.localStorage.setItem(MODEL_SETTINGS_STORAGE_KEY, JSON.stringify(migrated));
+    return migrated;
   } catch {
     return {};
   }
@@ -382,6 +405,7 @@ export default function App() {
   const [backendAvailable, setBackendAvailable] = useState(false);
   const [selectedModel, setSelectedModel] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
+  const [modelLoading, setModelLoading] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [manageInferenceOpen, setManageInferenceOpen] = useState(false);
   const [nativeRuntimeBusy, setNativeRuntimeBusy] = useState(false);
@@ -1096,6 +1120,19 @@ export default function App() {
     }
   }
 
+  async function openSelectedModelFile() {
+    if (!currentModel || modelBusy) return;
+    try {
+      const result = await apiJson("/api/models/reveal", {
+        method: "POST",
+        body: JSON.stringify({ model: currentModel.id }),
+      });
+      setStatusMessage("Opened model file location: " + result.path);
+    } catch (error) {
+      setStatusMessage("Could not open model file location: " + error.message);
+    }
+  }
+
   async function deleteSelectedModel(event) {
     if (!currentModel || isLoaded || modelBusy) return;
     if (!(await confirmAction("Remove '" + currentModel.name + "' from Workspace model storage?", "Remove model", event))) return;
@@ -1125,7 +1162,7 @@ export default function App() {
         body: JSON.stringify({ instance_id: activeInstanceId }),
       });
     }
-    return apiJson("/api/models/load", {
+    const request = apiJson("/api/models/load", {
       method: "POST",
       body: JSON.stringify({
         model: modelId,
@@ -1135,15 +1172,26 @@ export default function App() {
         reasoning_budget: connection.runtime_provider === "native_inference"
           ? -1
           : Number(settings.reasoningBudget ?? -1),
+        ...(connection.runtime_provider !== "native_inference" ? {
+          concurrent_predictions: Number(settings.concurrentPredictions || 1),
+          batch_size: Number(settings.batchSize || 512),
+          ubatch_size: Number(settings.ubatchSize || 128),
+        } : {}),
       }),
     });
+    setModelLoading(true);
+    try {
+      return await request;
+    } finally {
+      setModelLoading(false);
+    }
   }
 
   async function renameSelectedModel() {
     if (!currentModel || modelBusy) return;
     const currentLabel = currentModel.is_renamed ? currentModel.name : "";
     const nextLabel = window.prompt(
-      "Model display name (leave empty to show its folder path)",
+      "Model display name (leave empty to restore the automatic name)",
       currentLabel,
     );
     if (nextLabel === null) return;
@@ -1155,11 +1203,22 @@ export default function App() {
         body: JSON.stringify({ model: currentModel.id, name: nextLabel }),
       });
       await refreshConnection();
-      setStatusMessage(nextLabel.trim() ? "Model display name updated." : "Original model path restored.");
+      setStatusMessage(nextLabel.trim() ? "Model display name updated." : "Automatic display name restored.");
     } catch (error) {
       setStatusMessage("Could not rename model: " + error.message);
     } finally {
       setModelBusy(false);
+    }
+  }
+
+  async function cancelModelLoad() {
+    if (!modelLoading) return;
+    setStatusMessage("Stopping model load…");
+    try {
+      const result = await apiJson("/api/models/load/cancel", { method: "POST" });
+      setStatusMessage(result.cancelling ? "Stopping model load…" : result.message || "No model load is active.");
+    } catch (error) {
+      setStatusMessage("Could not stop model loading: " + error.message);
     }
   }
 
@@ -1845,13 +1904,23 @@ export default function App() {
                   <div>
                     <strong>{currentModel.name}</strong>
                     <small className="model-original-path">{currentModel.path || currentModel.id}</small>
+                    {currentModel.duplicate_count > 0 && (
+                      <small className="model-original-path">{currentModel.duplicate_count} duplicate {currentModel.duplicate_count === 1 ? "copy" : "copies"} hidden</small>
+                    )}
                     <ModelMeta model={currentModel} />
                   </div>
                   <div className="settings-model-controls">
+                    <button className="button secondary" type="button" onClick={openSelectedModelFile} disabled={modelBusy}>
+                      Go to file
+                    </button>
                     <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
                       {currentModel.is_renamed ? "Rename" : "Set display name"}
                     </button>
-                    {isLoaded ? (
+                    {modelLoading && connection.runtime_provider !== "native_inference" ? (
+                      <button className="button stop-button" type="button" onClick={cancelModelLoad}>
+                        Stop loading
+                      </button>
+                    ) : isLoaded ? (
                       <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
                         {modelBusy ? "Working…" : "Unload"}
                       </button>
@@ -1875,7 +1944,7 @@ export default function App() {
                 <div className="generation-settings">
                   <div className="generation-settings-heading">
                     <h3>Generation settings</h3>
-                    <p>Saved separately for each model. Response and sampling settings apply to each message.</p>
+                    <p>Saved separately for each model. Runtime controls apply when the model is next loaded.</p>
                   </div>
                   <div className="generation-grid">
                     <label className="load-context">
@@ -1889,6 +1958,46 @@ export default function App() {
                         disabled={isLoaded || modelBusy}
                       />
                     </label>
+                    {connection.runtime_provider !== "native_inference" && (
+                      <>
+                        <label title="Number of requests the server can process concurrently. One uses the least memory.">
+                          Concurrent predictions
+                          <input
+                            type="number"
+                            min="1"
+                            max="16"
+                            step="1"
+                            value={currentModelSettings.concurrentPredictions}
+                            onChange={(event) => updateModelSettings({ concurrentPredictions: event.target.value })}
+                            disabled={isLoaded || modelBusy}
+                          />
+                        </label>
+                        <label title="Logical maximum tokens processed in one batch. Lower values reduce memory use.">
+                          Batch size
+                          <input
+                            type="number"
+                            min="32"
+                            max="8192"
+                            step="32"
+                            value={currentModelSettings.batchSize}
+                            onChange={(event) => updateModelSettings({ batchSize: event.target.value })}
+                            disabled={isLoaded || modelBusy}
+                          />
+                        </label>
+                        <label title="Physical maximum tokens processed at once. Keep this at or below the batch size.">
+                          Micro-batch size
+                          <input
+                            type="number"
+                            min="32"
+                            max={Number(currentModelSettings.batchSize) || 8192}
+                            step="32"
+                            value={currentModelSettings.ubatchSize}
+                            onChange={(event) => updateModelSettings({ ubatchSize: event.target.value })}
+                            disabled={isLoaded || modelBusy}
+                          />
+                        </label>
+                      </>
+                    )}
                     {connection.runtime_provider !== "native_inference" && (
                       <label className="reasoning-budget-control">
                         <span>

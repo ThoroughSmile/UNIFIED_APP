@@ -512,7 +512,10 @@ async def get_runtime_snapshot() -> dict:
                 "temperature", "top_p", "top_k", "min_p", "repeat_penalty",
                 "max_output_tokens", "thinking_mode", "system_prompt",
             }),
-            model_load_options=frozenset({"context_length", "threads", "reasoning_budget"}),
+            model_load_options=frozenset({
+                "context_length", "threads", "reasoning_budget",
+                "concurrent_predictions", "batch_size", "ubatch_size",
+            }),
         )
         api_mode = "openai_compatible" if runtime.get("ready") else "unavailable"
         if not runtime.get("installed"):
@@ -659,6 +662,13 @@ class ModelLoadRequest(BaseModel):
     model: str = Field(min_length=1)
     context_length: int | None = Field(default=None, ge=256, le=1048576)
     reasoning_budget: int = Field(default=-1, ge=-1, le=32768)
+    concurrent_predictions: int = Field(default=1, ge=1, le=16)
+    batch_size: int = Field(default=512, ge=32, le=8192)
+    ubatch_size: int = Field(default=128, ge=32, le=8192)
+
+
+class ModelRevealRequest(BaseModel):
+    model: str = Field(min_length=1)
 
 
 class ModelRenameRequest(BaseModel):
@@ -839,6 +849,17 @@ async def set_models_directory(request: ModelDirectoryRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.post("/api/models/reveal")
+async def reveal_model(request: ModelRevealRequest) -> dict:
+    try:
+        result = await asyncio.to_thread(
+            llama_runtime_manager.reveal_model_in_file_manager, request.model
+        )
+        return {"success": True, **result}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/models/rename")
 async def rename_model(request: ModelRenameRequest) -> dict:
     try:
@@ -885,6 +906,16 @@ async def delete_model(model_id: str) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@app.post("/api/models/load/cancel")
+async def cancel_model_load() -> dict:
+    if native_inference_runtime_manager.selected_provider == "native_inference":
+        raise HTTPException(
+            status_code=409,
+            detail="This inference provider does not expose a model-load cancellation control.",
+        )
+    return {"success": True, **llama_runtime_manager.cancel_startup()}
+
+
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
     selected_provider = native_inference_runtime_manager.selected_provider
@@ -914,8 +945,11 @@ async def load_model(request: ModelLoadRequest) -> dict:
             result = await asyncio.to_thread(
                 llama_runtime_manager.start_model,
                 request.model,
-                context_length=request.context_length or 10_240,
+                context_length=request.context_length or 8_192,
                 reasoning_budget=request.reasoning_budget,
+                concurrent_predictions=request.concurrent_predictions,
+                batch_size=request.batch_size,
+                ubatch_size=request.ubatch_size,
             )
     except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
