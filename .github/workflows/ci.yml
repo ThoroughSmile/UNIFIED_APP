@@ -11,12 +11,12 @@ permissions:
 
 jobs:
   backend-tests:
-    name: Backend tests (\${{ matrix.os }})
+    name: Backend tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-    runs-on: \${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -70,6 +70,8 @@ jobs:
           if ($script -notmatch 'if \(\$IncludeCustomEngine\)') {
             throw "Custom engine operations must be conditional."
           }
-          if ($script -match '(?m)^\s*\$EngineRepositoryPath = Select-EngineRepository') {
-            throw "Default release build must not invoke the custom engine folder picker."
+          $guardPosition = $script.IndexOf('if ($IncludeCustomEngine) {', [StringComparison]::Ordinal)
+          $pickerPosition = $script.IndexOf('$EngineRepositoryPath = Select-EngineRepository', [StringComparison]::Ordinal)
+          if ($guardPosition -lt 0 -or $pickerPosition -lt $guardPosition) {
+            throw "The custom engine folder picker must be guarded by the optional-engine switch."
           }
