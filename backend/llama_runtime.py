@@ -965,6 +965,20 @@ class LlamaCppRuntimeManager:
             return int(listener.getsockname()[1])
 
     @staticmethod
+    def _startup_timeout_for_size(model_size_bytes: int, base_timeout: float) -> float:
+        """Allow large memory-mapped GGUF files more time to fault in on CPU-only PCs."""
+        size_gib = max(0.0, float(model_size_bytes)) / (1024 ** 3)
+        size_based_timeout = 120.0 + (size_gib * 60.0)
+        return max(float(base_timeout), min(900.0, size_based_timeout))
+
+    @staticmethod
+    def _available_memory_bytes() -> int | None:
+        try:
+            return int(psutil.virtual_memory().available)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
+
+    @staticmethod
     def build_launch_arguments(
         binary: str | Path,
         model_path: str | Path,
@@ -990,6 +1004,9 @@ class LlamaCppRuntimeManager:
             "--parallel", str(concurrent_predictions),
             "--batch-size", str(batch_size),
             "--ubatch-size", str(ubatch_size),
+            # Quantized KV cache halves cache memory versus the llama.cpp f16 default.
+            "--cache-type-k", "q8_0",
+            "--cache-type-v", "q8_0",
             "--jinja",
         ]
         if reasoning_budget >= 0:
@@ -1050,11 +1067,27 @@ class LlamaCppRuntimeManager:
                 ubatch_size=ubatch_size,
             )
             safe_log_name = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:16]
-            log_path = self.logs_directory / f"llama-server-{safe_log_name}.log"
+            # Keep attempts separate so an old timeout cannot masquerade as the current log.
+            log_path = self.logs_directory / (
+                f"llama-server-{safe_log_name}-{time.time_ns()}.log"
+            )
+            model_size_bytes = model_path.stat().st_size
+            model_size_gib = model_size_bytes / (1024 ** 3)
+            effective_startup_timeout = self._startup_timeout_for_size(
+                model_size_bytes, self.startup_timeout
+            )
             startup_cancel_event = threading.Event()
             self._startup_cancel_event = startup_cancel_event
             try:
-                self._log_handle = log_path.open("a", encoding="utf-8", errors="replace")
+                self._log_handle = log_path.open("w", encoding="utf-8", errors="replace")
+                self._log_handle.write(
+                    f"Workspace load attempt: model={model_id}; "
+                    f"file_size={model_size_gib:.2f} GiB; "
+                    f"startup_timeout={effective_startup_timeout:.0f}s; "
+                    f"ctx={context_length}; batch={batch_size}; ubatch={ubatch_size}; "
+                    "KV cache=Q8_0/Q8_0\n"
+                )
+                self._log_handle.flush()
                 creationflags = 0
                 if os.name == "nt":
                     creationflags = (
@@ -1088,7 +1121,11 @@ class LlamaCppRuntimeManager:
                 self._load_started_at = time.monotonic()
                 self._last_error = None
                 self._write_process_record()
-                deadline = time.monotonic() + self.startup_timeout
+                deadline = time.monotonic() + effective_startup_timeout
+                memory_pressure_since: float | None = None
+                available_memory_bytes: int | None = None
+                memory_pressure_threshold = 384 * 1024 * 1024
+                memory_pressure_grace = 20.0
                 while time.monotonic() < deadline:
                     if startup_cancel_event.is_set():
                         raise LlamaRuntimeError("Model loading was cancelled.")
@@ -1097,6 +1134,26 @@ class LlamaCppRuntimeManager:
                             "llama-server exited while loading the model. Recent log output: "
                             + self._read_log_tail(log_path)
                         )
+                    available_memory_bytes = self._available_memory_bytes()
+                    now = time.monotonic()
+                    if (
+                        available_memory_bytes is not None
+                        and available_memory_bytes < memory_pressure_threshold
+                    ):
+                        if memory_pressure_since is None:
+                            memory_pressure_since = now
+                        elif now - memory_pressure_since >= memory_pressure_grace:
+                            raise LlamaRuntimeError(
+                                "Model loading was stopped to protect the system: available system "
+                                f"RAM stayed below {memory_pressure_threshold // (1024 * 1024)} MiB "
+                                f"for {memory_pressure_grace:.0f} seconds. This GGUF is "
+                                f"{model_size_gib:.2f} GiB. Close memory-heavy apps or retry with "
+                                "a smaller context (2,048), batch (128), and micro-batch (32), "
+                                "or use a smaller model quantization."
+                            )
+                    else:
+                        memory_pressure_since = None
+
                     if self._probe_health():
                         if startup_cancel_event.is_set():
                             raise LlamaRuntimeError("Model loading was cancelled.")
@@ -1109,9 +1166,21 @@ class LlamaCppRuntimeManager:
                             "already_loaded": False,
                         }
                     self.sleep(0.5)
+                available_gib = (
+                    available_memory_bytes / (1024 ** 3)
+                    if available_memory_bytes is not None else None
+                )
+                memory_detail = (
+                    f" Available system RAM at timeout: {available_gib:.2f} GiB."
+                    if available_gib is not None else ""
+                )
                 raise LlamaRuntimeError(
-                    "llama-server did not become ready before the startup timeout. Recent log output: "
-                    + self._read_log_tail(log_path)
+                    f"llama-server did not become ready after "
+                    f"{effective_startup_timeout / 60:.1f} minutes. "
+                    f"The model file is {model_size_gib:.2f} GiB.{memory_detail} "
+                    "If system RAM is limited, try context 2,048, batch 128, "
+                    "and micro-batch 32. "
+                    "Recent log output: " + self._read_log_tail(log_path)
                 )
             except Exception as error:
                 self._last_error = str(error)

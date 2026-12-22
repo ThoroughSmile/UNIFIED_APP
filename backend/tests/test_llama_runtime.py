@@ -322,8 +322,25 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "--parallel", "1",
             "--batch-size", "512",
             "--ubatch-size", "128",
+            "--cache-type-k", "q8_0",
+            "--cache-type-v", "q8_0",
             "--jinja",
         ])
+
+    def test_large_models_receive_a_size_based_startup_timeout(self):
+        gib = 1024 ** 3
+        self.assertEqual(
+            self.manager._startup_timeout_for_size(2 * gib, 240.0),
+            240.0,
+        )
+        self.assertGreater(
+            self.manager._startup_timeout_for_size(9 * gib, 240.0),
+            600.0,
+        )
+        self.assertEqual(
+            self.manager._startup_timeout_for_size(40 * gib, 240.0),
+            900.0,
+        )
 
     def test_reasoning_budget_is_passed_to_llama_server_when_configured(self):
         args = self.manager.build_launch_arguments(
