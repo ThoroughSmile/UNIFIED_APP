@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import io
 import json
 import os
 import sqlite3
@@ -7,6 +8,8 @@ import threading
 import traceback
 import stat
 import uuid
+import zipfile
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,6 +106,108 @@ DATABASE_PATH = Path(
     os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
 ).expanduser()
 HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+
+
+CHAT_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024
+CHAT_ATTACHMENT_MAX_TEXT_CHARACTERS = 60_000
+CHAT_ATTACHMENT_MAX_PDF_PAGES = 500
+CHAT_ATTACHMENT_TEXT_EXTENSIONS = {
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl",
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".htm", ".css",
+    ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".log",
+    ".sql", ".sh", ".bash", ".bat", ".cmd", ".ps1", ".c", ".h", ".hpp",
+    ".cpp", ".rs", ".go", ".java", ".rb", ".php", ".swift", ".kt",
+    ".ipynb",
+}
+
+
+def extract_chat_attachment_text(filename: str, payload: bytes) -> dict[str, Any]:
+    """Extract bounded text from supported local chat document formats."""
+    safe_name = str(filename or "attachment").replace(chr(92), "/").split("/")[-1].strip()
+    if not safe_name or len(safe_name) > 180:
+        raise HTTPException(status_code=422, detail="The attachment filename is invalid.")
+    extension = Path(safe_name).suffix.casefold()
+    if extension not in CHAT_ATTACHMENT_TEXT_EXTENSIONS | {".pdf", ".docx"}:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported file type. Upload a text document, PDF, Word DOCX, or source file.",
+        )
+    if not payload:
+        raise HTTPException(status_code=422, detail="The selected file is empty.")
+    if len(payload) > CHAT_ATTACHMENT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Each attachment must be 15 MB or smaller.")
+
+    try:
+        if extension in CHAT_ATTACHMENT_TEXT_EXTENSIONS:
+            extracted = payload.decode("utf-8-sig")
+            if chr(0) in extracted:
+                raise HTTPException(status_code=422, detail="The selected file is not a valid UTF-8 text document.")
+        elif extension == ".docx":
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                try:
+                    document_info = archive.getinfo("word/document.xml")
+                except KeyError as error:
+                    raise HTTPException(status_code=422, detail="The Word document does not contain readable document text.") from error
+                if document_info.file_size > CHAT_ATTACHMENT_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="The extracted Word document is too large.")
+                document_xml = archive.read(document_info)
+            root = ET.fromstring(document_xml)
+            word_namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            paragraphs = []
+            for paragraph in root.iter(word_namespace + "p"):
+                paragraph_text = "".join(
+                    node.text or "" for node in paragraph.iter(word_namespace + "t")
+                )
+                if paragraph_text.strip():
+                    paragraphs.append(paragraph_text)
+            extracted = chr(10).join(paragraphs)
+        else:
+            try:
+                from pypdf import PdfReader
+            except ImportError as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail="PDF extraction support is unavailable. Reinstall Workspace dependencies to enable it.",
+                ) from error
+            reader = PdfReader(io.BytesIO(payload), strict=False)
+            if reader.is_encrypted:
+                try:
+                    decrypted = reader.decrypt("")
+                except Exception:
+                    decrypted = 0
+                if not decrypted:
+                    raise HTTPException(status_code=422, detail="Password-protected PDFs cannot be attached.")
+            if len(reader.pages) > CHAT_ATTACHMENT_MAX_PDF_PAGES:
+                raise HTTPException(status_code=413, detail="PDF attachments are limited to 500 pages.")
+            extracted = (chr(10) * 2).join(page.extract_text() or "" for page in reader.pages)
+    except HTTPException:
+        raise
+    except (UnicodeDecodeError, zipfile.BadZipFile, ET.ParseError) as error:
+        raise HTTPException(status_code=422, detail="Workspace could not read this document. Check that the file is valid.") from error
+    except Exception as error:
+        raise HTTPException(status_code=422, detail="Workspace could not extract readable text from this document.") from error
+
+    extracted = extracted.strip()
+    if not extracted:
+        detail = (
+            "This PDF contains no selectable text. Scanned pages and images are not supported yet."
+            if extension == ".pdf"
+            else "No readable text was found in this document."
+        )
+        raise HTTPException(status_code=422, detail=detail)
+    if len(extracted) > CHAT_ATTACHMENT_MAX_TEXT_CHARACTERS:
+        raise HTTPException(
+            status_code=413,
+            detail="The extracted document exceeds the 60,000-character limit. Split it into smaller files.",
+        )
+    return {
+        "name": safe_name,
+        "extension": extension,
+        "size_bytes": len(payload),
+        "extracted_characters": len(extracted),
+        "text": extracted,
+    }
+
 
 app = FastAPI(title=APP_NAME, version="0.3.0")
 
@@ -877,6 +982,19 @@ async def import_model(file: UploadFile = File(...)) -> dict:
         return {"success": True, "model": result}
     except LlamaRuntimeError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        await file.close()
+
+
+@app.post("/api/chat/attachments/extract")
+async def extract_chat_attachment(file: UploadFile = File(...)) -> dict:
+    try:
+        filename = file.filename or "attachment"
+        payload = await file.read(CHAT_ATTACHMENT_MAX_BYTES + 1)
+        if len(payload) > CHAT_ATTACHMENT_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Each attachment must be 15 MB or smaller.")
+        attachment = await asyncio.to_thread(extract_chat_attachment_text, filename, payload)
+        return {"success": True, "attachment": attachment}
     finally:
         await file.close()
 

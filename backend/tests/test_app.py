@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import threading
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -728,6 +730,44 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(response.json()["model"]["id"], "qwen-test.gguf")
         importer.assert_called_once()
         self.assertEqual(importer.call_args.args[1], "qwen-test.gguf")
+
+    def test_chat_attachment_endpoint_extracts_utf8_text(self):
+        response = self.client.post(
+            "/api/chat/attachments/extract",
+            files={"file": ("notes.md", b"# Notes" + bytes([10]) + b"Useful project context.", "text/markdown")},
+        )
+        self.assertEqual(response.status_code, 200)
+        attachment = response.json()["attachment"]
+        self.assertEqual(attachment["name"], "notes.md")
+        self.assertEqual(attachment["text"], "# Notes" + chr(10) + "Useful project context.")
+        self.assertEqual(attachment["extracted_characters"], len(attachment["text"]))
+
+    def test_chat_attachment_endpoint_extracts_word_document_text(self):
+        document = io.BytesIO()
+        word_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:p><w:r><w:t>Workspace document text</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>'
+        )
+        with zipfile.ZipFile(document, "w") as archive:
+            archive.writestr("word/document.xml", word_xml)
+        response = self.client.post(
+            "/api/chat/attachments/extract",
+            files={"file": ("project.docx", document.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["attachment"]["text"],
+            "Workspace document text" + chr(10) + "Second paragraph",
+        )
+
+    def test_chat_attachment_endpoint_rejects_unsupported_image_files(self):
+        response = self.client.post(
+            "/api/chat/attachments/extract",
+            files={"file": ("screenshot.png", b"not-an-image", "image/png")},
+        )
+        self.assertEqual(response.status_code, 415)
 
     def test_model_load_starts_workspace_managed_llama_server(self):
         runtime = {

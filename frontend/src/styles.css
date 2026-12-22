@@ -200,6 +200,23 @@ textarea { line-height: 1.6; resize: vertical; }
 .chat-composer { border: 1px solid #3a3a48; border-radius: 11px; background: #1c1d25; padding: 11px; }
 .chat-composer:focus-within { border-color: #655da1; }
 .chat-composer textarea { display: block; width: 100%; border: 0; outline: 0; background: transparent; min-height: 58px; max-height: 200px; resize: vertical; }
+
+.chat-file-input { display: none; }
+.chat-attach-button { min-width: 34px; padding-left: 9px; padding-right: 9px; font-size: 17px; line-height: 1; }
+.chat-pending-attachments { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 0 3px; }
+.chat-attachment-chip { display: flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid #393946; border-radius: 7px; background: #22232d; }
+.chat-attachment-icon { color: #aaa0e5; font-size: 13px; }
+.chat-attachment-label { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.chat-attachment-label strong { color: #d7d5e1; font-size: 10px; font-weight: 550; overflow-wrap: anywhere; }
+.chat-attachment-label small { color: #858594; font-size: 9px; }
+.chat-attachment-remove { border: 0; background: transparent; color: #aaa8b8; padding: 2px 4px; font-size: 15px; }
+.chat-attachment-remove:hover { color: #f0b0b6; }
+.chat-attachment-status { color: #aaa0e5; font-size: 10px; margin: 7px 2px 2px; }
+.message-attachments { display: grid; gap: 6px; margin-top: 9px; }
+.message-attachment { border: 1px solid #343541; border-radius: 7px; background: #1b1c25; overflow: hidden; }
+.message-attachment summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; color: #d0cede; font-size: 10px; cursor: pointer; }
+.message-attachment summary small { color: #858594; font-size: 9px; }
+.message-attachment pre { max-height: 280px; overflow: auto; margin: 0; padding: 9px 10px; border-top: 1px solid #343541; color: #b9b8c5; font: 10px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-bottom { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 8px; }
 .chat-footer-controls { flex: 1 1 auto; min-width: 0; }
 .context-usage-indicator {
@@ -473,6 +490,8 @@ textarea { line-height: 1.6; resize: vertical; }
   background: #23232f;
 }
 .settings-model-name { overflow-wrap: anywhere; font-size: 11px; font-weight: 600; }
+.settings-model-identity { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.settings-model-path { color: #777786; font-size: 9px; line-height: 1.35; overflow-wrap: anywhere; }
 .settings-model-size { color: #858594; font-size: 10px; }
 .settings-model-item .model-state { font-size: 9px; white-space: nowrap; }
 .settings-selected-model {

@@ -738,28 +738,6 @@ class LlamaCppRuntimeManager:
         label = " ".join(words).strip() or stem
         return f"{label} {quantization}" if quantization else label
 
-    @staticmethod
-    def _model_duplicate_identity(path: Path) -> tuple[str, str | None]:
-        """Return a filename-based identity and optional quantization for duplicate detection."""
-        stem = path.stem
-        match = re.search(
-            r"(?:[-_. ]+)(Q[0-9]+(?:_[A-Z0-9]+)+)$", stem, re.IGNORECASE
-        )
-        quantization = match.group(1).upper() if match else None
-        base = stem[:match.start()].strip(" -_.") if match else stem
-        identity = re.sub(r"[^a-z0-9]+", "", base.casefold())
-        return identity, quantization
-
-    @staticmethod
-    def _duplicate_preference(model: dict[str, Any]) -> tuple[int, int, int, int]:
-        """Prefer loaded or user-renamed copies, then the most informative filename."""
-        return (
-            int(bool(model.get("is_loaded"))),
-            int(bool(model.get("is_renamed"))),
-            int(bool(model.get("quantization"))),
-            len(str(model.get("id") or "")),
-        )
-
     def _model_display_names_for_folder(self) -> dict[str, str]:
         document = self._read_model_display_names_document()
         raw = document["folders"].get(str(self.models_directory.resolve()), {})
@@ -806,7 +784,7 @@ class LlamaCppRuntimeManager:
             return {"id": model_id, "name": name or default_name, "path": model_id, "is_renamed": bool(name)}
 
     def list_models(self) -> list[dict[str, Any]]:
-        """Discover loadable GGUF models and collapse duplicate copies in the inventory."""
+        """Discover every safe, loadable GGUF file without hiding similar copies."""
         models: list[dict[str, Any]] = []
         display_names = self._model_display_names_for_folder()
         root = self.models_directory.resolve()
@@ -832,6 +810,9 @@ class LlamaCppRuntimeManager:
                     resolved = path.resolve(strict=True)
                     if not resolved.is_relative_to(root):
                         continue
+
+                    # The relative path is the stable identity. Never collapse files based
+                    # on approximate names or sizes: separate copies can be different models.
                     model_id = relative.as_posix()
                     entry = self._model_entry(
                         resolved,
@@ -841,42 +822,18 @@ class LlamaCppRuntimeManager:
                     if model_id in display_names:
                         entry["name"] = display_names[model_id]
                         entry["is_renamed"] = True
-
-                    identity, quantization = self._model_duplicate_identity(resolved)
-                    duplicate_index = None
-                    for index, existing in enumerate(models):
-                        existing_path = root.joinpath(*str(existing["id"]).split("/"))
-                        existing_identity, existing_quantization = self._model_duplicate_identity(existing_path)
-                        if identity != existing_identity:
-                            continue
-                        if quantization and existing_quantization and quantization != existing_quantization:
-                            continue
-                        existing_size = int(existing.get("size_bytes") or 0)
-                        candidate_size = int(entry.get("size_bytes") or 0)
-                        largest = max(existing_size, candidate_size)
-                        if largest and abs(existing_size - candidate_size) / largest <= 0.005:
-                            duplicate_index = index
-                            break
-
-                    if duplicate_index is None:
-                        models.append(entry)
-                        continue
-
-                    existing = models[duplicate_index]
-                    previous_duplicates = list(existing.get("duplicate_paths") or [])
-                    if self._duplicate_preference(entry) > self._duplicate_preference(existing):
-                        entry["duplicate_paths"] = previous_duplicates + [existing["id"]]
-                        entry["duplicate_count"] = len(entry["duplicate_paths"])
-                        models[duplicate_index] = entry
-                    else:
-                        previous_duplicates.append(entry["id"])
-                        existing["duplicate_paths"] = previous_duplicates
-                        existing["duplicate_count"] = len(previous_duplicates)
+                    models.append(entry)
                 except (OSError, ValueError):
                     continue
         except OSError:
             return []
-        return sorted(models, key=lambda item: (str(item.get("name", "")).casefold(), str(item.get("id", "")).casefold()))
+        return sorted(
+            models,
+            key=lambda item: (
+                str(item.get("name", "")).casefold(),
+                str(item.get("id", "")).casefold(),
+            ),
+        )
 
     @staticmethod
     def _model_entry(

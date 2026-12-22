@@ -226,7 +226,7 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             "Qwen 2.5 Coder 14B Instruct Q4_K_M",
         )
 
-    def test_model_inventory_hides_projectors_and_collapses_duplicate_copies(self):
+    def test_model_inventory_keeps_duplicate_copies_as_independent_models(self):
         selected = Path(self.temp.name) / "lmstudio-models"
         canonical = selected / "lmstudio-community" / "Qwen3.5-4B-GGUF" / "Qwen3.5-4B-Q4_K_M.gguf"
         canonical.parent.mkdir(parents=True)
@@ -238,11 +238,26 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         self.manager.set_models_directory(selected)
 
         models = self.manager.list_models()
+        models_by_id = {model["id"]: model for model in models}
 
-        self.assertEqual(len(models), 1)
-        self.assertEqual(models[0]["id"], "lmstudio-community/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
-        self.assertEqual(models[0]["name"], "Qwen 3.5 4B Q4_K_M")
-        self.assertEqual(models[0]["duplicate_count"], 1)
+        self.assertEqual(len(models), 2)
+        self.assertEqual(
+            set(models_by_id),
+            {
+                "lmstudio-community/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
+                "qwen 3.5-4b.gguf",
+            },
+        )
+        self.assertEqual(
+            models_by_id["lmstudio-community/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf"]["name"],
+            "Qwen 3.5 4B Q4_K_M",
+        )
+        self.assertTrue(all("duplicate_count" not in model for model in models))
+
+        self.manager.rename_model("qwen 3.5-4b.gguf", "Renamed 4B copy")
+        renamed = {model["id"]: model for model in self.manager.list_models()}
+        self.assertEqual(len(renamed), 2)
+        self.assertEqual(renamed["qwen 3.5-4b.gguf"]["name"], "Renamed 4B copy")
 
     def test_health_check_accepts_llama_server_ready_without_comparing_storage_id_to_api_alias(self):
         self.manager._base_url = "http://127.0.0.1:12345"
