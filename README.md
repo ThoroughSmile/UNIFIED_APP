@@ -63,7 +63,7 @@ Requirements:
 - Node.js 22.16 or newer.
 - Rust 1.94 or newer with the `x86_64-pc-windows-msvc` host toolchain (install through [rustup](https://rustup.rs)).
 - Visual Studio 2022 or newer Build Tools with the **Desktop development with C++** workload.
-- CMake 3.24 or newer for the native inference engine package.
+- CMake 3.24 or newer is only needed for the optional Custom Inference Engine build (`-IncludeCustomEngine`).
 
 1. Run `setup.bat` to install or update Python, the desktop sidecar builder, and frontend dependencies.
 2. Ensure Rust 1.94+ is installed and available on PATH.
