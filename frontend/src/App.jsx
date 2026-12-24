@@ -456,6 +456,8 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("");
   const [hiddenModels, setHiddenModels] = useState([]);
   const [modelRemovalDialogOpen, setModelRemovalDialogOpen] = useState(false);
+  const [gpuDeviceStatus, setGpuDeviceStatus] = useState(null);
+  const [gpuDeviceBusy, setGpuDeviceBusy] = useState(false);
   const [modelBusy, setModelBusy] = useState(false);
   const [modelLoading, setModelLoading] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
@@ -534,6 +536,23 @@ export default function App() {
       return null;
     }
   }, []);
+
+  async function detectGpuDevices() {
+    if (gpuDeviceBusy) return;
+    setGpuDeviceBusy(true);
+    try {
+      const data = await apiJson("/api/runtime/devices");
+      setGpuDeviceStatus(data);
+    } catch (error) {
+      setGpuDeviceStatus({
+        available: false,
+        devices: [],
+        message: "Could not detect GPU devices: " + error.message,
+      });
+    } finally {
+      setGpuDeviceBusy(false);
+    }
+  }
 
   const refreshHiddenModels = useCallback(async () => {
     try {
@@ -2094,22 +2113,43 @@ export default function App() {
                   </div>
                   {connection.runtime_provider === "native_inference" ? (
                     <p className="inline-hint">The Custom Inference Engine currently runs on CPU and does not expose GPU offloading. Select llama.cpp to use this control.</p>
-                  ) : currentModel ? (
-                    <label className="gpu-offload-control">
-                      <span>GPU layers <strong>{Number(currentModelSettings.gpuLayers) || 0}</strong></span>
-                      <input
-                        type="range"
-                        min="0"
-                        max="512"
-                        step="1"
-                        value={Number(currentModelSettings.gpuLayers) || 0}
-                        onChange={(event) => updateModelSettings({ gpuLayers: event.target.value })}
-                        disabled={isLoaded || modelBusy}
-                      />
-                      <small>0 = CPU only. Higher values offload more layers. The setting applies the next time this model is loaded; actual offload depends on the installed llama.cpp GPU backend and available VRAM.</small>
-                    </label>
                   ) : (
-                    <p className="inline-hint">Select a model in Settings to configure its GPU layer offload.</p>
+                    <>
+                      <div className="gpu-device-actions">
+                        <button className="button secondary" type="button" onClick={detectGpuDevices} disabled={gpuDeviceBusy || !connection.runtime_providers?.llama_cpp?.installed}>
+                          {gpuDeviceBusy ? "Detecting devices…" : "Detect GPU devices"}
+                        </button>
+                        {gpuDeviceStatus?.available
+                          ? <span>{gpuDeviceStatus.devices.length} GPU device{gpuDeviceStatus.devices.length === 1 ? "" : "s"} detected</span>
+                          : gpuDeviceStatus
+                            ? <span>{gpuDeviceStatus.message || "No GPU devices detected."}</span>
+                            : <span>Detection has not been run yet.</span>}
+                      </div>
+                      {gpuDeviceStatus?.available && (
+                        <ul className="gpu-device-list">
+                          {gpuDeviceStatus.devices.map((device) => (
+                            <li key={device.id}><strong>{device.id}</strong> · {device.name}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {currentModel ? (
+                        <label className="gpu-offload-control">
+                          <span>GPU layers <strong>{Number(currentModelSettings.gpuLayers) || 0}</strong></span>
+                          <input
+                            type="range"
+                            min="0"
+                            max="512"
+                            step="1"
+                            value={Number(currentModelSettings.gpuLayers) || 0}
+                            onChange={(event) => updateModelSettings({ gpuLayers: event.target.value })}
+                            disabled={isLoaded || modelBusy || !gpuDeviceStatus?.available}
+                          />
+                          <small>0 = CPU only. Higher values offload more layers. Applies the next time this model is loaded. Actual capacity depends on available GPU memory.</small>
+                        </label>
+                      ) : (
+                        <p className="inline-hint">Select a model in Settings to configure its GPU layer offload.</p>
+                      )}
+                    </>
                   )}
                 </div>
                 {connection.runtime?.running && (
