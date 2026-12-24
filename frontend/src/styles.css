@@ -988,3 +988,26 @@ textarea { line-height: 1.6; resize: vertical; }
   font-size: 9px;
   line-height: 1.5;
 }
+
+
+.gpu-device-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.gpu-device-actions > span {
+  color: #92919f;
+  font-size: 9px;
+  line-height: 1.5;
+}
+.gpu-device-list {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 17px;
+  color: #aaa9b8;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.gpu-device-list strong { color: #c8c0f7; }
