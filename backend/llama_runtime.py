@@ -830,7 +830,7 @@ class LlamaCppRuntimeManager:
         temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
         try:
             temporary.write_text(
-                json.dumps(document, ensure_ascii=False, indent=2) + "\\n",
+                json.dumps(document, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
             if os.name != "nt":
