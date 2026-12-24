@@ -33,6 +33,7 @@ from runtime_adapters import (
 )
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
+from gpu_devices import detect_system_gpu_devices
 from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
 
 from mcp_services import (
@@ -651,7 +652,8 @@ async def get_runtime_snapshot() -> dict:
                 "installed": bool(native_status.get("installed")),
                 "running": bool(native_status.get("running")),
                 "version": native_status.get("runtime_version"),
-            },
+                "backend": native_status.get("backend", "cpu"),
+                "gpu_supported": bool(native_status.get("gpu_supported", False)),            },
         },
         "supports_model_management": bool(runtime.get("installed")),
         "runtime_capabilities": runtime_capability_payload,
@@ -778,7 +780,6 @@ class ModelLoadRequest(BaseModel):
     concurrent_predictions: int = Field(default=1, ge=1, le=16)
     batch_size: int = Field(default=512, ge=32, le=8192)
     ubatch_size: int = Field(default=128, ge=32, le=8192)
-    gpu_layers: int = Field(default=0, ge=0, le=512)
 
 
 class ModelRevealRequest(BaseModel):
@@ -1067,12 +1068,9 @@ async def delete_model(model_id: str) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
-@app.get("/api/runtime/devices")
-async def runtime_devices() -> dict:
-    try:
-        return await asyncio.to_thread(llama_runtime_manager.list_devices)
-    except LlamaRuntimeError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+@app.get("/api/hardware/gpus")
+async def hardware_gpus() -> dict:
+    return await asyncio.to_thread(detect_system_gpu_devices)
 
 
 @app.post("/api/models/load/cancel")
@@ -1119,7 +1117,6 @@ async def load_model(request: ModelLoadRequest) -> dict:
                 concurrent_predictions=request.concurrent_predictions,
                 batch_size=request.batch_size,
                 ubatch_size=request.ubatch_size,
-                gpu_layers=request.gpu_layers,
             )
     except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

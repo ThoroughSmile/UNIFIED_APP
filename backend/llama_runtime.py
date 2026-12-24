@@ -1066,7 +1066,6 @@ class LlamaCppRuntimeManager:
         *,
         context_length: int,
         threads: int,
-        gpu_layers: int = 0,
         reasoning_budget: int = -1,
         concurrent_predictions: int = 1,
         batch_size: int = 512,
@@ -1079,7 +1078,7 @@ class LlamaCppRuntimeManager:
             "--port", str(port),
             "--ctx-size", str(context_length),
             "--threads", str(threads),
-            "--n-gpu-layers", str(gpu_layers),
+            "--n-gpu-layers", "0",
             "--alias", Path(model_path).name,
             "--parallel", str(concurrent_predictions),
             "--batch-size", str(batch_size),
@@ -1093,81 +1092,12 @@ class LlamaCppRuntimeManager:
             arguments.extend(["--reasoning-budget", str(reasoning_budget)])
         return arguments
 
-    @staticmethod
-    def _parse_gpu_devices(output: str) -> list[dict[str, str]]:
-        """Parse named accelerator devices from llama.cpp --list-devices output."""
-        devices = []
-        for line in str(output or "").splitlines():
-            match = re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]*\d+)\s*:\s*(.+?)\s*$", line)
-            if not match:
-                continue
-            device_id, device_name = match.groups()
-            if device_id.casefold().startswith("cpu"):
-                continue
-            devices.append({"id": device_id, "name": device_name})
-        return devices
-
-    def list_devices(self) -> dict[str, Any]:
-        """Ask the selected llama.cpp binary which accelerator devices it can use."""
-        binary = self.binary_path
-        if binary is None:
-            return {
-                "available": False,
-                "devices": [],
-                "message": "llama.cpp is not installed.",
-                "output": "",
-            }
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if os.name == "nt" else 0
-        )
-        try:
-            result = subprocess.run(
-                [str(binary), "--list-devices"],
-                cwd=str(binary.parent),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=12.0,
-                shell=False,
-                creationflags=creationflags,
-            )
-        except subprocess.TimeoutExpired as error:
-            output = error.stdout or ""
-            if isinstance(output, bytes):
-                output = output.decode("utf-8", errors="replace")
-            return {
-                "available": False,
-                "devices": [],
-                "message": "GPU device detection timed out.",
-                "output": str(output)[-6_000:],
-            }
-        except OSError as error:
-            raise LlamaRuntimeError(f"Could not query llama.cpp GPU devices: {error}") from error
-
-        output = (result.stdout or "").strip()
-        devices = self._parse_gpu_devices(output)
-        available = bool(devices) and result.returncode == 0
-        return {
-            "available": available,
-            "devices": devices if available else [],
-            "message": (
-                None if available
-                else "This llama.cpp build did not report a usable GPU device. A GPU-enabled backend is required for offloading."
-            ),
-            "output": output[-6_000:],
-        }
-
     def start_model(
         self,
         model_id: str,
         *,
         context_length: int = 8_192,
         threads: int | None = None,
-        gpu_layers: int = 0,
         reasoning_budget: int = -1,
         concurrent_predictions: int = 1,
         batch_size: int = 512,
@@ -1177,8 +1107,6 @@ class LlamaCppRuntimeManager:
             if context_length < 256 or context_length > 1_048_576:
                 raise LlamaRuntimeError("Context length must be between 256 and 1,048,576 tokens.")
             selected_threads = max(1, min(256, int(threads if threads is not None else self._default_cpu_threads())))
-            if gpu_layers < 0 or gpu_layers > 512:
-                raise LlamaRuntimeError("GPU layer count must be between 0 and 512.")
             if reasoning_budget < -1 or reasoning_budget > 32768:
                 raise LlamaRuntimeError("Reasoning token budget must be -1 or between 0 and 32,768.")
             if concurrent_predictions < 1 or concurrent_predictions > 16:
@@ -1207,7 +1135,6 @@ class LlamaCppRuntimeManager:
                 port,
                 context_length=context_length,
                 threads=selected_threads,
-                gpu_layers=gpu_layers,
                 reasoning_budget=reasoning_budget,
                 concurrent_predictions=concurrent_predictions,
                 batch_size=batch_size,
@@ -1231,7 +1158,7 @@ class LlamaCppRuntimeManager:
                     f"Workspace load attempt: model={model_id}; "
                     f"file_size={model_size_gib:.2f} GiB; "
                     f"startup_timeout={effective_startup_timeout:.0f}s; "
-                    f"ctx={context_length}; threads={selected_threads}; gpu_layers={gpu_layers}; "
+                    f"ctx={context_length}; threads={selected_threads}; backend=cpu; "
                     f"batch={batch_size}; ubatch={ubatch_size}; "
                     "KV cache=Q8_0/Q8_0\n"
                 )
@@ -1259,12 +1186,11 @@ class LlamaCppRuntimeManager:
                 self._load_config = {
                     "context_length": context_length,
                     "threads": selected_threads,
-                    "gpu_layers": gpu_layers,
                     "reasoning_budget": reasoning_budget,
                     "concurrent_predictions": concurrent_predictions,
                     "batch_size": batch_size,
                     "ubatch_size": ubatch_size,
-                    "backend": "gpu-offload-requested" if gpu_layers > 0 else "cpu",
+                    "backend": "cpu",
                 }
                 self._load_started_at = time.monotonic()
                 self._last_error = None

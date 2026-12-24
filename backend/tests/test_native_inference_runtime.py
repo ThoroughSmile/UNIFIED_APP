@@ -72,6 +72,12 @@ class NativeRuntimePackageTests(unittest.TestCase):
         }
         (self.package / "runtime-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
+    def test_status_reports_current_custom_package_as_cpu_only(self):
+        self.manager.install_package(self.package)
+        status = self.manager.status()
+        self.assertEqual(status["backend"], "cpu")
+        self.assertFalse(status["gpu_supported"])
+
     def test_install_verifies_package_and_persists_provider_choice(self):
         status = self.manager.install_package(self.package)
         self.assertTrue(status["installed"])

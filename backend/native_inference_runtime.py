@@ -638,7 +638,8 @@ class NativeInferenceRuntimeManager:
             return {
                 "provider": "Custom Inference Engine",
                 "runtime_version": manifest.get("version"),
-                "runtime_source": "workspace" if installed else None,
+                "backend": manifest.get("backend", "cpu"),
+                "gpu_supported": manifest.get("backend") not in {None, "cpu"},                "runtime_source": "workspace" if installed else None,
                 "installed": installed,
                 "running": running,
                 "ready": ready,

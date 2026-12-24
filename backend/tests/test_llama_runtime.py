@@ -350,7 +350,6 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             23456,
             context_length=8192,
             threads=4,
-            gpu_layers=0,
         )
         self.assertEqual(args, [
             "C:/Workspace/llama-server.exe",
@@ -388,33 +387,15 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         with patch("llama_runtime.psutil.cpu_count", return_value=4):
             self.assertEqual(self.manager._default_cpu_threads(), 4)
 
-    def test_gpu_device_parser_keeps_accelerators_and_ignores_cpu(self):
-        output = (
-            "Available devices:\n"
-            "  Vulkan0: AMD Radeon 530 (2048 MiB)\n"
-            "  CPU: Intel processor\n"
-        )
-        self.assertEqual(
-            self.manager._parse_gpu_devices(output),
-            [{"id": "Vulkan0", "name": "AMD Radeon 530 (2048 MiB)"}],
-        )
-
-    def test_gpu_device_parser_returns_empty_for_cpu_only_runtime(self):
-        self.assertEqual(
-            self.manager._parse_gpu_devices("Available devices:\n  CPU: Intel processor"),
-            [],
-        )
-
-    def test_launch_arguments_accept_gpu_layer_offload(self):
+    def test_launch_arguments_force_cpu_only(self):
         args = self.manager.build_launch_arguments(
             "C:/Workspace/llama-server.exe",
             "C:/Workspace/models/test.gguf",
             23456,
             context_length=8192,
             threads=4,
-            gpu_layers=27,
         )
-        self.assertEqual(args[args.index("--n-gpu-layers") + 1], "27")
+        self.assertEqual(args[args.index("--n-gpu-layers") + 1], "0")
 
     def test_reasoning_budget_is_passed_to_llama_server_when_configured(self):
         args = self.manager.build_launch_arguments(
@@ -423,7 +404,6 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             23456,
             context_length=8192,
             threads=4,
-            gpu_layers=0,
             reasoning_budget=768,
         )
         self.assertEqual(args[-2:], ["--reasoning-budget", "768"])

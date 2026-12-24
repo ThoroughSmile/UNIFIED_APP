@@ -10,7 +10,6 @@ const DEFAULT_MODEL_SETTINGS = Object.freeze({
   concurrentPredictions: "1",
   batchSize: "512",
   ubatchSize: "128",
-  gpuLayers: "0",
   maxOutputTokens: "2048",
   thinkingMode: "auto",
   temperature: "0.7",
@@ -24,16 +23,19 @@ function readSavedModelSettings() {
   try {
     const saved = JSON.parse(window.localStorage.getItem(MODEL_SETTINGS_STORAGE_KEY) || "{}");
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
-    if (Number(saved.__schemaVersion || 1) >= 2) return saved;
-
-    // Older installs may have been using automatic server slots and larger contexts.
-    // Migrate once to a conservative desktop baseline; users can raise values later.
-    const migrated = { ...saved, __schemaVersion: 2 };
+    const schemaVersion = Number(saved.__schemaVersion || 1);
+    if (schemaVersion >= 3) return saved;
+    const migrated = { ...saved, __schemaVersion: 3 };
     Object.entries(saved).forEach(([modelId, settings]) => {
       if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
+      const { gpuLayers: _legacyGpuLayers, ...cleanSettings } = settings;
+      if (schemaVersion >= 2) {
+        migrated[modelId] = cleanSettings;
+        return;
+      }
       const previousContext = Number(settings.contextLength);
       migrated[modelId] = {
-        ...settings,
+        ...cleanSettings,
         contextLength: String(Number.isFinite(previousContext)
           ? Math.min(8192, Math.max(256, previousContext))
           : 8192),
@@ -541,7 +543,7 @@ export default function App() {
     if (gpuDeviceBusy) return;
     setGpuDeviceBusy(true);
     try {
-      const data = await apiJson("/api/runtime/devices");
+      const data = await apiJson("/api/hardware/gpus");
       setGpuDeviceStatus(data);
     } catch (error) {
       setGpuDeviceStatus({
@@ -1308,10 +1310,6 @@ export default function App() {
   }
 
   async function loadModelWithSwap(modelId, settings) {
-    const requestedGpuLayers = Number(settings.gpuLayers || 0);
-    if (connection.runtime_provider !== "native_inference" && requestedGpuLayers > 0 && !gpuDeviceStatus?.available) {
-      throw new Error("Detect a supported GPU device in Advanced before loading with GPU offloading. Set GPU layers to 0 to use CPU only.");
-    }
     const activeModel = loadedModels.find((item) => item.id !== modelId);
     if (activeModel) {
       const activeInstanceId = activeModel.loaded_instances?.[0]?.id;
@@ -1337,7 +1335,6 @@ export default function App() {
           concurrent_predictions: Number(settings.concurrentPredictions || 1),
           batch_size: Number(settings.batchSize || 512),
           ubatch_size: Number(settings.ubatchSize || 128),
-          gpu_layers: Number(settings.gpuLayers || 0),
         } : {}),
       }),
     });
@@ -2070,10 +2067,10 @@ export default function App() {
                 <div className="section-heading">
                   <div>
                     <h2>Advanced</h2>
-                    <p>Inference engines, GPU offloading, and lower-level runtime controls.</p>
+                    <p>Custom engine selection, GPU hardware detection, and accelerator settings. The standard llama.cpp engine remains CPU-only.</p>
                   </div>
                   <span className="engine-state ready">
-                    {connection.runtime_provider === "native_inference" ? "Native selected" : "llama.cpp selected"}
+                    {connection.runtime_provider === "native_inference" ? "Custom engine selected" : "llama.cpp · CPU default"}
                   </span>
                 </div>
                 <div className="settings-actions">
@@ -2083,7 +2080,7 @@ export default function App() {
                     onClick={() => selectInferenceProvider("llama_cpp")}
                     disabled={providerBusy || connection.runtime?.running}
                   >
-                    {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Use llama.cpp"}
+                    {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Use llama.cpp (CPU default)"}
                   </button>
                   <button
                     className={connection.runtime_provider === "native_inference" ? "button primary" : "button secondary"}
@@ -2100,7 +2097,7 @@ export default function App() {
                     <span>{connection.runtime_providers?.native_inference?.installed
                       ? "Installed version " + (connection.runtime_providers.native_inference.version || "unknown")
                       : "Not installed"}</span>
-                    <small>CPU-only Qwen3.5 0.8B GGUF runtime. Import an extracted package folder containing runtime-manifest.json.</small>
+                    <small>Current Qwen3.5 0.8B package uses its CPU backend. GPU-enabled custom packages can expose accelerator settings here.</small>
                   </div>
                   <button className="button secondary" type="button" onClick={importNativeRuntimePackage}
                     disabled={nativeRuntimeBusy || connection.runtime?.running}>
@@ -2110,55 +2107,38 @@ export default function App() {
                 <div className="gpu-offload-panel">
                   <div className="gpu-offload-heading">
                     <div>
-                      <strong>GPU offloading · llama.cpp</strong>
-                      <p>Move model layers onto a supported GPU. More layers can improve generation speed, but require GPU memory.</p>
+                      <strong>GPU hardware and settings · Custom engines</strong>
+                      <p>GPU configuration belongs to custom inference engines. The standard llama.cpp engine always runs CPU-only.</p>
                     </div>
-                    <span>{connection.runtime_provider === "native_inference" ? "CPU-only engine" : "Per-model setting"}</span>
+                    <span>{connection.runtime_providers?.native_inference?.gpu_supported
+                      ? "GPU backend available"
+                      : "Custom engine is CPU-only"}</span>
                   </div>
-                  {connection.runtime_provider === "native_inference" ? (
-                    <p className="inline-hint">The Custom Inference Engine currently runs on CPU and does not expose GPU offloading. Select llama.cpp to use this control.</p>
+                  <div className="gpu-device-actions">
+                    <button className="button secondary" type="button" onClick={detectGpuDevices} disabled={gpuDeviceBusy}>
+                      {gpuDeviceBusy ? "Detecting devices…" : "Detect GPU hardware"}
+                    </button>
+                    {gpuDeviceStatus?.available
+                      ? <span>{gpuDeviceStatus.devices.length} graphics device{gpuDeviceStatus.devices.length === 1 ? "" : "s"} detected</span>
+                      : gpuDeviceStatus
+                        ? <span>{gpuDeviceStatus.message || "No graphics devices detected."}</span>
+                        : <span>Hardware detection has not been run yet.</span>}
+                  </div>
+                  {gpuDeviceStatus?.available && (
+                    <ul className="gpu-device-list">
+                      {gpuDeviceStatus.devices.map((device) => (
+                        <li key={device.id}>
+                          <strong>{device.id}</strong> · {device.name}
+                          {device.memory_bytes ? " · " + formatBytes(device.memory_bytes) : ""}
+                          {device.memory ? " · " + device.memory : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {connection.runtime_providers?.native_inference?.gpu_supported ? (
+                    <p className="inline-hint">The installed custom package reports a GPU backend. Device and offload settings must follow that engine's supported configuration.</p>
                   ) : (
-                    <>
-                      <div className="gpu-device-actions">
-                        <button className="button secondary" type="button" onClick={detectGpuDevices} disabled={gpuDeviceBusy || !connection.runtime_providers?.llama_cpp?.installed}>
-                          {gpuDeviceBusy ? "Detecting devices…" : "Detect GPU devices"}
-                        </button>
-                        {gpuDeviceStatus?.available
-                          ? <span>{gpuDeviceStatus.devices.length} GPU device{gpuDeviceStatus.devices.length === 1 ? "" : "s"} detected</span>
-                          : gpuDeviceStatus
-                            ? <span>{gpuDeviceStatus.message || "No GPU devices detected."}</span>
-                            : <span>Detection has not been run yet.</span>}
-                      </div>
-                      {gpuDeviceStatus?.available && (
-                        <ul className="gpu-device-list">
-                          {gpuDeviceStatus.devices.map((device) => (
-                            <li key={device.id}><strong>{device.id}</strong> · {device.name}</li>
-                          ))}
-                        </ul>
-                      )}
-                      {currentModel ? (
-                        <label className="gpu-offload-control">
-                          <span>GPU layers <strong>{Number(currentModelSettings.gpuLayers) || 0}</strong></span>
-                          <input
-                            type="range"
-                            min="0"
-                            max="512"
-                            step="1"
-                            value={Number(currentModelSettings.gpuLayers) || 0}
-                            onChange={(event) => updateModelSettings({ gpuLayers: event.target.value })}
-                            disabled={isLoaded || modelBusy || !gpuDeviceStatus?.available}
-                          />
-                          <small>0 = CPU only. Higher values offload more layers. Applies the next time this model is loaded. Actual capacity depends on available GPU memory.</small>
-                          {!gpuDeviceStatus?.available && Number(currentModelSettings.gpuLayers) > 0 && (
-                            <button className="button secondary" type="button" onClick={() => updateModelSettings({ gpuLayers: "0" })} disabled={isLoaded || modelBusy}>
-                              Reset to CPU only
-                            </button>
-                          )}
-                        </label>
-                      ) : (
-                        <p className="inline-hint">Select a model in Settings to configure its GPU layer offload.</p>
-                      )}
-                    </>
+                    <p className="inline-hint">The current Custom Inference Engine package declares a CPU backend and has no GPU controls. Hardware detection is independent of the engine; GPU offloading will become available here when a GPU-enabled custom engine and its supported settings are installed.</p>
                   )}
                 </div>
                 {connection.runtime?.running && (

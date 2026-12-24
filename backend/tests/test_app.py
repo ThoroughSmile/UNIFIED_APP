@@ -617,7 +617,7 @@ class WorkspaceApiTests(unittest.TestCase):
             "active_model": "qwen-test.gguf",
             "base_url": "http://127.0.0.1:43210",
             "pid": 1234,
-            "load_config": {"context_length": 4096, "threads": 4, "gpu_layers": 0},
+            "load_config": {"context_length": 4096, "threads": 4, "backend": "cpu"},
             "message": None,
         }
         models = [{
@@ -812,7 +812,7 @@ class WorkspaceApiTests(unittest.TestCase):
         loaded = {
             "model_id": "qwen-test.gguf",
             "load_time_seconds": 3.2,
-            "load_config": {"context_length": 4096, "threads": 4, "gpu_layers": 0},
+            "load_config": {"context_length": 4096, "threads": 4, "backend": "cpu"},
             "already_loaded": False,
         }
         with (
@@ -1675,7 +1675,6 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
                     "model": "fixture.gguf",
                     "context_length": 8192,
                     "reasoning_budget": 512,
-                    "gpu_layers": 27,
                 },
             )
         self.assertEqual(response.status_code, 200)
@@ -1684,20 +1683,19 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             context_length=8192,
             reasoning_budget=512,
             concurrent_predictions=1,
-            gpu_layers=27,
             batch_size=512,
             ubatch_size=128,
         )
 
-    def test_runtime_gpu_devices_endpoint_returns_detected_devices(self):
+    def test_hardware_gpu_endpoint_uses_system_detection_not_llama_cpp(self):
         expected = {
             "available": True,
-            "devices": [{"id": "Vulkan0", "name": "AMD Radeon 530 (2048 MiB)"}],
+            "devices": [{"id": "GPU0", "name": "AMD Radeon 530", "memory_bytes": 2147483648}],
             "message": None,
-            "output": "Available devices: Vulkan0",
+            "source": "windows-cim",
         }
-        with patch.object(workspace_module.llama_runtime_manager, "list_devices", return_value=expected):
-            response = self.client.get("/api/runtime/devices")
+        with patch.object(workspace_module, "detect_system_gpu_devices", return_value=expected):
+            response = self.client.get("/api/hardware/gpus")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), expected)
 
