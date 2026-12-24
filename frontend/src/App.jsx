@@ -10,6 +10,7 @@ const DEFAULT_MODEL_SETTINGS = Object.freeze({
   concurrentPredictions: "1",
   batchSize: "512",
   ubatchSize: "128",
+  gpuLayers: "0",
   maxOutputTokens: "2048",
   thinkingMode: "auto",
   temperature: "0.7",
@@ -1313,6 +1314,7 @@ export default function App() {
           concurrent_predictions: Number(settings.concurrentPredictions || 1),
           batch_size: Number(settings.batchSize || 512),
           ubatch_size: Number(settings.ubatchSize || 128),
+        gpu_layers: Number(settings.gpuLayers || 0),
         } : {}),
       }),
     });
@@ -2030,7 +2032,7 @@ export default function App() {
                 )}
                 <button className="button secondary" type="button" onClick={() => setManageInferenceOpen((current) => !current)}
                   disabled={runtimeBusy || nativeRuntimeBusy || providerBusy}>
-                  {manageInferenceOpen ? "Close Manage Inference" : "Manage Inference"}
+                  {manageInferenceOpen ? "Close Advanced" : "Advanced"}
                 </button>
                 <button className="button secondary" type="button" onClick={refreshConnection}
                   disabled={runtimeBusy || modelBusy || nativeRuntimeBusy || providerBusy}>
@@ -2044,8 +2046,8 @@ export default function App() {
               <section className="panel settings-section">
                 <div className="section-heading">
                   <div>
-                    <h2>Manage Inference</h2>
-                    <p>Choose which engine Workspace uses. Only one runtime can be active at a time.</p>
+                    <h2>Advanced</h2>
+                    <p>Inference engines, GPU offloading, and lower-level runtime controls.</p>
                   </div>
                   <span className="engine-state ready">
                     {connection.runtime_provider === "native_inference" ? "Native selected" : "llama.cpp selected"}
@@ -2081,6 +2083,34 @@ export default function App() {
                     disabled={nativeRuntimeBusy || connection.runtime?.running}>
                     {nativeRuntimeBusy ? "Verifying package…" : "Import runtime package"}
                   </button>
+                </div>
+                <div className="gpu-offload-panel">
+                  <div className="gpu-offload-heading">
+                    <div>
+                      <strong>GPU offloading · llama.cpp</strong>
+                      <p>Move model layers onto a supported GPU. More layers can improve generation speed, but require GPU memory.</p>
+                    </div>
+                    <span>{connection.runtime_provider === "native_inference" ? "CPU-only engine" : "Per-model setting"}</span>
+                  </div>
+                  {connection.runtime_provider === "native_inference" ? (
+                    <p className="inline-hint">The Custom Inference Engine currently runs on CPU and does not expose GPU offloading. Select llama.cpp to use this control.</p>
+                  ) : currentModel ? (
+                    <label className="gpu-offload-control">
+                      <span>GPU layers <strong>{Number(currentModelSettings.gpuLayers) || 0}</strong></span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="512"
+                        step="1"
+                        value={Number(currentModelSettings.gpuLayers) || 0}
+                        onChange={(event) => updateModelSettings({ gpuLayers: event.target.value })}
+                        disabled={isLoaded || modelBusy}
+                      />
+                      <small>0 = CPU only. Higher values offload more layers. The setting applies the next time this model is loaded; actual offload depends on the installed llama.cpp GPU backend and available VRAM.</small>
+                    </label>
+                  ) : (
+                    <p className="inline-hint">Select a model in Settings to configure its GPU layer offload.</p>
+                  )}
                 </div>
                 {connection.runtime?.running && (
                   <p className="inline-hint">Unload the active model before switching providers or importing an updated package.</p>
