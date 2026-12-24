@@ -845,3 +845,102 @@ textarea { line-height: 1.6; resize: vertical; }
   .memory-list-heading { align-items: flex-start; flex-direction: column; }
   .memory-copy-bar { flex-wrap: wrap; }
 }
+
+
+/* Maintenance-patch feedback and model-removal controls */
+.workspace-toast {
+  position: fixed;
+  z-index: 1200;
+  top: 18px;
+  right: 22px;
+  max-width: min(440px, calc(100vw - 36px));
+  padding: 11px 15px;
+  border: 1px solid #4b5a50;
+  border-radius: 8px;
+  background: #202a24;
+  color: #c5ead2;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .35);
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.modal-backdrop {
+  position: fixed;
+  z-index: 1100;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(5, 6, 10, .72);
+}
+.model-removal-dialog {
+  width: min(460px, 100%);
+  padding: 20px;
+  border: 1px solid #444451;
+  border-radius: 12px;
+  background: #1c1d26;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .48);
+}
+.model-removal-dialog h2 {
+  margin: 0 0 9px;
+  color: #eceaf4;
+  font-size: 16px;
+}
+.model-removal-dialog p {
+  margin: 0;
+  color: #aaa9b8;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.model-removal-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+}
+.model-removal-actions .button { width: 100%; min-height: 38px; }
+.danger-button {
+  border: 1px solid #70434a !important;
+  background: #38252a !important;
+  color: #ffc0c6 !important;
+}
+.danger-button:hover:not(:disabled) { background: #4a2b32 !important; }
+.hidden-models-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid #3b3c48;
+  border-radius: 8px;
+  background: #1b1c24;
+}
+.hidden-models-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: #d4d2df;
+  font-size: 10px;
+}
+.hidden-models-heading span { color: #858594; }
+.hidden-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid #30313c;
+}
+.hidden-model-row > span { display: grid; min-width: 0; gap: 3px; }
+.hidden-model-row strong { color: #d7d5e1; font-size: 10px; }
+.hidden-model-row small {
+  overflow: hidden;
+  color: #858594;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hidden-model-row > div { display: flex; flex: 0 0 auto; gap: 6px; }
+@media (max-width: 640px) {
+  .workspace-toast { top: 10px; right: 10px; }
+  .hidden-model-row { align-items: flex-start; flex-direction: column; }
+}
