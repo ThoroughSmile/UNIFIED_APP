@@ -1093,6 +1093,68 @@ class LlamaCppRuntimeManager:
             arguments.extend(["--reasoning-budget", str(reasoning_budget)])
         return arguments
 
+    def list_devices(self) -> dict[str, Any]:
+        """Ask the selected llama.cpp binary which accelerator devices it can use."""
+        binary = self.binary_path
+        if binary is None:
+            return {
+                "available": False,
+                "devices": [],
+                "message": "llama.cpp is not installed.",
+                "output": "",
+            }
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt" else 0
+        )
+        try:
+            result = subprocess.run(
+                [str(binary), "--list-devices"],
+                cwd=str(binary.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12.0,
+                shell=False,
+                creationflags=creationflags,
+            )
+        except subprocess.TimeoutExpired as error:
+            output = error.stdout or ""
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", errors="replace")
+            return {
+                "available": False,
+                "devices": [],
+                "message": "GPU device detection timed out.",
+                "output": str(output)[-6_000:],
+            }
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not query llama.cpp GPU devices: {error}") from error
+
+        output = (result.stdout or "").strip()
+        devices = []
+        for line in output.splitlines():
+            match = re.match(r"^\\s*([A-Za-z][A-Za-z0-9_-]*\\d+)\\s*:\\s*(.+?)\\s*$", line)
+            if not match:
+                continue
+            device_id, device_name = match.groups()
+            if device_id.casefold().startswith("cpu"):
+                continue
+            devices.append({"id": device_id, "name": device_name})
+        available = bool(devices) and result.returncode == 0
+        return {
+            "available": available,
+            "devices": devices if available else [],
+            "message": (
+                None if available
+                else "This llama.cpp build did not report a usable GPU device. A GPU-enabled backend is required for offloading."
+            ),
+            "output": output[-6_000:],
+        }
+
     def start_model(
         self,
         model_id: str,
@@ -1108,7 +1170,6 @@ class LlamaCppRuntimeManager:
         with self._lock:
             if context_length < 256 or context_length > 1_048_576:
                 raise LlamaRuntimeError("Context length must be between 256 and 1,048,576 tokens.")
-            cpu_count = os.cpu_count() or 2
             selected_threads = max(1, min(256, int(threads if threads is not None else self._default_cpu_threads())))
             if gpu_layers < 0 or gpu_layers > 512:
                 raise LlamaRuntimeError("GPU layer count must be between 0 and 512.")
@@ -1198,7 +1259,6 @@ class LlamaCppRuntimeManager:
                     "batch_size": batch_size,
                     "ubatch_size": ubatch_size,
                     "backend": "gpu-offload-requested" if gpu_layers > 0 else "cpu",
-                    "gpu_layers": gpu_layers,
                 }
                 self._load_started_at = time.monotonic()
                 self._last_error = None
