@@ -22,7 +22,7 @@ import psutil
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from runtime_adapters import (
     RuntimeCapabilities,
@@ -708,7 +708,15 @@ def normalize_finished_usage(value: Any) -> dict[str, Any]:
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str = Field(min_length=1)
+    content: str
+
+    @model_validator(mode="after")
+    def require_nonempty_nonassistant_content(self):
+        # Empty assistant placeholders can occur when a user stops a response.
+        # They are filtered before inference; user/system messages must contain text.
+        if self.role != "assistant" and not self.content.strip():
+            raise ValueError("Message content must not be empty.")
+        return self
 
 
 class ChatRequest(BaseModel):
@@ -965,6 +973,33 @@ async def reveal_model(request: ModelRevealRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@app.get("/api/models/hidden")
+async def list_hidden_models() -> dict:
+    try:
+        models = await asyncio.to_thread(llama_runtime_manager.list_hidden_models)
+        return {"models": models}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/api/models/{model_id:path}/hide")
+async def hide_model(model_id: str) -> dict:
+    try:
+        await asyncio.to_thread(llama_runtime_manager.hide_model, model_id)
+        return {"success": True, "model_id": model_id, "file_kept": True}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/models/{model_id:path}/restore")
+async def restore_model(model_id: str) -> dict:
+    try:
+        await asyncio.to_thread(llama_runtime_manager.restore_model, model_id)
+        return {"success": True, "model_id": model_id}
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.post("/api/models/rename")
 async def rename_model(request: ModelRenameRequest) -> dict:
     try:
@@ -1018,7 +1053,7 @@ async def delete_model(model_id: str) -> dict:
     if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
         raise HTTPException(status_code=409, detail="Unload this model before removing it.")
     try:
-        await asyncio.to_thread(llama_runtime_manager.remove_model, model_id)
+        await asyncio.to_thread(llama_runtime_manager.delete_model_file, model_id)
         return {"success": True, "model_id": model_id}
     except LlamaRuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -2284,7 +2319,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         reasoning_text = ""
         tool_calls: list[dict[str, Any]] = []
         error_message = None
-        chat_messages = [message.model_dump() for message in request.messages]
+        chat_messages = [
+            message.model_dump()
+            for message in request.messages
+            if message.role != "assistant" or message.content.strip()
+        ]
         body = build_chat_request_body(
             request, chat_messages, snapshot.get("runtime_capabilities")
         )
