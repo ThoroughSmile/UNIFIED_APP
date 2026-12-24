@@ -1035,10 +1035,21 @@ class LlamaCppRuntimeManager:
 
     @staticmethod
     def _startup_timeout_for_size(model_size_bytes: int, base_timeout: float) -> float:
-        """Allow large memory-mapped GGUF files more time to fault in on CPU-only PCs."""
+        """Give large GGUFs a realistic warm-up window without an arbitrary short cutoff."""
         size_gib = max(0.0, float(model_size_bytes)) / (1024 ** 3)
-        size_based_timeout = 120.0 + (size_gib * 60.0)
-        return max(float(base_timeout), min(900.0, size_based_timeout))
+        size_based_timeout = 180.0 + (size_gib * 90.0)
+        return max(float(base_timeout), min(1_200.0, size_based_timeout))
+
+    @staticmethod
+    def _default_cpu_threads() -> int:
+        """Prefer physical cores; using every SMT thread can slow loading on memory-bound PCs."""
+        try:
+            physical_cores = psutil.cpu_count(logical=False)
+        except (AttributeError, OSError, RuntimeError):
+            physical_cores = None
+        if isinstance(physical_cores, int) and physical_cores > 0:
+            return physical_cores
+        return max(1, (os.cpu_count() or 2) - 1)
 
     @staticmethod
     def _available_memory_bytes() -> int | None:
@@ -1098,7 +1109,7 @@ class LlamaCppRuntimeManager:
             if context_length < 256 or context_length > 1_048_576:
                 raise LlamaRuntimeError("Context length must be between 256 and 1,048,576 tokens.")
             cpu_count = os.cpu_count() or 2
-            selected_threads = max(1, min(256, int(threads if threads is not None else max(1, cpu_count - 1))))
+            selected_threads = max(1, min(256, int(threads if threads is not None else self._default_cpu_threads())))
             if gpu_layers < 0 or gpu_layers > 512:
                 raise LlamaRuntimeError("GPU layer count must be between 0 and 512.")
             if reasoning_budget < -1 or reasoning_budget > 32768:
@@ -1153,7 +1164,8 @@ class LlamaCppRuntimeManager:
                     f"Workspace load attempt: model={model_id}; "
                     f"file_size={model_size_gib:.2f} GiB; "
                     f"startup_timeout={effective_startup_timeout:.0f}s; "
-                    f"ctx={context_length}; batch={batch_size}; ubatch={ubatch_size}; "
+                    f"ctx={context_length}; threads={selected_threads}; gpu_layers={gpu_layers}; "
+                    f"batch={batch_size}; ubatch={ubatch_size}; "
                     "KV cache=Q8_0/Q8_0\n"
                 )
                 self._log_handle.flush()
@@ -1185,7 +1197,8 @@ class LlamaCppRuntimeManager:
                     "concurrent_predictions": concurrent_predictions,
                     "batch_size": batch_size,
                     "ubatch_size": ubatch_size,
-                    "backend": "cpu",
+                    "backend": "gpu-offload-requested" if gpu_layers > 0 else "cpu",
+                    "gpu_layers": gpu_layers,
                 }
                 self._load_started_at = time.monotonic()
                 self._last_error = None
@@ -1266,12 +1279,15 @@ class LlamaCppRuntimeManager:
         if not self._base_url:
             return False
         try:
-            response = httpx.get(f"{self._base_url}/health", timeout=self.http_timeout)
+            response = httpx.get(
+                f"{self._base_url}/health", timeout=self.http_timeout, trust_env=False
+            )
             if response.status_code != 200:
                 return False
             models_response = httpx.get(
                 f"{self._base_url}/v1/models",
                 timeout=self.http_timeout,
+                trust_env=False,
             )
             if models_response.status_code != 200:
                 return False
