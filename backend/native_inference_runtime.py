@@ -358,8 +358,12 @@ class NativeInferenceRuntimeManager:
         if not self._base_url or not self._model_id:
             return False
         try:
-            health = httpx.get(f"{self._base_url}/health", timeout=self.http_timeout)
-            inventory = httpx.get(f"{self._base_url}/v1/models", timeout=self.http_timeout)
+            health = httpx.get(
+                f"{self._base_url}/health", timeout=self.http_timeout, trust_env=False
+            )
+            inventory = httpx.get(
+                f"{self._base_url}/v1/models", timeout=self.http_timeout, trust_env=False
+            )
             if health.status_code != 200 or inventory.status_code != 200:
                 return False
             data = inventory.json().get("data", [])
