@@ -1137,7 +1137,7 @@ class LlamaCppRuntimeManager:
         output = (result.stdout or "").strip()
         devices = []
         for line in output.splitlines():
-            match = re.match(r"^\\s*([A-Za-z][A-Za-z0-9_-]*\\d+)\\s*:\\s*(.+?)\\s*$", line)
+            match = re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]*\d+)\s*:\s*(.+?)\s*$", line)
             if not match:
                 continue
             device_id, device_name = match.groups()
