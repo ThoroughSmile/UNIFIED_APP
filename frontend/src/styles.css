@@ -944,3 +944,47 @@ textarea { line-height: 1.6; resize: vertical; }
   .workspace-toast { top: 10px; right: 10px; }
   .hidden-model-row { align-items: flex-start; flex-direction: column; }
 }
+
+
+.gpu-offload-panel {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 13px;
+  border: 1px solid #3b3c48;
+  border-radius: 8px;
+  background: #1b1c24;
+}
+.gpu-offload-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+.gpu-offload-heading > div { display: grid; gap: 4px; }
+.gpu-offload-heading strong { color: #dedce9; font-size: 11px; }
+.gpu-offload-heading p {
+  margin: 0;
+  color: #92919f;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.gpu-offload-heading > span {
+  flex: 0 0 auto;
+  color: #858594;
+  font-size: 9px;
+}
+.gpu-offload-control { display: grid; gap: 7px; }
+.gpu-offload-control > span {
+  display: flex;
+  justify-content: space-between;
+  color: #c9c7d4;
+  font-size: 10px;
+}
+.gpu-offload-control > span strong { color: #b9adff; font-variant-numeric: tabular-nums; }
+.gpu-offload-control input[type="range"] { width: 100%; accent-color: #9588e4; }
+.gpu-offload-control small {
+  color: #858594;
+  font-size: 9px;
+  line-height: 1.5;
+}
