@@ -984,6 +984,13 @@ async def list_hidden_models() -> dict:
 
 @app.post("/api/models/{model_id:path}/hide")
 async def hide_model(model_id: str) -> dict:
+    active_runtime = (
+        native_inference_runtime_manager.status()
+        if native_inference_runtime_manager.selected_provider == "native_inference"
+        else llama_runtime_manager.status()
+    )
+    if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
+        raise HTTPException(status_code=409, detail="Unload this model before removing it from Workspace.")
     try:
         await asyncio.to_thread(llama_runtime_manager.hide_model, model_id)
         return {"success": True, "model_id": model_id, "file_kept": True}
