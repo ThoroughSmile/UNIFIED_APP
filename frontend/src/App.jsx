@@ -221,6 +221,9 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["RAM increase", formatGb(metrics.system_ram_increase_gb)],
     ["System CPU average", metrics.system_cpu_average_percent == null ? "—" : metrics.system_cpu_average_percent + "%"],
     ["System CPU peak", metrics.system_cpu_peak_percent == null ? "—" : metrics.system_cpu_peak_percent + "%"],
+    ["Partial result", metrics.partial ? "Stopped · partial measurements" : null],
+    ["Visible output characters", metrics.visible_output_characters],
+    ["Reasoning characters", metrics.reasoning_output_characters],
     ["Total", formatDuration(metrics.total_duration_ms)],
     ...requestItems,
   ].filter(([, value]) => value != null && value !== "" && value !== "—");
@@ -447,6 +450,8 @@ export default function App() {
   });
   const [backendAvailable, setBackendAvailable] = useState(false);
   const [selectedModel, setSelectedModel] = useState("");
+  const [hiddenModels, setHiddenModels] = useState([]);
+  const [modelRemovalDialogOpen, setModelRemovalDialogOpen] = useState(false);
   const [modelBusy, setModelBusy] = useState(false);
   const [modelLoading, setModelLoading] = useState(false);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
@@ -456,6 +461,7 @@ export default function App() {
   const [modelImportBusy, setModelImportBusy] = useState(false);
   const [modelSettingsById, setModelSettingsById] = useState(readSavedModelSettings);
   const [statusMessage, setStatusMessage] = useState("");
+  const [notification, setNotification] = useState(null);
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [conversationSearch, setConversationSearch] = useState("");
@@ -490,6 +496,19 @@ export default function App() {
   const chatInputRef = useRef(null);
   const chatFileInputRef = useRef(null);
   const initialConversationRestoreRef = useRef(false);
+  const notificationTimerRef = useRef(null);
+
+  function notify(message) {
+    setNotification((current) => current?.message === message
+      ? { message, count: current.count + 1 }
+      : { message, count: 1 });
+    if (notificationTimerRef.current) window.clearTimeout(notificationTimerRef.current);
+    notificationTimerRef.current = window.setTimeout(() => setNotification(null), 2400);
+  }
+
+  useEffect(() => () => {
+    if (notificationTimerRef.current) window.clearTimeout(notificationTimerRef.current);
+  }, []);
 
   const refreshConnection = useCallback(async () => {
     try {
@@ -511,6 +530,21 @@ export default function App() {
       return null;
     }
   }, []);
+
+  const refreshHiddenModels = useCallback(async () => {
+    try {
+      const data = await apiJson("/api/models/hidden");
+      setHiddenModels(data.models || []);
+      return data.models || [];
+    } catch {
+      setHiddenModels([]);
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshHiddenModels();
+  }, [refreshHiddenModels]);
 
   const refreshConversations = useCallback(async (query = "") => {
     try {
@@ -1179,18 +1213,72 @@ export default function App() {
     }
   }
 
-  async function deleteSelectedModel(event) {
+  function deleteSelectedModel() {
     if (!currentModel || isLoaded || modelBusy) return;
-    if (!(await confirmAction("Remove '" + currentModel.name + "' from Workspace model storage?", "Remove model", event))) return;
+    setModelRemovalDialogOpen(true);
+  }
+
+  async function removeSelectedModelFromWorkspace() {
+    if (!currentModel || isLoaded || modelBusy) return;
+    const model = currentModel;
+    setModelRemovalDialogOpen(false);
     setModelBusy(true);
-    setStatusMessage("");
     try {
-      await apiJson("/api/models/" + encodeURIComponent(currentModel.id), { method: "DELETE" });
+      await apiJson("/api/models/" + encodeURIComponent(model.id) + "/hide", { method: "POST" });
       setSelectedModel("");
-      await refreshConnection();
-      setStatusMessage("Model removed.");
+      await Promise.all([refreshConnection(), refreshHiddenModels()]);
+      notify("Model removed from Workspace; file kept.");
     } catch (error) {
       setStatusMessage("Could not remove model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
+  async function permanentlyDeleteSelectedModel() {
+    if (!currentModel || isLoaded || modelBusy) return;
+    const model = currentModel;
+    setModelRemovalDialogOpen(false);
+    setModelBusy(true);
+    try {
+      await apiJson("/api/models/" + encodeURIComponent(model.id), { method: "DELETE" });
+      setSelectedModel("");
+      await Promise.all([refreshConnection(), refreshHiddenModels()]);
+      notify("Model file permanently deleted.");
+    } catch (error) {
+      setStatusMessage("Could not delete model file: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
+  async function restoreHiddenModel(model) {
+    if (modelBusy) return;
+    setModelBusy(true);
+    try {
+      await apiJson("/api/models/" + encodeURIComponent(model.id) + "/restore", { method: "POST" });
+      await Promise.all([refreshConnection(), refreshHiddenModels()]);
+      notify(model.name + " restored to Workspace.");
+    } catch (error) {
+      setStatusMessage("Could not restore model: " + error.message);
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
+  async function permanentlyDeleteHiddenModel(model) {
+    if (modelBusy) return;
+    if (!(await confirmAction(
+      "Permanently delete the model file '" + model.name + "' from disk? This cannot be undone.",
+      "Delete model file",
+    ))) return;
+    setModelBusy(true);
+    try {
+      await apiJson("/api/models/" + encodeURIComponent(model.id), { method: "DELETE" });
+      await refreshHiddenModels();
+      notify("Model file permanently deleted.");
+    } catch (error) {
+      setStatusMessage("Could not delete model file: " + error.message);
     } finally {
       setModelBusy(false);
     }
@@ -1392,7 +1480,7 @@ export default function App() {
         body: JSON.stringify({ title: title.trim() }),
       });
       await refreshConversations(conversationSearch);
-      setChatError("Conversation renamed.");
+      notify("Conversation renamed.");
     } catch (error) {
       setChatError("Could not rename conversation: " + error.message);
     }
@@ -1408,7 +1496,7 @@ export default function App() {
         setMessages([]);
       }
       await refreshConversations(conversationSearch);
-      setChatError("Conversation deleted.");
+      notify("Conversation deleted.");
     } catch (error) {
       setChatError("Could not delete conversation: " + error.message);
     }
@@ -1435,7 +1523,7 @@ export default function App() {
       anchor.click();
       anchor.remove();
       window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
-      setChatError("Conversation export prepared.");
+      notify("Conversation export prepared.");
     } catch (error) {
       setChatError("Could not export conversation: " + error.message);
     }
@@ -1444,8 +1532,7 @@ export default function App() {
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
-      setChatError("Copied to clipboard.");
-      setStatusMessage("Copied to clipboard.");
+      notify("Copied to clipboard.");
     } catch {
       setChatError("Clipboard access was blocked by the browser.");
       setStatusMessage("Clipboard access was blocked by the browser.");
@@ -1565,6 +1652,8 @@ export default function App() {
     let toolCalls = [];
     let streamCompleted = false;
     let streamErrorMessage = "";
+    const requestStartedAt = performance.now();
+    let firstOutputAt = null;
 
     try {
       if (!targetConversationId) {
@@ -1585,7 +1674,10 @@ export default function App() {
       const responseMessages = [
         ...previousMessages,
         ...(userMessage ? [userMessage] : []),
-      ];
+      ].filter((item) => (
+        item && typeof item.content === "string"
+        && (item.role !== "assistant" || item.content.trim().length > 0)
+      ));
       const response = await fetch(apiUrl("/api/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1614,9 +1706,11 @@ export default function App() {
         const event = JSON.parse(line.slice(5).trim());
         if (event.type === "delta") {
           answer += event.content || "";
+          if (event.content && firstOutputAt === null) firstOutputAt = performance.now();
           updateChatMessage(assistantMessage.id, { content: answer });
         } else if (event.type === "reasoning") {
           thought += event.content || "";
+          if (event.content && firstOutputAt === null) firstOutputAt = performance.now();
           updateChatMessage(assistantMessage.id, { reasoning: thought });
         } else if (event.type === "tool_call") {
           const call = event.call;
@@ -1683,13 +1777,33 @@ export default function App() {
           }
           : call);
       }
+      if (requestWasAborted) {
+        const stoppedAt = performance.now();
+        metrics = {
+          ...(metrics || {}),
+          tool_calls: toolCalls,
+          interrupted: true,
+          partial: true,
+          total_duration_ms: Math.round(stoppedAt - requestStartedAt),
+          time_to_first_token_ms: firstOutputAt === null
+            ? null
+            : Math.round(firstOutputAt - requestStartedAt),
+          generation_duration_ms: firstOutputAt === null
+            ? null
+            : Math.round(stoppedAt - firstOutputAt),
+          visible_output_characters: answer.length,
+          reasoning_output_characters: thought.length,
+          partial_measurement_source: "client_stream",
+        };
+      } else {
+        metrics = metrics
+          ? { ...metrics, tool_calls: toolCalls, interrupted: !streamCompleted }
+          : { tool_calls: toolCalls, interrupted: !streamCompleted };
+      }
       updateChatMessage(assistantMessage.id, {
         tool_calls: toolCalls,
         interrupted: !streamCompleted,
-        metrics: metrics ? { ...metrics, tool_calls: toolCalls, interrupted: !streamCompleted } : {
-          tool_calls: toolCalls,
-          interrupted: !streamCompleted,
-        },
+        metrics,
       });
       if (!requestWasAborted) setChatError(error?.message || "The chat stream failed.");
     } finally {
@@ -1846,6 +1960,34 @@ export default function App() {
             <button className="icon-button" type="button" onClick={() => { refreshConnection(); refreshConversations(conversationSearch); refreshMcpData(); }} title="Refresh">↻</button>
           </div>
         </header>
+
+        {notification && (
+          <div className="workspace-toast" role="status" aria-live="polite">
+            {notification.message}{notification.count > 1 ? " ×" + notification.count : ""}
+          </div>
+        )}
+
+        {modelRemovalDialogOpen && currentModel && (
+          <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setModelRemovalDialogOpen(false);
+          }}>
+            <section className="model-removal-dialog" role="dialog" aria-modal="true" aria-labelledby="model-removal-title">
+              <h2 id="model-removal-title">Remove {currentModel.name}?</h2>
+              <p>Choose what happens to the model file. Removing it from Workspace does not need to delete the GGUF from disk.</p>
+              <div className="model-removal-actions">
+                <button className="button primary" type="button" onClick={removeSelectedModelFromWorkspace} disabled={modelBusy}>
+                  Remove from Workspace (keep file)
+                </button>
+                <button className="button danger-button" type="button" onClick={permanentlyDeleteSelectedModel} disabled={modelBusy}>
+                  Delete file permanently
+                </button>
+                <button className="button secondary" type="button" onClick={() => setModelRemovalDialogOpen(false)} disabled={modelBusy}>
+                  Cancel
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
 
         {!backendAvailable && (
           <p className="inline-hint">
@@ -2007,6 +2149,27 @@ export default function App() {
                 <div className="empty-state settings-empty">No models added yet.</div>
               )}
 
+              {hiddenModels.length > 0 && (
+                <div className="hidden-models-panel">
+                  <div className="hidden-models-heading">
+                    <strong>Removed from Workspace</strong>
+                    <span>{hiddenModels.length} file{hiddenModels.length === 1 ? "" : "s"} kept on disk</span>
+                  </div>
+                  {hiddenModels.map((model) => (
+                    <div className="hidden-model-row" key={model.id}>
+                      <span>
+                        <strong>{model.name}</strong>
+                        <small>{model.path || model.id} · {formatBytes(model.size_bytes)}</small>
+                      </span>
+                      <div>
+                        <button className="button secondary" type="button" onClick={() => restoreHiddenModel(model)} disabled={modelBusy}>Restore</button>
+                        <button className="button danger-button" type="button" onClick={() => permanentlyDeleteHiddenModel(model)} disabled={modelBusy}>Delete file</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {currentModel && (
                 <div className="settings-selected-model">
                   <div>
@@ -2039,7 +2202,7 @@ export default function App() {
                         {modelBusy ? "Loading…" : "Load"}
                       </button>
                     )}
-                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy} title="Shift-click to skip confirmation">
+                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy} title="Choose whether to hide this model or delete its file">
                       Remove
                     </button>
                   </div>
