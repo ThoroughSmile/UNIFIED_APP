@@ -305,6 +305,33 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
             with self.subTest(model_id=model_id), self.assertRaises(LlamaRuntimeError):
                 self.manager.resolve_model(model_id)
 
+    def test_hiding_model_preserves_file_and_restore_makes_it_visible(self):
+        payload = b"GGUF" + (b"\\x03" * 128)
+        model = self.manager.import_model(io.BytesIO(payload), "keep-me.gguf")
+        path = self.manager.resolve_model(model["id"])
+
+        self.manager.remove_model(model["id"])
+
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertNotIn(model["id"], [item["id"] for item in self.manager.list_models()])
+        self.assertIn(model["id"], [item["id"] for item in self.manager.list_hidden_models()])
+
+        self.manager.restore_model(model["id"])
+
+        self.assertTrue(path.is_file())
+        self.assertIn(model["id"], [item["id"] for item in self.manager.list_models()])
+        self.assertEqual(self.manager.list_hidden_models(), [])
+
+    def test_explicit_model_file_deletion_removes_file(self):
+        model = self.manager.import_model(io.BytesIO(b"GGUF" + (b"\\x04" * 128)), "delete-me.gguf")
+        path = self.manager.resolve_model(model["id"])
+
+        self.manager.delete_model_file(model["id"])
+
+        self.assertFalse(path.exists())
+        self.assertNotIn(model["id"], [item["id"] for item in self.manager.list_models()])
+
     def test_removing_active_model_is_rejected(self):
         payload = b"GGUF" + (b"\x02" * 128)
         model = self.manager.import_model(io.BytesIO(payload), "active.gguf")
