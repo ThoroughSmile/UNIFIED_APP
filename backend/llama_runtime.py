@@ -288,6 +288,7 @@ class LlamaCppRuntimeManager:
         self.default_models_directory = self.data_directory / "models"
         self.models_directory_config_path = self.data_directory / "models-directory.json"
         self.model_display_names_path = self.data_directory / "model-display-names.json"
+        self.hidden_models_path = self.data_directory / "hidden-models.json"
         self.models_directory = self.default_models_directory
         self.logs_directory = self.data_directory / "logs"
         self.process_state_path = self.runtime_directory / "managed-process.json"
@@ -783,10 +784,129 @@ class LlamaCppRuntimeManager:
             default_name = self._friendly_model_name(Path(model_id).name)
             return {"id": model_id, "name": name or default_name, "path": model_id, "is_renamed": bool(name)}
 
+    def _read_hidden_models_document(self) -> dict[str, Any]:
+        """Read the per-folder list of GGUF files hidden from the Workspace library."""
+        path = self.hidden_models_path
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return {"version": 1, "folders": {}}
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not read hidden models: {error}") from error
+        if path.is_symlink() or not path.is_file() or info.st_size > 128 * 1024:
+            raise LlamaRuntimeError("The hidden-model settings file is invalid.")
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise LlamaRuntimeError("The hidden-model settings file is unreadable.") from error
+        if (
+            not isinstance(document, dict)
+            or document.get("version") != 1
+            or not isinstance(document.get("folders"), dict)
+        ):
+            raise LlamaRuntimeError("The hidden-model settings file has an unsupported format.")
+        return document
+
+    def _hidden_models_for_folder(self) -> set[str]:
+        document = self._read_hidden_models_document()
+        raw = document["folders"].get(str(self.models_directory.resolve()), [])
+        if not isinstance(raw, list):
+            return set()
+        return {
+            item for item in raw
+            if isinstance(item, str)
+            and item
+            and "\\" not in item
+            and not item.startswith("/")
+            and all(part not in {"", ".", ".."} for part in item.split("/"))
+        }
+
+    def _write_hidden_models(self, hidden: set[str]) -> None:
+        document = self._read_hidden_models_document()
+        document["folders"][str(self.models_directory.resolve())] = sorted(hidden)
+        path = self.hidden_models_path
+        if path.exists() and (path.is_symlink() or not path.is_file()):
+            raise LlamaRuntimeError("The hidden-model settings file is not a regular file.")
+        temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if os.name != "nt":
+                temporary.chmod(0o600)
+            os.replace(temporary, path)
+        except OSError as error:
+            raise LlamaRuntimeError(f"Could not save hidden models: {error}") from error
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def hide_model(self, model_id: str) -> None:
+        """Remove a model from the Workspace library without touching its GGUF file."""
+        with self._lock:
+            if self._is_process_running() and self._model_id == model_id:
+                raise LlamaRuntimeError("Unload this model before removing it from Workspace.")
+            self.resolve_model(model_id)
+            hidden = self._hidden_models_for_folder()
+            hidden.add(model_id)
+            self._write_hidden_models(hidden)
+
+    def restore_model(self, model_id: str) -> None:
+        """Restore a previously hidden GGUF file to the Workspace library."""
+        with self._lock:
+            self.resolve_model(model_id)
+            hidden = self._hidden_models_for_folder()
+            if model_id in hidden:
+                hidden.remove(model_id)
+                self._write_hidden_models(hidden)
+
+    def list_hidden_models(self) -> list[dict[str, Any]]:
+        """Return hidden model files that still exist in the selected storage folder."""
+        with self._lock:
+            hidden = self._hidden_models_for_folder()
+            display_names = self._model_display_names_for_folder()
+            models = []
+            for model_id in sorted(hidden, key=str.casefold):
+                try:
+                    path = self.resolve_model(model_id)
+                    entry = self._model_entry(path, loaded=False, model_id=model_id)
+                    if model_id in display_names:
+                        entry["name"] = display_names[model_id]
+                        entry["is_renamed"] = True
+                    entry["is_hidden"] = True
+                    models.append(entry)
+                except LlamaRuntimeError:
+                    continue
+            return models
+
+    def delete_model_file(self, model_id: str) -> None:
+        """Permanently delete a validated GGUF file after an explicit user choice."""
+        with self._lock:
+            if self._is_process_running() and self._model_id == model_id:
+                raise LlamaRuntimeError("Unload this model before deleting its file.")
+            path = self.resolve_model(model_id)
+            try:
+                path.unlink()
+            except OSError as error:
+                raise LlamaRuntimeError(f"Could not delete the model file: {error}") from error
+            hidden = self._hidden_models_for_folder()
+            if model_id in hidden:
+                hidden.remove(model_id)
+                self._write_hidden_models(hidden)
+            names = self._model_display_names_for_folder()
+            if model_id in names:
+                names.pop(model_id, None)
+                self._write_model_display_names(names)
+
+    def remove_model(self, model_id: str) -> None:
+        """Backward-compatible safe removal: hide from Workspace, never delete the GGUF."""
+        self.hide_model(model_id)
+
     def list_models(self) -> list[dict[str, Any]]:
         """Discover every safe, loadable GGUF file without hiding similar copies."""
         models: list[dict[str, Any]] = []
         display_names = self._model_display_names_for_folder()
+        hidden_models = self._hidden_models_for_folder()
         root = self.models_directory.resolve()
         active = self._model_id if self._is_process_running() else None
         try:
@@ -814,6 +934,8 @@ class LlamaCppRuntimeManager:
                     # The relative path is the stable identity. Never collapse files based
                     # on approximate names or sizes: separate copies can be different models.
                     model_id = relative.as_posix()
+                    if model_id in hidden_models:
+                        continue
                     entry = self._model_entry(
                         resolved,
                         loaded=(model_id == active),
@@ -904,16 +1026,6 @@ class LlamaCppRuntimeManager:
         except OSError as error:
             raise LlamaRuntimeError(f"Could not open the model in the file manager: {error}") from error
         return {"path": str(path)}
-
-    def remove_model(self, model_id: str) -> None:
-        with self._lock:
-            if self._is_process_running() and self._model_id == model_id:
-                raise LlamaRuntimeError("Unload this model before removing it.")
-            path = self.resolve_model(model_id)
-            try:
-                path.unlink()
-            except OSError as error:
-                raise LlamaRuntimeError(f"Could not remove the model: {error}") from error
 
     @staticmethod
     def _free_loopback_port() -> int:
