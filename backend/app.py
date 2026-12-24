@@ -1051,7 +1051,7 @@ async def delete_model(model_id: str) -> dict:
         else llama_runtime_manager.status()
     )
     if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
-        raise HTTPException(status_code=409, detail="Unload this model before removing it.")
+        raise HTTPException(status_code=409, detail="Unload this model before permanently deleting its file.")
     try:
         await asyncio.to_thread(llama_runtime_manager.delete_model_file, model_id)
         return {"success": True, "model_id": model_id}
