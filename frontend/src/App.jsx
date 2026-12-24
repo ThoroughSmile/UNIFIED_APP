@@ -1308,6 +1308,10 @@ export default function App() {
   }
 
   async function loadModelWithSwap(modelId, settings) {
+    const requestedGpuLayers = Number(settings.gpuLayers || 0);
+    if (connection.runtime_provider !== "native_inference" && requestedGpuLayers > 0 && !gpuDeviceStatus?.available) {
+      throw new Error("Detect a supported GPU device in Advanced before loading with GPU offloading. Set GPU layers to 0 to use CPU only.");
+    }
     const activeModel = loadedModels.find((item) => item.id !== modelId);
     if (activeModel) {
       const activeInstanceId = activeModel.loaded_instances?.[0]?.id;
@@ -1333,7 +1337,7 @@ export default function App() {
           concurrent_predictions: Number(settings.concurrentPredictions || 1),
           batch_size: Number(settings.batchSize || 512),
           ubatch_size: Number(settings.ubatchSize || 128),
-        gpu_layers: Number(settings.gpuLayers || 0),
+          gpu_layers: Number(settings.gpuLayers || 0),
         } : {}),
       }),
     });
@@ -2145,6 +2149,11 @@ export default function App() {
                             disabled={isLoaded || modelBusy || !gpuDeviceStatus?.available}
                           />
                           <small>0 = CPU only. Higher values offload more layers. Applies the next time this model is loaded. Actual capacity depends on available GPU memory.</small>
+                          {!gpuDeviceStatus?.available && Number(currentModelSettings.gpuLayers) > 0 && (
+                            <button className="button secondary" type="button" onClick={() => updateModelSettings({ gpuLayers: "0" })} disabled={isLoaded || modelBusy}>
+                              Reset to CPU only
+                            </button>
+                          )}
                         </label>
                       ) : (
                         <p className="inline-hint">Select a model in Settings to configure its GPU layer offload.</p>
