@@ -1067,6 +1067,14 @@ async def delete_model(model_id: str) -> dict:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@app.get("/api/runtime/devices")
+async def runtime_devices() -> dict:
+    try:
+        return await asyncio.to_thread(llama_runtime_manager.list_devices)
+    except LlamaRuntimeError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/models/load/cancel")
 async def cancel_model_load() -> dict:
     if native_inference_runtime_manager.selected_provider == "native_inference":
