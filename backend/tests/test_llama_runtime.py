@@ -388,6 +388,23 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         with patch("llama_runtime.psutil.cpu_count", return_value=4):
             self.assertEqual(self.manager._default_cpu_threads(), 4)
 
+    def test_gpu_device_parser_keeps_accelerators_and_ignores_cpu(self):
+        output = (
+            "Available devices:\\n"
+            "  Vulkan0: AMD Radeon 530 (2048 MiB)\\n"
+            "  CPU: Intel processor\\n"
+        )
+        self.assertEqual(
+            self.manager._parse_gpu_devices(output),
+            [{"id": "Vulkan0", "name": "AMD Radeon 530 (2048 MiB)"}],
+        )
+
+    def test_gpu_device_parser_returns_empty_for_cpu_only_runtime(self):
+        self.assertEqual(
+            self.manager._parse_gpu_devices("Available devices:\\n  CPU: Intel processor"),
+            [],
+        )
+
     def test_launch_arguments_accept_gpu_layer_offload(self):
         args = self.manager.build_launch_arguments(
             "C:/Workspace/llama-server.exe",
