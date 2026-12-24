@@ -258,8 +258,12 @@ function Test-EnginePackage {
     }
 }
 
-if (-not (Select-String -LiteralPath (Join-Path $AppRoot "frontend\src\App.jsx") -Pattern "Manage Inference" -Quiet)) {
-    throw "This Workspace source does not include the Manage Inference interface. Use the current main branch source."
+$appSourcePath = Join-Path $AppRoot "frontend\src\App.jsx"
+$hasAdvancedToggle = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "Close Advanced" -Quiet)
+$hasCustomEngineSelector = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "Use Custom Inference Engine" -Quiet)
+$hasGpuHardwarePanel = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "GPU hardware and settings" -Quiet)
+if (-not ($hasAdvancedToggle -and $hasCustomEngineSelector -and $hasGpuHardwarePanel)) {
+    throw "This Workspace source is missing the Advanced custom inference section. Use the current main branch source."
 }
 
 $EngineOutput = Join-Path $OutputDirectory "engine"
@@ -391,7 +395,7 @@ Local AI Workspace with optional Custom Inference Engine
 1. Install Local-AI-Workspace-Setup.exe.
 2. Open Local AI Workspace and go to Settings.
 3. The default inference provider is the llama.cpp CPU runtime bundled with the installer.
-4. To use the optional engine, open Manage Inference and import:
+4. To use the optional engine, open Settings > Advanced and import:
    $EnginePackageDirectory
 5. Select Use Custom Inference Engine and load a supported model.
 
