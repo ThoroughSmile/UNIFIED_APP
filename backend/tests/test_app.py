@@ -121,6 +121,38 @@ class WorkspaceApiTests(unittest.TestCase):
         cls.client_context.__exit__(None, None, None)
         TEMP_DIR.cleanup()
 
+    def test_empty_assistant_placeholders_are_accepted_but_empty_user_messages_are_rejected(self):
+        placeholder = workspace_module.ChatMessage(role="assistant", content="")
+        self.assertEqual(placeholder.content, "")
+        with self.assertRaises(ValueError):
+            workspace_module.ChatMessage(role="user", content="   ")
+
+    def test_model_library_routes_separate_hide_restore_and_permanent_delete(self):
+        hidden_model = {"id": "nested/model-Q4.gguf", "name": "Model Q4", "is_hidden": True}
+        with (
+            patch.object(workspace_module.llama_runtime_manager, "list_hidden_models", return_value=[hidden_model]),
+            patch.object(workspace_module.llama_runtime_manager, "hide_model") as hide,
+            patch.object(workspace_module.llama_runtime_manager, "restore_model") as restore,
+            patch.object(workspace_module.llama_runtime_manager, "delete_model_file") as delete_file,
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value={"running": False}),
+        ):
+            listed = self.client.get("/api/models/hidden")
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(listed.json()["models"], [hidden_model])
+
+            hidden = self.client.post("/api/models/nested%2Fmodel-Q4.gguf/hide")
+            self.assertEqual(hidden.status_code, 200)
+            self.assertTrue(hidden.json()["file_kept"])
+            hide.assert_called_once_with("nested/model-Q4.gguf")
+
+            restored = self.client.post("/api/models/nested%2Fmodel-Q4.gguf/restore")
+            self.assertEqual(restored.status_code, 200)
+            restore.assert_called_once_with("nested/model-Q4.gguf")
+
+            deleted = self.client.delete("/api/models/nested%2Fmodel-Q4.gguf")
+            self.assertEqual(deleted.status_code, 200)
+            delete_file.assert_called_once_with("nested/model-Q4.gguf")
+
     def test_workspace_api_rejects_non_loopback_hosts_and_origins(self):
         allowed = self.client.get("/api/health")
         self.assertEqual(allowed.status_code, 200)
