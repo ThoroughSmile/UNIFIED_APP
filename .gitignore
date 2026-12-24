@@ -20,3 +20,8 @@ data/
 frontend/src-tauri/target/
 frontend/src-tauri/binaries/
 backend/.desktop-build/
+
+# Generated during the Windows release build and embedded in the installer.
+frontend/src-tauri/resources/llama.cpp/
+release-output/
+build-windows-release.log

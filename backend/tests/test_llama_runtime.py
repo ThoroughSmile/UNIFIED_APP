@@ -42,6 +42,27 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         self.assertEqual(detected_via_property, executable.resolve())
         self.assertEqual(runtime_status["runtime_source"], "existing")
 
+    def test_bundled_runtime_is_preferred_to_an_external_path_binary(self):
+        bundle = Path(self.temp.name) / "resources" / "llama.cpp"
+        bundle.mkdir(parents=True)
+        filename = "llama-server.exe" if os.name == "nt" else "llama-server"
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        bundled_binary = bundle / filename
+        bundled_binary.write_bytes(signature + bytes(64))
+        external_binary = Path(self.temp.name) / "external" / filename
+        external_binary.parent.mkdir()
+        external_binary.write_bytes(signature + bytes(64))
+
+        with patch.dict(os.environ, {"WORKSPACE_BUNDLED_LLAMA_DIR": str(bundle)}):
+            manager = LlamaCppRuntimeManager(Path(self.temp.name) / "bundled-data")
+        with patch("llama_runtime.shutil.which", return_value=str(external_binary)):
+            self.assertEqual(manager.binary_path, bundled_binary.resolve())
+            status = manager.status()
+
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["runtime_source"], "bundled")
+        self.assertEqual(status["runtime_version"], RUNTIME_RELEASE)
+
     def test_huggingface_blob_url_is_normalized_and_other_hosts_are_rejected(self):
         from llama_runtime import normalize_huggingface_model_url
         self.assertEqual(

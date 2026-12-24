@@ -200,6 +200,16 @@ fn start_backend(app: &tauri::AppHandle) -> io::Result<()> {
         .sidecar("workspace-backend")
         .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
+    let command = match app.path().resource_dir() {
+        Ok(resource_directory) => command.env(
+            "WORKSPACE_BUNDLED_LLAMA_DIR",
+            resource_directory.join("llama.cpp"),
+        ),
+        Err(error) => {
+            log_desktop(&format!("Could not resolve bundled inference resources: {error}"));
+            command
+        }
+    };
     let command = command.env("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", shutdown_token);
     let (mut events, child) = command
         .set_process_group(true)

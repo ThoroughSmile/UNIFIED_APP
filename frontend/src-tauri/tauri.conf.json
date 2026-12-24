@@ -26,8 +26,15 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "icon": [],
-    "externalBin": ["binaries/workspace-backend"]
+    "externalBin": [
+      "binaries/workspace-backend"
+    ],
+    "resources": {
+      "resources/llama.cpp/": "llama.cpp/"
+    }
   }
 }

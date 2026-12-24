@@ -285,6 +285,11 @@ class LlamaCppRuntimeManager:
     ):
         self.data_directory = Path(data_directory).expanduser().resolve()
         self.runtime_directory = self.data_directory / "runtime" / "llama.cpp"
+        bundled_runtime = os.environ.get("WORKSPACE_BUNDLED_LLAMA_DIR", "").strip()
+        self.bundled_runtime_directory = (
+            Path(bundled_runtime).expanduser()
+            if bundled_runtime else None
+        )
         self.default_models_directory = self.data_directory / "models"
         self.models_directory_config_path = self.data_directory / "models-directory.json"
         self.model_display_names_path = self.data_directory / "model-display-names.json"
@@ -401,6 +406,18 @@ class LlamaCppRuntimeManager:
             return candidate
         return None
 
+    @property
+    def bundled_binary_path(self) -> Path | None:
+        """Return the validated llama-server shipped inside the desktop application."""
+        root = self.bundled_runtime_directory
+        if root is None or root.is_symlink() or not root.is_dir():
+            return None
+        filename = "llama-server.exe" if os.name == "nt" else "llama-server"
+        try:
+            return _find_server_binary(root, filename, system=platform.system())
+        except LlamaRuntimeError:
+            return None
+
     def detect_existing_binary(self) -> Path | None:
         """Find a pre-existing llama-server executable without a manual path setting."""
         filename = "llama-server.exe" if os.name == "nt" else "llama-server"
@@ -460,7 +477,11 @@ class LlamaCppRuntimeManager:
 
     @property
     def binary_path(self) -> Path | None:
-        return self.managed_binary_path or self.detect_existing_binary()
+        return (
+            self.bundled_binary_path
+            or self.managed_binary_path
+            or self.detect_existing_binary()
+        )
 
     def install_runtime(self) -> dict[str, Any]:
         """Download, checksum-verify, and atomically install the pinned runtime."""
@@ -1456,10 +1477,19 @@ class LlamaCppRuntimeManager:
                 self._process_state_cleanup()
             manifest = self.runtime_manifest or {}
             managed_binary = self.managed_binary_path
+            bundled_binary = self.bundled_binary_path
             return {
                 "provider": "llama.cpp",
-                "runtime_version": manifest.get("release") if managed_binary else None,
-                "runtime_source": "workspace" if managed_binary else ("existing" if installed else None),
+                "runtime_version": (
+                    RUNTIME_RELEASE if bundled_binary
+                    else manifest.get("release") if managed_binary
+                    else None
+                ),
+                "runtime_source": (
+                    "bundled" if bundled_binary
+                    else "workspace" if managed_binary
+                    else "existing" if installed else None
+                ),
                 "installed": installed,
                 "running": running,
                 "ready": ready,

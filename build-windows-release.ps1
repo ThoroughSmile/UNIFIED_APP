@@ -178,6 +178,51 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
+$LlamaCppRelease = "b13382"
+$LlamaCppArchiveName = "llama-b13382-bin-win-cpu-x64.zip"
+$LlamaCppArchiveUrl = "https://github.com/ggml-org/llama.cpp/releases/download/$LlamaCppRelease/$LlamaCppArchiveName"
+$LlamaCppArchiveSha256 = "20aab477f9245f1924a4daf1f3743b02332351a661ac26da0a2d2ae12c908f68"
+$LlamaCppArchiveSize = 27541830
+$LlamaCppArchive = Join-Path $OutputDirectory $LlamaCppArchiveName
+$LlamaCppResourceDirectory = Join-Path $AppRoot "frontend\src-tauri\resources\llama.cpp"
+
+Write-Host ""
+Write-Host "Preparing the bundled llama.cpp CPU runtime ($LlamaCppRelease)." -ForegroundColor Yellow
+if (-not (Test-Path -LiteralPath $LlamaCppArchive -PathType Leaf) -or
+    (Get-Item -LiteralPath $LlamaCppArchive).Length -ne $LlamaCppArchiveSize -or
+    (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LlamaCppArchiveSha256) {
+    Remove-Item -LiteralPath $LlamaCppArchive -Force -ErrorAction SilentlyContinue
+    Invoke-WebRequest -Uri $LlamaCppArchiveUrl -OutFile $LlamaCppArchive
+}
+$actualLlamaHash = (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+$actualLlamaSize = (Get-Item -LiteralPath $LlamaCppArchive).Length
+if ($actualLlamaSize -ne $LlamaCppArchiveSize -or $actualLlamaHash -ne $LlamaCppArchiveSha256) {
+    throw "The llama.cpp CPU runtime download failed its pinned size or SHA-256 verification."
+}
+
+if (Test-Path -LiteralPath $LlamaCppResourceDirectory) {
+    Remove-Item -LiteralPath $LlamaCppResourceDirectory -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $LlamaCppResourceDirectory | Out-Null
+Expand-Archive -LiteralPath $LlamaCppArchive -DestinationPath $LlamaCppResourceDirectory -Force
+$llamaServerBinary = Get-ChildItem -LiteralPath $LlamaCppResourceDirectory -Filter "llama-server.exe" -File -Recurse |
+    Select-Object -First 1
+if (-not $llamaServerBinary) {
+    throw "The pinned llama.cpp archive did not contain llama-server.exe."
+}
+$llamaSignatureStream = [IO.File]::OpenRead($llamaServerBinary.FullName)
+try {
+    $llamaSignature = New-Object byte[] 2
+    [void]$llamaSignatureStream.Read($llamaSignature, 0, 2)
+}
+finally {
+    $llamaSignatureStream.Dispose()
+}
+if ([Text.Encoding]::ASCII.GetString($llamaSignature) -ne "MZ") {
+    throw "The bundled llama-server.exe did not have a valid Windows executable signature."
+}
+Write-Host "Bundled llama.cpp runtime verified: $($llamaServerBinary.FullName)" -ForegroundColor Green
+
 function Test-EnginePackage {
     param([string]$PackageDirectory, [string]$ArchivePath)
 
@@ -345,7 +390,7 @@ Local AI Workspace with optional Custom Inference Engine
 
 1. Install Local-AI-Workspace-Setup.exe.
 2. Open Local AI Workspace and go to Settings.
-3. The default inference provider is llama.cpp. Set it up if needed.
+3. The default inference provider is the llama.cpp CPU runtime bundled with the installer.
 4. To use the optional engine, open Manage Inference and import:
    $EnginePackageDirectory
 5. Select Use Custom Inference Engine and load a supported model.
@@ -365,12 +410,11 @@ Local AI Workspace (llama.cpp build)
 
 1. Install Local-AI-Workspace-Setup.exe.
 2. Open Local AI Workspace and go to Settings.
-3. Under AI engine, select Set up llama.cpp if the engine is not already installed.
+3. The llama.cpp CPU runtime is included with the installer and is ready to use.
 4. Open Settings > Models, select a GGUF model, and choose Load.
 5. Start chatting. The Custom Inference Engine is optional and is not required by this build.
 
-The complete Workspace backend test suite runs before the Windows installer is created.
-The llama.cpp runtime and model weights are not bundled; Workspace can install llama.cpp and use GGUF files from your selected model folder.
+The complete Workspace backend test suite runs before the Windows installer is created. The build downloads and SHA-256 verifies the pinned llama.cpp CPU release before bundling it. Model weights are not bundled; import your own GGUF files.
 "@
 }
 Set-Content -LiteralPath (Join-Path $OutputDirectory "HOW-TO-USE.txt") -Value $Instructions -Encoding UTF8

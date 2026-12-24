@@ -18,7 +18,7 @@ Settings keeps engine setup and model management in one place.
 
 ### AI engine
 
-Workspace searches PATH and common installation locations for a compatible llama.cpp server. If none is found, **Set up engine** downloads and verifies the supported Windows x64 CPU build into Workspace's own data directory.
+The Windows installer includes the pinned official llama.cpp CPU runtime. Workspace uses this bundled copy by default, so a separate LM Studio or llama.cpp installation is not required. Source/development builds without the bundled resource can still use **Set up engine** to download and verify the same supported runtime.
 
 The engine starts automatically when a model is loaded.
 
@@ -44,13 +44,13 @@ After adding a server, Workspace can start it and discover its tools. Each disco
 
 Workspace manages the local inference lifecycle:
 
-1. It detects a compatible `llama-server` executable or downloads the supported runtime if none is found.
+1. The Windows installer ships with a pinned llama.cpp CPU runtime; the app selects that copy before considering any system-installed executable.
 2. It stores imported GGUF models in its own per-user model directory.
 3. When a model is loaded, it launches its own local inference process bound to loopback and verifies that the process is ready for that model.
 4. Chat sends requests through the Workspace backend to that process.
 5. Workspace tracks and shuts down only the inference process it owns.
 
-The current runtime build is CPU-only. Vulkan/CUDA detection and GPU offload are not included. The installer does not bundle llama.cpp or model weights; Workspace installs the runtime when needed and users import their own GGUF files.
+The bundled runtime is CPU-only. Vulkan/CUDA detection and GPU offload are not part of the default llama.cpp provider; GPU detection and offload belong only to the separate Custom Inference Engine. Model weights are not bundled and users import their own GGUF files.
 
 The experimental Custom Inference Engine provider defaults to a 4,096-token context and currently allows up to 32,768. Qwen3.5 GGUF metadata advertises 262,144 tokens, but the custom CPU engine caps the first release lower because its float32 full-attention cache grows with the selected context length. This is a runtime memory policy, not the model's metadata limit.
 
@@ -76,7 +76,7 @@ Run `setup.bat` first if the Python, Node.js, or Rust project dependencies are n
 
 **Default behavior:** builds the Local AI Workspace installer using llama.cpp. It does not require the separate NEW_1 repository, does not build the experimental Custom Inference Engine, and does not ask you to choose a Qwen3.5 test model.
 
-The build restores dependencies, runs the complete Workspace backend test suite, and creates the Windows installer in `release-output\Local-AI-Workspace-Setup.exe`. The llama.cpp runtime and model weights are not bundled; Workspace can install llama.cpp and use GGUF files from the selected model folder.
+The build downloads the pinned llama.cpp CPU release, verifies its file size and SHA-256 digest, stages it as a Tauri resource, runs the complete Workspace backend test suite, and creates the Windows installer in `release-output\Local-AI-Workspace-Setup.exe`. The resulting installer contains llama.cpp; model weights remain separate and are imported by the user.
 
 The Custom Inference Engine is optional. Only run `build-windows-release.bat -IncludeCustomEngine` when deliberately building that separate experimental runtime and when its full source folder and Qwen3.5 0.8B GGUF are available.
 
