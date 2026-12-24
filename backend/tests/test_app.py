@@ -1675,6 +1675,7 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
                     "model": "fixture.gguf",
                     "context_length": 8192,
                     "reasoning_budget": 512,
+                    "gpu_layers": 27,
                 },
             )
         self.assertEqual(response.status_code, 200)
@@ -1683,6 +1684,7 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             context_length=8192,
             reasoning_budget=512,
             concurrent_predictions=1,
+            gpu_layers=27,
             batch_size=512,
             ubatch_size=128,
         )
