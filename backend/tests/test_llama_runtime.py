@@ -276,8 +276,8 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         ]) as request:
             self.assertTrue(self.manager._probe_health())
         self.assertEqual(request.call_count, 2)
-        request.assert_any_call("http://127.0.0.1:12345/health", timeout=1.5)
-        request.assert_any_call("http://127.0.0.1:12345/v1/models", timeout=1.5)
+        request.assert_any_call("http://127.0.0.1:12345/health", timeout=1.5, trust_env=False)
+        request.assert_any_call("http://127.0.0.1:12345/v1/models", timeout=1.5, trust_env=False)
 
     def test_startup_can_be_cancelled_without_taking_the_startup_lock(self):
         event = threading.Event()
@@ -373,16 +373,31 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         gib = 1024 ** 3
         self.assertEqual(
             self.manager._startup_timeout_for_size(2 * gib, 240.0),
-            240.0,
+            360.0,
         )
-        self.assertGreater(
+        self.assertEqual(
             self.manager._startup_timeout_for_size(9 * gib, 240.0),
-            600.0,
+            990.0,
         )
         self.assertEqual(
             self.manager._startup_timeout_for_size(40 * gib, 240.0),
-            900.0,
+            1200.0,
         )
+
+    def test_default_threads_prefer_physical_cores(self):
+        with patch("llama_runtime.psutil.cpu_count", return_value=4):
+            self.assertEqual(self.manager._default_cpu_threads(), 4)
+
+    def test_launch_arguments_accept_gpu_layer_offload(self):
+        args = self.manager.build_launch_arguments(
+            "C:/Workspace/llama-server.exe",
+            "C:/Workspace/models/test.gguf",
+            23456,
+            context_length=8192,
+            threads=4,
+            gpu_layers=27,
+        )
+        self.assertEqual(args[args.index("--n-gpu-layers") + 1], "27")
 
     def test_reasoning_budget_is_passed_to_llama_server_when_configured(self):
         args = self.manager.build_launch_arguments(
