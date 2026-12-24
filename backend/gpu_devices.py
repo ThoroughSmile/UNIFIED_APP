@@ -39,7 +39,7 @@ def _parse_linux_devices(output: str) -> list[dict[str, Any]]:
         if not any(kind in line.casefold() for kind in controller_types):
             continue
         fields = re.findall(r'"([^"]*)"', line)
-        name = " ".join(part.strip() for part in fields[1:3] if part.strip())
+        name = " ".join(part.strip() for part in fields[2:4] if part.strip())
         devices.append({"id": f"GPU{len(devices)}", "name": name or line.strip()})
     return devices
 
