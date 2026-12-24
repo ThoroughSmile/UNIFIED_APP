@@ -1689,6 +1689,18 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             ubatch_size=128,
         )
 
+    def test_runtime_gpu_devices_endpoint_returns_detected_devices(self):
+        expected = {
+            "available": True,
+            "devices": [{"id": "Vulkan0", "name": "AMD Radeon 530 (2048 MiB)"}],
+            "message": None,
+            "output": "Available devices: Vulkan0",
+        }
+        with patch.object(workspace_module.llama_runtime_manager, "list_devices", return_value=expected):
+            response = self.client.get("/api/runtime/devices")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+
     def test_runtime_stop_dispatches_to_workspace_manager(self):
         status = {
             "provider": "llama.cpp", "runtime_version": "b13382",
