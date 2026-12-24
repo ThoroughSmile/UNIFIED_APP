@@ -310,7 +310,7 @@ class LlamaRuntimePathAndModelTests(unittest.TestCase):
         model = self.manager.import_model(io.BytesIO(payload), "keep-me.gguf")
         path = self.manager.resolve_model(model["id"])
 
-        self.manager.hide_model(model["id"])
+        self.manager.remove_model(model["id"])
 
         self.assertTrue(path.is_file())
         self.assertEqual(path.read_bytes(), payload)
