@@ -243,6 +243,9 @@ function ResponseMetrics({ metrics, compact = false }) {
         {metrics.system_ram_peak_gb != null && (
           <p className="metrics-note">RAM and CPU figures cover the whole computer during this run, not just the model process.</p>
         )}
+        {metrics.partial_measurement_source === "client_stream" && (
+          <p className="metrics-note">The request was stopped before the runtime supplied its final usage report. Timing and character counts are partial client-side measurements; token counts may be unavailable.</p>
+        )}
         {metrics.runtime_api === "openai_compatible" && (
           <p className="metrics-note">Some native timing and token measurements are not exposed by this runtime.</p>
         )}
@@ -543,8 +546,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshHiddenModels();
-  }, [refreshHiddenModels]);
+    if (backendAvailable) void refreshHiddenModels();
+  }, [backendAvailable, refreshHiddenModels]);
 
   const refreshConversations = useCallback(async (query = "") => {
     try {
@@ -1162,7 +1165,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ path: selected }),
       });
-      await refreshConnection();
+      await Promise.all([refreshConnection(), refreshHiddenModels()]);
       setStatusMessage("Model folder changed. Existing models in that folder are now available. "
         + formatBytes(result.free_bytes) + " free.");
     } catch (error) {
