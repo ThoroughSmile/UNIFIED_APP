@@ -778,6 +778,7 @@ class ModelLoadRequest(BaseModel):
     concurrent_predictions: int = Field(default=1, ge=1, le=16)
     batch_size: int = Field(default=512, ge=32, le=8192)
     ubatch_size: int = Field(default=128, ge=32, le=8192)
+    gpu_layers: int = Field(default=0, ge=0, le=512)
 
 
 class ModelRevealRequest(BaseModel):
@@ -1110,6 +1111,7 @@ async def load_model(request: ModelLoadRequest) -> dict:
                 concurrent_predictions=request.concurrent_predictions,
                 batch_size=request.batch_size,
                 ubatch_size=request.ubatch_size,
+                gpu_layers=request.gpu_layers,
             )
     except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
