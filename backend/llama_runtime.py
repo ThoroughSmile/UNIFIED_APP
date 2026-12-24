@@ -1093,6 +1093,20 @@ class LlamaCppRuntimeManager:
             arguments.extend(["--reasoning-budget", str(reasoning_budget)])
         return arguments
 
+    @staticmethod
+    def _parse_gpu_devices(output: str) -> list[dict[str, str]]:
+        """Parse named accelerator devices from llama.cpp --list-devices output."""
+        devices = []
+        for line in str(output or "").splitlines():
+            match = re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]*\d+)\s*:\s*(.+?)\s*$", line)
+            if not match:
+                continue
+            device_id, device_name = match.groups()
+            if device_id.casefold().startswith("cpu"):
+                continue
+            devices.append({"id": device_id, "name": device_name})
+        return devices
+
     def list_devices(self) -> dict[str, Any]:
         """Ask the selected llama.cpp binary which accelerator devices it can use."""
         binary = self.binary_path
@@ -1135,15 +1149,7 @@ class LlamaCppRuntimeManager:
             raise LlamaRuntimeError(f"Could not query llama.cpp GPU devices: {error}") from error
 
         output = (result.stdout or "").strip()
-        devices = []
-        for line in output.splitlines():
-            match = re.match(r"^\s*([A-Za-z][A-Za-z0-9_-]*\d+)\s*:\s*(.+?)\s*$", line)
-            if not match:
-                continue
-            device_id, device_name = match.groups()
-            if device_id.casefold().startswith("cpu"):
-                continue
-            devices.append({"id": device_id, "name": device_name})
+        devices = self._parse_gpu_devices(output)
         available = bool(devices) and result.returncode == 0
         return {
             "available": available,
