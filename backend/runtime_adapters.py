@@ -956,19 +956,23 @@ class WorkspaceRuntimeAdapter(_HTTPRuntimeAdapter):
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise RuntimeAdapterResponseError("Workspace Runtime chat requires a non-empty messages array.")
+        # Workspace sends only settings declared by the engine. Forward all
+        # non-envelope values instead of imposing an OpenAI parameter allowlist.
         parameters: dict[str, Any] = {}
-        for source, target in (
-            ("temperature", "temperature"),
-            ("top_p", "top_p"),
-            ("top_k", "top_k"),
-            ("min_p", "min_p"),
-            ("repeat_penalty", "repeat_penalty"),
-            ("max_tokens", "max_output_tokens"),
-            ("max_completion_tokens", "max_output_tokens"),
-            ("seed", "seed"),
-        ):
-            if source in payload:
-                parameters[target] = payload[source]
+        envelope = {"model", "messages", "stream", "stream_options", "tools", "tool_choice"}
+        aliases = {
+            "max_tokens": "max_output_tokens",
+            "max_completion_tokens": "max_output_tokens",
+            "reasoning_effort": "thinking_mode",
+            "chat_template_kwargs": "template_options",
+        }
+        for source, value in payload.items():
+            if source in envelope:
+                continue
+            target = aliases.get(source, source)
+            if source == "reasoning_effort" and value == "none":
+                value = "off"
+            parameters[target] = value
         saw_finished = False
         chat_input: dict[str, Any] = {"messages": messages}
         raw_tools = payload.get("tools")

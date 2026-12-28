@@ -141,7 +141,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
 
     def test_wrong_platform_and_unknown_protocol_are_rejected(self):
         self._write_package(platform_id="other-os-x64")
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not valid Workspace"):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not a valid Workspace"):
             self.manager.install_package(self.package)
 
         self._write_package(protocol="undocumented_protocol")

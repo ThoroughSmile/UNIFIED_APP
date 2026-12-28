@@ -584,6 +584,9 @@ class WorkspaceRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "temperature": 0.2,
                 "top_p": 0.8,
                 "max_tokens": 48,
+                "min_p": 0.05,
+                "mirostat_tau": 5.0,
+                "reasoning_effort": "none",
                 "stream": True,
             })
         ]
@@ -593,6 +596,9 @@ class WorkspaceRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0]["input"]["messages"][0]["content"], "Say hello.")
         self.assertEqual(requests[0]["parameters"]["max_output_tokens"], 48)
         self.assertEqual(requests[0]["parameters"]["temperature"], 0.2)
+        self.assertEqual(requests[0]["parameters"]["min_p"], 0.05)
+        self.assertEqual(requests[0]["parameters"]["mirostat_tau"], 5.0)
+        self.assertEqual(requests[0]["parameters"]["thinking_mode"], "off")
         finished = [event for event in events if event.kind == "finished"]
         self.assertEqual(len(finished), 1)
         self.assertEqual(finished[0].data["message"], "Hello")

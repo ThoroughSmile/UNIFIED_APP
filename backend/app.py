@@ -1889,8 +1889,15 @@ async def stream_chat_events_with_mcp_tools(
 
     # A greeting or acknowledgement has no useful MCP action. Avoid adding even
     # the compact discovery schema to these ordinary chat requests.
+    adapter_capability = getattr(
+        getattr(runtime_adapter, "capabilities", None),
+        "chat_tool_calling",
+        None,
+    )
+    if adapter_capability is None:
+        adapter_capability = getattr(runtime_adapter, "api_mode", None) == "openai_compatible"
     if (
-        not getattr(runtime_adapter.capabilities, "chat_tool_calling", False)
+        not adapter_capability
         or not catalog.definitions
         or is_non_tool_chat_message(latest_user_text)
     ):
@@ -2369,8 +2376,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
 
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
     mcp_catalog_error: str | None = None
+    declared_tool_calling = snapshot.get("runtime_capabilities", {}).get("chat_tool_calling")
+    if declared_tool_calling is None:
+        declared_tool_calling = snapshot.get("api_mode") == "openai_compatible"
     if (
-        snapshot.get("runtime_capabilities", {}).get("chat_tool_calling", False)
+        declared_tool_calling
         and mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
     ):
