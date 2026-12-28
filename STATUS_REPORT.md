@@ -56,3 +56,15 @@ When revisiting this:
 - Preserve complete saved conversation histories.
 - Validate actual user-facing behavior; mocked tests are supplemental, not proof of end-to-end functionality.
 - Update this file as a concise planning log rather than recreating large handoff/reset prompts.
+
+## NEW_1 native Q4 app integration — 28 December 2026
+
+**Goal:** Run the matched NEW_1 CPU candidate through Workspace on the user's own machine, with the ordinary llama.cpp runtime preserved as the default and comparison path.
+
+The existing app importer accepted only the daemon and server binaries and the native manager launched the daemon without native-Q4 activation arguments. A Q4-enabled package could therefore be rejected at import or, after a permissive import change, still run the llama.cpp path. Either outcome would make an in-app comparison invalid.
+
+The integration now recognizes only the exact pinned NEW_1 manifest descriptor (Qwen35 CPU source revision, checkpoint revision and SHA-256, plus the matching pinned llama.cpp CPU revision), verifies and installs the package's Qwen35 CPU license, and downloads the separate calibrated Q4 checkpoint from its immutable Hugging Face revision on first native-engine load. The checkpoint files are verified against the repository SHA256SUMS manifest and the fixed model.q35h SHA-256 before use. The downloaded checkpoint is kept in Workspace's runtime cache, separate from the GGUF model library.
+
+When this descriptor is present, Workspace starts NEW_1 with explicit --native-q4-model-dir, --native-q4-weights and four-thread arguments. It confirms the server health response reports new1-native-q4-cpu before reporting the engine ready. A failed download, checksum, tokenizer or engine startup is an error; it never silently retries through llama.cpp. Packages without the exact descriptor retain their original llama.cpp daemon launch behavior. The UI names the option NEW_1 native Q4 (CPU) and explains first-load weight download and local inference.
+
+Validation added to backend/tests/test_native_inference_runtime.py covers descriptor recognition, license preservation, rejection of a mismatched descriptor, explicit native-Q4 launch arguments, and unchanged llama.cpp launch for legacy packages. These tests have not yet been executed in this environment. The app's local matched A/B comparison remains the acceptance step and must measure all four short/long prefill/decode categories against the app's actual llama.cpp CPU provider. The hosted 125.68% result is a prior reference, not an assumed on-machine result.
