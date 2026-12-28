@@ -694,7 +694,7 @@ def create_snapshot_runtime_adapter(snapshot: dict[str, Any]):
     )
     raw = snapshot.get("runtime_capabilities")
     if isinstance(raw, dict):
-        adapter.capabilities = RuntimeCapabilities(
+        capabilities = RuntimeCapabilities(
             model_inventory=bool(raw.get("model_inventory", False)),
             chat_stream=bool(raw.get("chat_stream", False)),
             model_load=bool(raw.get("model_load", False)),
@@ -710,6 +710,12 @@ def create_snapshot_runtime_adapter(snapshot: dict[str, Any]):
             input_modalities=frozenset(raw.get("input_modalities", ["text"])),
             output_modalities=frozenset(raw.get("output_modalities", ["text"])),
         )
+        try:
+            adapter.capabilities = capabilities
+        except (AttributeError, TypeError):
+            # Some external host/test adapters are immutable or protocol-only;
+            # their own declarations (or the compatibility fallback) remain authoritative.
+            pass
     return adapter
 
 def decode_json(value, fallback):

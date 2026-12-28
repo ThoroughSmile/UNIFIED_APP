@@ -145,7 +145,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             self.manager.install_package(self.package)
 
         self._write_package(protocol="undocumented_protocol")
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not valid Workspace"):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not a valid Workspace"):
             self.manager.install_package(self.package)
 
     def test_custom_provider_is_opt_in_and_persists_after_restart(self):
