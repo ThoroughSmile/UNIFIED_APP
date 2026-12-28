@@ -240,42 +240,13 @@ function Test-EnginePackage {
         if ($manifest.backend -ne "cpu") { return $false }
         if ($manifest.model -ne "qwen3.5-0.8b") { return $false }
         if ($manifest.max_context -ne 32768) { return $false }
-
-        # Accept the legacy two-executable package or the exact pinned NEW_1
-        # native-Q4 package, which also includes the Qwen35 CPU license file.
-        $expectedFiles = @("inference_daemon.exe", "inference_server.exe")
-        $nativeQ4Entries = @(
-            $manifest.optional_cpu_engines |
-                Where-Object { $_.name -eq "qwen35-native-q4" }
-        )
-        if ($nativeQ4Entries.Count -gt 0) {
-            if ($nativeQ4Entries.Count -ne 1) { return $false }
-            $nativeQ4 = $nativeQ4Entries[0]
-            if ($nativeQ4.built -ne $true) { return $false }
-            if ($nativeQ4.source_revision -ne "940cb16c11ac15ccf7eda855ae82a24d7cdacf67") { return $false }
-            if ($nativeQ4.model_repository -ne "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4") { return $false }
-            if ($nativeQ4.model_revision -ne "cf942cf357deac8ae012b5936edf9c25e007c0ee") { return $false }
-            if ($nativeQ4.model_sha256 -ne "6553a4855f7344070e2a835cd30ff04212304e081c89658fe71b78e77164955a") { return $false }
-            if ($nativeQ4.activation -ne "explicit --native-q4-model-dir and --native-q4-weights") { return $false }
-            if ($manifest.cpu_engine -ne "llama.cpp") { return $false }
-            if ($manifest.cpu_engine_revision -ne "d0a75b311e636c2aee571ba7ef0b555a60370523") { return $false }
-            $expectedFiles += "licenses/qwen35-cpu-MIT.txt"
-        }
-
-        $actualFiles = @($manifest.files.PSObject.Properties.Name | Sort-Object)
-        $expectedFiles = @($expectedFiles | Sort-Object)
-        if (($actualFiles -join "|") -ne ($expectedFiles -join "|")) { return $false }
-
-        # Hash and size-check every asset, including the required Q4 license.
-        foreach ($name in $expectedFiles) {
-            $relativePath = $name.Replace("/", "\")
-            $binary = Join-Path $PackageDirectory ("bin\" + $relativePath)
+        if (@($manifest.files.PSObject.Properties.Name).Count -ne 2) { return $false }
+        foreach ($name in @("inference_daemon.exe", "inference_server.exe")) {
+            $binary = Join-Path $PackageDirectory "bin\$name"
             if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { return $false }
             $entryProperty = $manifest.files.PSObject.Properties[$name]
             if (-not $entryProperty) { return $false }
             $entry = $entryProperty.Value
-            if ($entry.size -le 0) { return $false }
-            if ($entry.sha256 -notmatch "^[0-9a-f]{64}$") { return $false }
             $actualHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
             $actualSize = (Get-Item -LiteralPath $binary).Length
             if ($actualHash -ne $entry.sha256 -or $actualSize -ne $entry.size) { return $false }
@@ -424,13 +395,11 @@ Local AI Workspace with optional Custom Inference Engine
 1. Install Local-AI-Workspace-Setup.exe.
 2. Open Local AI Workspace and go to Settings.
 3. The default inference provider is the llama.cpp CPU runtime bundled with the installer.
-4. To use NEW_1, open Settings > Advanced and import:
+4. To use the optional engine, open Settings > Advanced and import:
    $EnginePackageDirectory
-5. Select Use NEW_1 native Q4 (CPU) and load the same Qwen3.5 GGUF model.
-   Its pinned calibrated CPU weights are downloaded and verified on first load.
-6. Switch to Use llama.cpp (CPU default) to compare performance on the same machine.
+5. Select Use Custom Inference Engine and load a supported model.
 
-Selected Qwen3.5 GGUF model:
+Acceptance-tested model:
 $ModelPath
 
 Runtime ZIP:

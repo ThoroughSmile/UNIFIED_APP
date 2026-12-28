@@ -7,7 +7,6 @@ import platform
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
 from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -16,9 +15,6 @@ if str(BACKEND_ROOT) not in sys.path:
 
 
 from native_inference_runtime import (
-    NATIVE_Q4_LLAMA_CPP_REVISION,
-    NATIVE_Q4_MANIFEST_FIELDS,
-    NATIVE_Q4_PACKAGE_LICENSE,
     NativeInferenceRuntimeError,
     NativeInferenceRuntimeManager,
 )
@@ -81,120 +77,6 @@ class NativeRuntimePackageTests(unittest.TestCase):
         status = self.manager.status()
         self.assertEqual(status["backend"], "cpu")
         self.assertFalse(status["gpu_supported"])
-
-    def _enable_native_q4_manifest(self, *, valid: bool = True):
-        license_path = self.bin / "licenses" / "qwen35-cpu-MIT.txt"
-        license_path.parent.mkdir(parents=True)
-        license_path.write_text("Pinned Qwen35 CPU MIT license fixture.\\n", encoding="utf-8")
-        manifest_path = self.package / "runtime-manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["files"][NATIVE_Q4_PACKAGE_LICENSE] = {
-            "size": license_path.stat().st_size,
-            "sha256": hashlib.sha256(license_path.read_bytes()).hexdigest(),
-        }
-        descriptor = dict(NATIVE_Q4_MANIFEST_FIELDS)
-        if not valid:
-            descriptor["source_revision"] = "unrecognized-revision"
-        manifest["cpu_engine"] = "llama.cpp"
-        manifest["cpu_engine_revision"] = NATIVE_Q4_LLAMA_CPP_REVISION
-        manifest["optional_cpu_engines"] = [descriptor]
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-
-    def test_native_q4_package_import_copies_and_advertises_the_pinned_engine(self):
-        self._enable_native_q4_manifest()
-        status = self.manager.install_package(self.package)
-        self.assertTrue(status["native_q4_available"])
-        self.assertFalse(status["native_q4_model_ready"])
-        installed_license = (
-            Path(status["install_directory"]) / "bin" / "licenses" / "qwen35-cpu-MIT.txt"
-        )
-        self.assertTrue(installed_license.is_file())
-
-    def test_invalid_native_q4_descriptor_is_rejected(self):
-        self._enable_native_q4_manifest(valid=False)
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "optional native-Q4"):
-            self.manager.install_package(self.package)
-
-    def test_native_q4_package_launches_the_native_backend_explicitly(self):
-        self._enable_native_q4_manifest()
-        self.manager.install_package(self.package)
-        q4_directory = self.root / "verified-q4-model"
-        q4_directory.mkdir()
-        (q4_directory / "model.q35h").write_bytes(b"fixture")
-
-        class FakeProcess:
-            pid = 999_999_999
-
-            def __init__(self):
-                self.stopped = False
-
-            def poll(self):
-                return 0 if self.stopped else None
-
-            def terminate(self):
-                self.stopped = True
-
-            def kill(self):
-                self.stopped = True
-
-            def wait(self, timeout=None):
-                self.stopped = True
-                return 0
-
-        self.manager.process_factory = Mock(return_value=FakeProcess())
-        with (
-            patch.object(self.manager, "_ensure_native_q4_model", return_value=q4_directory),
-            patch.object(self.manager, "_probe_health", return_value=True),
-            patch.object(self.manager, "_write_process_record"),
-            patch.object(self.manager, "_free_loopback_port", return_value=43219),
-        ):
-            result = self.manager.start_model("qwen35-0.8b-Q4_K_M.gguf", context_length=4096)
-        arguments = self.manager.process_factory.call_args.args[0]
-        self.assertIn("--native-q4-model-dir", arguments)
-        self.assertIn(str(q4_directory), arguments)
-        self.assertIn("--native-q4-weights", arguments)
-        self.assertIn(str(q4_directory / "model.q35h"), arguments)
-        self.assertIn("--threads", arguments)
-        self.assertEqual(result["load_config"]["active_cpu_engine"], "qwen35-native-q4")
-        self.assertEqual(result["load_config"]["runtime_mode"], "new1-native-q4-cpu")
-        self.manager.stop()
-
-    def test_legacy_package_keeps_the_llama_cpp_daemon_path(self):
-        self.manager.install_package(self.package)
-
-        class FakeProcess:
-            pid = 999_999_998
-
-            def __init__(self):
-                self.stopped = False
-
-            def poll(self):
-                return 0 if self.stopped else None
-
-            def terminate(self):
-                self.stopped = True
-
-            def kill(self):
-                self.stopped = True
-
-            def wait(self, timeout=None):
-                self.stopped = True
-                return 0
-
-        self.manager.process_factory = Mock(return_value=FakeProcess())
-        with (
-            patch.object(self.manager, "_ensure_native_q4_model") as ensure_q4,
-            patch.object(self.manager, "_probe_health", return_value=True),
-            patch.object(self.manager, "_write_process_record"),
-            patch.object(self.manager, "_free_loopback_port", return_value=43220),
-        ):
-            result = self.manager.start_model("qwen35-0.8b-Q4_K_M.gguf", context_length=4096)
-        arguments = self.manager.process_factory.call_args.args[0]
-        self.assertNotIn("--native-q4-model-dir", arguments)
-        self.assertEqual(result["load_config"]["active_cpu_engine"], "llama.cpp")
-        self.assertEqual(result["load_config"]["runtime_mode"], "new1-llama.cpp-cpu")
-        ensure_q4.assert_not_called()
-        self.manager.stop()
 
     def test_install_verifies_package_and_persists_provider_choice(self):
         status = self.manager.install_package(self.package)

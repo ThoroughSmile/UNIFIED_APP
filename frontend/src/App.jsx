@@ -2070,11 +2070,7 @@ export default function App() {
                     <p>Custom engine selection, GPU hardware detection, and accelerator settings. The standard llama.cpp engine remains CPU-only.</p>
                   </div>
                   <span className="engine-state ready">
-                    {connection.runtime_provider === "native_inference"
-                      ? (connection.runtime_providers?.native_inference?.native_q4_available
-                        ? "NEW_1 native Q4 selected"
-                        : "Custom engine selected")
-                      : "llama.cpp · CPU default"}
+                    {connection.runtime_provider === "native_inference" ? "Custom engine selected" : "llama.cpp · CPU default"}
                   </span>
                 </div>
                 <div className="settings-actions">
@@ -2092,11 +2088,7 @@ export default function App() {
                     onClick={() => selectInferenceProvider("native_inference")}
                     disabled={!connection.runtime_providers?.native_inference?.installed || providerBusy || connection.runtime?.running}
                   >
-                    {providerBusy && connection.runtime_provider === "native_inference"
-                      ? "Switching…"
-                      : connection.runtime_providers?.native_inference?.native_q4_available
-                        ? "Use NEW_1 native Q4 (CPU)"
-                        : "Use Custom Inference Engine"}
+                    {providerBusy && connection.runtime_provider === "native_inference" ? "Switching…" : "Use Custom Inference Engine"}
                   </button>
                 </div>
                 <div className="model-storage-location">
@@ -2105,11 +2097,7 @@ export default function App() {
                     <span>{connection.runtime_providers?.native_inference?.installed
                       ? "Installed version " + (connection.runtime_providers.native_inference.version || "unknown")
                       : "Not installed"}</span>
-                    <small>{connection.runtime_providers?.native_inference?.native_q4_available
-                      ? (connection.runtime_providers.native_inference.native_q4_model_ready
-                        ? "Pinned NEW_1 native Q4 CPU weights are cached on this machine. Inference runs locally; llama.cpp remains available as the fallback."
-                        : "This package includes NEW_1 native Q4 CPU support. Its pinned calibrated weights are downloaded and verified on first load; inference then runs locally. llama.cpp remains available as the fallback.")
-                      : "The imported custom package exposes its declared CPU engine. GPU-enabled custom packages can expose accelerator settings here."}</small>
+                    <small>Current Qwen3.5 0.8B package uses its CPU backend. GPU-enabled custom packages can expose accelerator settings here.</small>
                   </div>
                   <button className="button secondary" type="button" onClick={importNativeRuntimePackage}
                     disabled={nativeRuntimeBusy || connection.runtime?.running}>
