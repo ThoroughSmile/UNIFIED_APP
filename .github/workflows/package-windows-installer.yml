@@ -1,0 +1,105 @@
+name: Build and publish Workspace Windows installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/package-windows-installer.yml"
+      - "backend/**"
+      - "frontend/**"
+      - "build-windows-release.ps1"
+      - "build-windows-release.bat"
+      - "setup.bat"
+      - "README.md"
+      - "STATUS_REPORT.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows-x64:
+    name: Build and publish Workspace installer
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Workspace
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.16"
+
+      - name: Set up Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build, test and package Workspace
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP "workspace-release"
+          & .\build-windows-release.ps1 -OutputDirectory $output
+          if ($LASTEXITCODE -ne 0) { throw "The Workspace release build or validation failed." }
+
+          $installer = Join-Path $output "Local-AI-Workspace-Setup.exe"
+          $instructions = Join-Path $output "HOW-TO-USE.txt"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "The Workspace NSIS installer was not produced."
+          }
+          if ((Get-Item -LiteralPath $installer).Length -lt 1MB) {
+            throw "The Workspace installer is unexpectedly small."
+          }
+          if (-not (Test-Path -LiteralPath $instructions -PathType Leaf)) {
+            throw "The installer usage instructions were not produced."
+          }
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$installer.sha256" -Value "$hash  Local-AI-Workspace-Setup.exe" -Encoding ASCII
+          Write-Host "Workspace installer SHA-256: $hash"
+
+      - name: Upload Workspace installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Local-AI-Workspace-Setup-Windows-x64
+          path: |
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
+            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Workspace prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: workspace-inference-picker-v1.0.0-preview.1
+          name: Local AI Workspace 1.0.0-preview.1 — Custom Inference File Picker
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          body: |
+            Updated Windows x64 Workspace build.
+
+            - llama.cpp CPU remains the default inference engine.
+            - Custom inference engines are selected by choosing a ZIP package in Settings > Advanced.
+            - Engine package installation and runtime process management are handled by Workspace.
+            - The custom engine path uses the engine-neutral workspace_runtime_v1 API; OpenAI-compatible bridges remain optional.
+            - No user-entered server addresses, ports, tokens, or PowerShell preparation steps are required.
+
+            The separately published NEW_1 package is available from:
+            https://github.com/ThoroughSmile/NEW_1/releases/tag/new1-workspace-runtime-v0.1.0-preview.11
+
+            Model weights are not bundled.
+          files: |
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
+            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt

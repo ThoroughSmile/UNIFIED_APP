@@ -507,3 +507,179 @@ class RuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkspaceRuntimeAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discovers_models_and_engine_declared_capabilities(self):
+        def handler(request: httpx.Request):
+            if request.url.path == "/workspace/v1/models":
+                return httpx.Response(200, json={"models": [{
+                    "id": "models/sample.gguf",
+                    "name": "Sample Model",
+                    "type": "llm",
+                    "loaded": True,
+                    "format": "gguf",
+                    "max_context_length": 65536,
+                    "capabilities": ["chat"],
+                }]})
+            if request.url.path == "/workspace/v1/capabilities":
+                return httpx.Response(200, json={
+                    "protocol": "workspace_runtime_v1",
+                    "protocol_version": 1,
+                    "tasks": ["chat", "embeddings"],
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text", "vector"],
+                    "streaming": True,
+                    "tool_calling": False,
+                    "chat_options": ["temperature", "top_p", "max_output_tokens"],
+                    "model_load_options": ["context_length", "threads"],
+                })
+            return httpx.Response(404)
+
+        from runtime_adapters import WorkspaceRuntimeAdapter
+        adapter = WorkspaceRuntimeAdapter(
+            "http://engine.test",
+            client_factory=mock_client_factory(handler),
+        )
+        models = await adapter.list_models()
+        caps = await adapter.discover_capabilities()
+        self.assertEqual(models[0]["id"], "models/sample.gguf")
+        self.assertTrue(models[0]["is_loaded"])
+        self.assertEqual(models[0]["max_context_length"], 65536)
+        self.assertEqual(caps.tasks, frozenset({"chat", "embeddings"}))
+        self.assertEqual(caps.input_modalities, frozenset({"text", "image"}))
+        self.assertIn("max_output_tokens", caps.chat_options)
+        self.assertFalse(caps.chat_tool_calling)
+
+    async def test_streams_generic_chat_request_and_preserves_native_events(self):
+        requests = []
+        frames = [
+            {"type": "progress", "stage": "prompt_processing", "progress": 0, "estimated": True},
+            {"type": "progress", "stage": "prompt_processing", "progress": 1, "estimated": True},
+            {"type": "text_delta", "content": "Hello"},
+            {"type": "usage", "prompt_tokens": 14, "completion_tokens": 1, "timing_precision": "first_token_estimate"},
+            {"type": "finished", "message": "Hello", "finish_reason": "stop"},
+            {"type": "done"},
+        ]
+        content = "".join(
+            "data: " + json.dumps(frame, separators=(",", ":")) + "\n\n"
+            for frame in frames
+        ).encode()
+
+        def handler(request: httpx.Request):
+            if request.url.path == "/workspace/v1/infer":
+                requests.append(json.loads(request.content))
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+            return httpx.Response(404)
+
+        from runtime_adapters import WorkspaceRuntimeAdapter
+        adapter = WorkspaceRuntimeAdapter(
+            "http://engine.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [
+            event async for event in adapter.stream_chat({
+                "model": "models/sample.gguf",
+                "messages": [{"role": "user", "content": "Say hello."}],
+                "temperature": 0.2,
+                "top_p": 0.8,
+                "max_tokens": 48,
+                "stream": True,
+            })
+        ]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["task"], "chat")
+        self.assertEqual(requests[0]["model"], "models/sample.gguf")
+        self.assertEqual(requests[0]["input"]["messages"][0]["content"], "Say hello.")
+        self.assertEqual(requests[0]["parameters"]["max_output_tokens"], 48)
+        self.assertEqual(requests[0]["parameters"]["temperature"], 0.2)
+        finished = [event for event in events if event.kind == "finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertEqual(finished[0].data["message"], "Hello")
+        self.assertIn("text_delta", [event.kind for event in events])
+        usage = next(event.data for event in events if event.kind == "usage")
+        self.assertEqual(usage["timing_precision"], "first_token_estimate")
+
+    async def test_stream_infer_does_not_require_chat_completion_structure(self):
+        requests = []
+        frames = [
+            {"type": "embedding", "vector": [0.1, 0.2, 0.3]},
+            {"type": "done"},
+        ]
+        content = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames).encode()
+
+        def handler(request: httpx.Request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+
+        from runtime_adapters import WorkspaceRuntimeAdapter
+        adapter = WorkspaceRuntimeAdapter(
+            "http://engine.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [
+            event async for event in adapter.stream_infer(
+                "embeddings", "encoder-1", {"text": "sample"}, {"normalize": True}
+            )
+        ]
+        self.assertEqual(requests[0]["task"], "embeddings")
+        self.assertEqual(requests[0]["input"]["text"], "sample")
+        self.assertEqual(events[0].kind, "provider_event")
+        self.assertEqual(events[0].data["event_type"], "embedding")
+
+    async def test_converts_openai_bridge_tool_schemas_to_neutral_workspace_tools(self):
+        requests = []
+        frames = [
+            {"type": "tool_call", "call_id": "call-1", "tool": "lookup", "arguments": {"q": "test"}},
+            {"type": "done"},
+        ]
+        content = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames).encode()
+
+        def handler(request: httpx.Request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+
+        from runtime_adapters import WorkspaceRuntimeAdapter
+        adapter = WorkspaceRuntimeAdapter(
+            "http://engine.test",
+            client_factory=mock_client_factory(handler),
+        )
+        events = [
+            event async for event in adapter.stream_chat({
+                "model": "sample",
+                "messages": [{"role": "user", "content": "look this up"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": "Look up a value.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "required": ["q"],
+                        },
+                    },
+                }],
+                "tool_choice": "auto",
+            })
+        ]
+        tool = requests[0]["input"]["tools"][0]
+        self.assertEqual(tool["name"], "lookup")
+        self.assertIn("input_schema", tool)
+        self.assertNotIn("function", tool)
+        self.assertEqual(requests[0]["parameters"]["tool_policy"], "auto")
+        call = next(event for event in events if event.kind == "tool_call_requested")
+        self.assertEqual(call.data["id"], "call-1")
+        self.assertEqual(call.data["name"], "lookup")
+        self.assertEqual(call.data["arguments"]["q"], "test")
+
+    async def test_rejects_capabilities_with_unknown_protocol(self):
+        def handler(_request: httpx.Request):
+            return httpx.Response(200, json={"protocol": "wrong"})
+        from runtime_adapters import WorkspaceRuntimeAdapter
+        adapter = WorkspaceRuntimeAdapter(
+            "http://engine.test",
+            client_factory=mock_client_factory(handler),
+        )
+        with self.assertRaisesRegex(RuntimeError, "did not return Workspace Runtime capabilities"):
+            await adapter.discover_capabilities()

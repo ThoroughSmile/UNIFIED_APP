@@ -81,6 +81,9 @@ class RuntimeCapabilities:
     chat_tool_calling: bool = False
     chat_options: frozenset[str] = frozenset()
     model_load_options: frozenset[str] = frozenset()
+    tasks: frozenset[str] = frozenset({"chat"})
+    input_modalities: frozenset[str] = frozenset({"text"})
+    output_modalities: frozenset[str] = frozenset({"text"})
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +98,9 @@ class RuntimeCapabilities:
             "chat_tool_calling": self.chat_tool_calling,
             "chat_options": sorted(self.chat_options),
             "model_load_options": sorted(self.model_load_options),
+            "tasks": sorted(self.tasks),
+            "input_modalities": sorted(self.input_modalities),
+            "output_modalities": sorted(self.output_modalities),
         }
 
 
@@ -757,11 +763,257 @@ def is_stale_native_response_error(status_code: int, detail: str) -> bool:
     )
 
 
+class WorkspaceRuntimeAdapter(_HTTPRuntimeAdapter):
+    """Engine-neutral Workspace Runtime API (WRP) adapter.
+
+    WRP packages declare tasks, modalities, capabilities and arbitrary task
+    parameters. The app talks to this contract directly; OpenAI compatibility
+    is an optional package-side bridge, not a Workspace requirement.
+    """
+
+    api_mode = "workspace_runtime_v1"
+    provider_name = "Workspace Runtime"
+    capabilities = RuntimeCapabilities(
+        model_inventory=True,
+        chat_stream=True,
+        normalizes_reasoning_events=True,
+        normalizes_tool_events=True,
+        chat_tool_calling=False,
+        chat_options=frozenset({
+            "temperature", "top_p", "top_k", "max_output_tokens", "seed",
+        }),
+        tasks=frozenset({"chat"}),
+        input_modalities=frozenset({"text"}),
+        output_modalities=frozenset({"text"}),
+    )
+
+    async def discover_capabilities(self) -> RuntimeCapabilities:
+        payload = await self._get_json("/workspace/v1/capabilities")
+        if not isinstance(payload, dict) or payload.get("protocol") != "workspace_runtime_v1":
+            raise RuntimeAdapterResponseError("The custom engine did not return Workspace Runtime capabilities.")
+        fields = (
+            ("chat_options", "chat_options"),
+            ("model_load_options", "model_load_options"),
+            ("tasks", "tasks"),
+            ("input_modalities", "input_modalities"),
+            ("output_modalities", "output_modalities"),
+        )
+        parsed: dict[str, frozenset[str]] = {}
+        for key, label in fields:
+            value = payload.get(key, ["chat"] if key == "tasks" else ["text"] if key.endswith("modalities") else [])
+            if not isinstance(value, list) or len(value) > 128 or any(not isinstance(item, str) or len(item) > 128 for item in value):
+                raise RuntimeAdapterResponseError(f"The custom engine returned invalid {label}.")
+            parsed[key] = frozenset(value)
+        self.capabilities = RuntimeCapabilities(
+            model_inventory=True,
+            chat_stream=bool(payload.get("streaming", False)),
+            normalizes_reasoning_events=True,
+            normalizes_tool_events=True,
+            chat_tool_calling=bool(payload.get("tool_calling", False)),
+            chat_options=parsed["chat_options"],
+            model_load_options=parsed["model_load_options"],
+            tasks=parsed["tasks"],
+            input_modalities=parsed["input_modalities"],
+            output_modalities=parsed["output_modalities"],
+        )
+        return self.capabilities
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        payload = await self._get_json("/workspace/v1/models")
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise RuntimeAdapterResponseError("Workspace Runtime model inventory must contain a models array.")
+        models: list[dict[str, Any]] = []
+        for item in payload["models"]:
+            if not isinstance(item, dict):
+                continue
+            identifier = item.get("id")
+            if not isinstance(identifier, (str, int)) or isinstance(identifier, bool) or not str(identifier).strip():
+                continue
+            model_id = str(identifier)
+            loaded = bool(item.get("loaded", True))
+            capabilities = item.get("capabilities", [])
+            models.append({
+                "id": model_id,
+                "key": model_id,
+                "name": item.get("name") if isinstance(item.get("name"), str) else model_id,
+                "type": item.get("type") if isinstance(item.get("type"), str) else "llm",
+                "format": item.get("format"),
+                "publisher": item.get("publisher"),
+                "architecture": item.get("architecture"),
+                "quantization": item.get("quantization", {}),
+                "parameters": item.get("parameters"),
+                "size_bytes": item.get("size_bytes"),
+                "max_context_length": item.get("max_context_length"),
+                "capabilities": {name: True for name in capabilities} if isinstance(capabilities, list) else (
+                    capabilities if isinstance(capabilities, dict) else {}
+                ),
+                "capabilities_reported": isinstance(capabilities, (list, dict)),
+                "reasoning": item.get("reasoning", {}) if isinstance(item.get("reasoning"), dict) else {},
+                "is_loaded": loaded,
+                "loaded_instances": [{"id": model_id, "config": {}}] if loaded else [],
+                "input_modalities": item.get("input_modalities", []),
+                "output_modalities": item.get("output_modalities", []),
+            })
+        return models
+
+    @staticmethod
+    def _event(frame: dict[str, Any]) -> RuntimeEvent | None:
+        event_type = frame.get("type")
+        if event_type in {"done", None}:
+            return None
+        if event_type == "error":
+            return RuntimeEvent("error", {
+                "message": frame.get("message") or "The custom engine reported an inference error.",
+            })
+        allowed = {
+            "progress", "text_delta", "reasoning_delta", "usage", "finished",
+            "tool_call_requested", "tool_started", "tool_arguments", "tool_succeeded",
+            "tool_failed", "tool_approval_required", "heartbeat",
+        }
+        if event_type == "tool_call":
+            tool = frame.get("tool") or frame.get("name")
+            arguments = frame.get("arguments", {})
+            return RuntimeEvent("tool_call_requested", {
+                "id": frame.get("call_id") or frame.get("id"),
+                "name": tool,
+                "arguments": arguments if isinstance(arguments, dict) else {},
+            })
+        if event_type in allowed:
+            return RuntimeEvent(event_type, {key: value for key, value in frame.items() if key != "type"})
+        return RuntimeEvent("provider_event", {
+            "event_type": str(event_type)[:128],
+            "payload": {key: value for key, value in frame.items() if key != "type"},
+        })
+
+    async def infer(
+        self,
+        task: str,
+        model: str,
+        input_data: dict[str, Any],
+        parameters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run one non-streaming task using the protocol's structured input object."""
+        request = {
+            "task": task,
+            "model": model,
+            "input": input_data,
+            "parameters": parameters or {},
+            "stream": False,
+        }
+        async with self._new_client() as client:
+            response = await client.post(
+                f"{self.base_url}/workspace/v1/infer",
+                headers=self.headers,
+                json=request,
+            )
+            if response.is_error:
+                raise RuntimeAdapterHTTPError(
+                    response.status_code,
+                    response.text.strip() or f"{self.provider_name} returned HTTP {response.status_code}.",
+                )
+            try:
+                payload = response.json()
+            except ValueError as error:
+                raise RuntimeAdapterResponseError("Workspace Runtime returned invalid inference JSON.") from error
+            if not isinstance(payload, dict):
+                raise RuntimeAdapterResponseError("Workspace Runtime inference output must be a JSON object.")
+            return payload
+
+    async def stream_infer(
+        self,
+        task: str,
+        model: str,
+        input_data: dict[str, Any],
+        parameters: dict[str, Any] | None = None,
+    ) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
+        """Stream generic task events without imposing chat-completion framing."""
+        request = {
+            "task": task,
+            "model": model,
+            "input": input_data,
+            "parameters": parameters or {},
+            "stream": True,
+        }
+        async with self._new_client() as client:
+            async for frame in self._stream_once(
+                client, "/workspace/v1/infer", request, done_marker=None
+            ):
+                if isinstance(frame, RuntimeStreamError):
+                    yield frame
+                    return
+                event = self._event(frame)
+                if event is not None:
+                    yield event
+
+    async def stream_chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[RuntimeEvent | RuntimeStreamError]:
+        if fallback_payload is not None:
+            raise RuntimeCapabilityError("Workspace Runtime does not use OpenAI response-ID fallback.")
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise RuntimeAdapterResponseError("Workspace Runtime chat requires a non-empty messages array.")
+        parameters: dict[str, Any] = {}
+        for source, target in (
+            ("temperature", "temperature"),
+            ("top_p", "top_p"),
+            ("top_k", "top_k"),
+            ("min_p", "min_p"),
+            ("repeat_penalty", "repeat_penalty"),
+            ("max_tokens", "max_output_tokens"),
+            ("max_completion_tokens", "max_output_tokens"),
+            ("seed", "seed"),
+        ):
+            if source in payload:
+                parameters[target] = payload[source]
+        saw_finished = False
+        chat_input: dict[str, Any] = {"messages": messages}
+        raw_tools = payload.get("tools")
+        if isinstance(raw_tools, list):
+            native_tools = []
+            for item in raw_tools:
+                if not isinstance(item, dict):
+                    continue
+                function = item.get("function") if item.get("type") == "function" else item
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                schema = function.get("parameters") or function.get("input_schema")
+                if not isinstance(name, str) or not name.strip() or not isinstance(schema, dict):
+                    continue
+                native_tools.append({
+                    "name": name,
+                    "description": function.get("description", ""),
+                    "input_schema": schema,
+                })
+            chat_input["tools"] = native_tools
+        if "tool_choice" in payload:
+            choice = payload["tool_choice"]
+            parameters["tool_policy"] = (
+                choice.get("function", {}).get("name")
+                if isinstance(choice, dict) else choice
+            )
+        async for event in self.stream_infer(
+            "chat",
+            str(payload.get("model", "default")),
+            chat_input,
+            parameters,
+        ):
+            if event.kind == "finished":
+                saw_finished = True
+            yield event
+        if not saw_finished:
+            yield RuntimeEvent("finished", {})
+
+
 class NativeInferenceAdapter(OpenAICompatibleAdapter):
-    """Experimental native engine API profile without MCP/tool-call support."""
+    """Legacy optional OpenAI-compatible bridge profile."""
 
     api_mode = "native_inference"
-    provider_name = "Custom Inference Engine"
+    provider_name = "Optional OpenAI-compatible bridge"
     capabilities = RuntimeCapabilities(
         model_inventory=True,
         chat_stream=True,
@@ -786,6 +1038,7 @@ def create_runtime_adapter(
         "lm_studio_native": LMStudioNativeAdapter,
         "openai_compatible": OpenAICompatibleAdapter,
         "native_inference": NativeInferenceAdapter,
+        "workspace_runtime_v1": WorkspaceRuntimeAdapter,
     }
     adapter_type = adapters.get(api_mode)
     if adapter_type is None:

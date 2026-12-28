@@ -7,24 +7,22 @@ import platform
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-
-from native_inference_runtime import (
-    NativeInferenceRuntimeError,
-    NativeInferenceRuntimeManager,
-)
+from native_inference_runtime import NativeInferenceRuntimeError, NativeInferenceRuntimeManager
 
 
 class ModelStoreFixture:
     def __init__(self, root: Path):
         self.models_directory = root / "models"
         self.models_directory.mkdir()
-        (self.models_directory / "qwen35-0.8b-Q4_K_M.gguf").write_bytes(b"GGUF" + bytes(128))
+        (self.models_directory / "small-test.gguf").write_bytes(b"GGUF" + bytes(128))
 
     def resolve_model(self, model_id: str) -> Path:
         path = (self.models_directory / model_id).resolve(strict=True)
@@ -33,124 +31,175 @@ class ModelStoreFixture:
         return path
 
 
-class NativeRuntimePackageTests(unittest.TestCase):
+class FakeProcess:
+    pid = 987654321
+
+    def __init__(self):
+        self.stopped = False
+
+    def poll(self):
+        return 0 if self.stopped else None
+
+    def terminate(self):
+        self.stopped = True
+
+    def kill(self):
+        self.stopped = True
+
+    def wait(self, timeout=None):
+        self.stopped = True
+        return 0
+
+
+class WorkspaceRuntimePackageTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="workspace-native-runtime-")
+        self.temp = tempfile.TemporaryDirectory(prefix="workspace-generic-runtime-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.models = ModelStoreFixture(self.root)
-        self.manager = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
-        self.package = self.root / "package"
-        self.bin = self.package / "bin"
-        self.bin.mkdir(parents=True)
+        self.data = self.root / "workspace-data"
+        self.manager = NativeInferenceRuntimeManager(self.data, self.models)
         self.extension = ".exe" if os.name == "nt" else ""
         self.platform_id = f"{platform.system().casefold()}-x64"
+        self.package = self.root / "portable-engine.zip"
         self._write_package()
 
-    def _write_package(self):
+    def _write_package(self, *, engine_id="different-engine", version="2.3.1", protocol="workspace_runtime_v1",
+                       executable_name=None, tamper_after_manifest=False, malicious_path=None, platform_id=None):
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        executable_name = executable_name or f"engine-host{self.extension}"
+        daemon_name = f"engine-worker{self.extension}"
         files = {}
-        for name in (f"inference_daemon{self.extension}", f"inference_server{self.extension}"):
-            payload = signature + (name.encode("ascii") * 8)
-            path = self.bin / name
-            path.write_bytes(payload)
-            if os.name != "nt":
-                path.chmod(path.stat().st_mode | 0o111)
-            files[name] = {
-                "size": len(payload),
-                "sha256": hashlib.sha256(payload).hexdigest(),
-            }
+        payloads = {
+            f"bin/{executable_name}": signature + b"portable generic server",
+            f"bin/{daemon_name}": signature + b"portable generic worker",
+        }
+        for relative, payload in payloads.items():
+            files[relative] = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
         manifest = {
             "format_version": 1,
-            "engine": "custom-inference-engine",
-            "version": "0.1.0-test",
-            "platform": self.platform_id,
+            "engine_id": engine_id,
+            "name": "Completely Different Engine",
+            "version": version,
+            "platform": platform_id or self.platform_id,
+            "protocol": protocol,
+            "executable": f"bin/{executable_name}",
+            "arguments": [
+                "--worker", "{package}/bin/" + daemon_name,
+                "--model", "{model_path}",
+                "--model-id", "{model_id}",
+                "--host", "{host}",
+                "--port", "{port}",
+                "--context", "{context_length}",
+            ],
+            "model_formats": ["gguf"],
+            "max_context": 65536,
             "backend": "cpu",
-            "model": "qwen3.5-0.8b",
-            "max_context": 32768,
+            "capabilities": {
+                "tasks": ["chat"],
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "chat_options": ["temperature", "top_p", "top_k", "max_output_tokens"],
+                "model_load_options": ["context_length", "threads"],
+                "tool_calling": False,
+                "streaming": True,
+            },
+            "assets": [],
             "files": files,
         }
-        (self.package / "runtime-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with zipfile.ZipFile(self.package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("workspace-runtime.json", json.dumps(manifest))
+            for relative, payload in payloads.items():
+                if tamper_after_manifest and relative.endswith(executable_name):
+                    payload += b"tampered"
+                archive.writestr(relative, payload)
+            if malicious_path:
+                archive.writestr(malicious_path, b"escape")
+        return manifest
 
-    def test_status_reports_current_custom_package_as_cpu_only(self):
+    def test_imports_a_generic_zip_with_unfamiliar_executable_names(self):
         self.manager.install_package(self.package)
         status = self.manager.status()
-        self.assertEqual(status["backend"], "cpu")
-        self.assertFalse(status["gpu_supported"])
-
-    def test_install_verifies_package_and_persists_provider_choice(self):
-        status = self.manager.install_package(self.package)
         self.assertTrue(status["installed"])
-        self.assertEqual(status["runtime_version"], "0.1.0-test")
-        self.assertEqual(status["max_context_length"], 32768)
-        self.assertEqual(self.manager.selected_provider, "llama_cpp")
-
-        selection = self.manager.select_provider("native_inference")
-        self.assertEqual(selection["provider"], "native_inference")
-        restored = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
-        self.assertEqual(restored.selected_provider, "native_inference")
-        self.assertTrue(restored.status()["installed"])
+        self.assertEqual(status["engine_id"], "different-engine")
+        self.assertEqual(status["engine_name"], "Completely Different Engine")
+        self.assertEqual(status["runtime_version"], "2.3.1")
+        self.assertEqual(status["api_mode"], "workspace_runtime_v1")
+        self.assertEqual(status["max_context_length"], 65536)
 
     def test_package_hash_mismatch_is_rejected(self):
-        server = self.bin / f"inference_server{self.extension}"
-        server.write_bytes(server.read_bytes() + b"tampered")
+        self._write_package(tamper_after_manifest=True)
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "failed verification"):
             self.manager.install_package(self.package)
         self.assertFalse(self.manager.installed)
 
-    def test_wrong_platform_is_rejected(self):
-        manifest_path = self.package / "runtime-manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["platform"] = "other-platform"
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not " + self.platform_id):
+    def test_zip_path_traversal_is_rejected_before_extraction(self):
+        self._write_package(malicious_path="../outside.txt")
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "unsafe file path"):
+            self.manager.install_package(self.package)
+        self.assertFalse((self.root / "outside.txt").exists())
+
+    def test_wrong_platform_and_unknown_protocol_are_rejected(self):
+        self._write_package(platform_id="other-os-x64")
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not valid Workspace"):
             self.manager.install_package(self.package)
 
-    def test_saved_native_provider_falls_back_to_llama_cpp_when_package_is_missing(self):
-        provider_config = self.root / "workspace-data" / "runtime-provider.json"
-        provider_config.parent.mkdir(parents=True, exist_ok=True)
-        provider_config.write_text(json.dumps({"provider": "native_inference"}), encoding="utf-8")
+        self._write_package(protocol="undocumented_protocol")
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not valid Workspace"):
+            self.manager.install_package(self.package)
 
-        restored = NativeInferenceRuntimeManager(
-            self.root / "workspace-data",
-            self.models,
-        )
+    def test_custom_provider_is_opt_in_and_persists_after_restart(self):
+        self.manager.install_package(self.package)
+        self.assertEqual(self.manager.selected_provider, "llama_cpp")
+        selected = self.manager.select_provider("native_inference")
+        self.assertEqual(selected["provider"], "native_inference")
+        restored = NativeInferenceRuntimeManager(self.data, self.models)
+        self.assertEqual(restored.selected_provider, "native_inference")
+        self.assertTrue(restored.status()["installed"])
 
-        self.assertEqual(restored.selected_provider, "llama_cpp")
-        self.assertEqual(
-            json.loads(provider_config.read_text(encoding="utf-8"))["provider"],
-            "llama_cpp",
-        )
-
-    def test_unavailable_native_provider_cannot_be_selected(self):
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "Import"):
+    def test_custom_provider_cannot_be_selected_without_a_package(self):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "Choose a custom inference package"):
             self.manager.select_provider("native_inference")
-
-    def test_external_provider_requires_a_saved_profile_and_persists_selection(self):
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "Connect and verify"):
-            self.manager.select_provider("external_runtime")
-
-        profile_path = self.root / "workspace-data" / "runtime" / "external-runtime.json"
-        profile_path.parent.mkdir(parents=True, exist_ok=True)
-        profile_path.write_text('{"api_mode":"openai_compatible"}', encoding="utf-8")
-        selected = self.manager.select_provider("external_runtime")
-        self.assertEqual(selected["provider"], "external_runtime")
-
-        restored = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
-        self.assertEqual(restored.selected_provider, "external_runtime")
-
-    def test_saved_external_provider_returns_to_llama_when_profile_is_missing(self):
-        provider_config = self.root / "workspace-data" / "runtime-provider.json"
-        provider_config.parent.mkdir(parents=True, exist_ok=True)
-        provider_config.write_text(json.dumps({"provider": "external_runtime"}), encoding="utf-8")
-
-        restored = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
-
-        self.assertEqual(restored.selected_provider, "llama_cpp")
 
     def test_unknown_provider_is_rejected(self):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "supported inference"):
-            self.manager.select_provider("unknown")
+            self.manager.select_provider("some_named_engine")
+
+    def test_manifest_arguments_are_resolved_without_engine_specific_flags(self):
+        self.manager.install_package(self.package)
+        self.manager.select_provider("native_inference")
+        process = FakeProcess()
+        self.manager.process_factory = Mock(return_value=process)
+        with (
+            patch.object(self.manager, "_free_loopback_port", return_value=41234),
+            patch.object(self.manager, "_probe_health", return_value=True),
+            patch.object(self.manager, "_write_process_record"),
+        ):
+            result = self.manager.start_model(
+                "small-test.gguf",
+                context_length=8192,
+                concurrent_predictions=2,
+                batch_size=256,
+                ubatch_size=128,
+            )
+        command = self.manager.process_factory.call_args.args[0]
+        self.assertTrue(command[0].endswith("engine-host" + self.extension))
+        self.assertIn("--worker", command)
+        self.assertIn(str(self.models.resolve_model("small-test.gguf")), command)
+        self.assertIn("small-test.gguf", command)
+        self.assertIn("127.0.0.1", command)
+        self.assertIn("41234", command)
+        self.assertIn("8192", command)
+        self.assertFalse(any("{" in argument for argument in command))
+        self.assertEqual(result["model_id"], "small-test.gguf")
+        self.assertEqual(result["load_config"]["engine_id"], "different-engine")
+        self.manager.stop()
+
+    def test_package_must_be_selected_as_a_zip_file(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "ZIP package"):
+            self.manager.install_package(folder)
 
 
 if __name__ == "__main__":

@@ -1725,7 +1725,7 @@ class NativeInferenceRuntimeApiTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.client_context.__exit__(None, None, None)
 
-    def test_native_package_import_uses_verified_runtime_manager(self):
+    def test_custom_zip_import_uses_generic_runtime_manager(self):
         status = {
             "provider": "Custom Inference Engine",
             "installed": True,
@@ -1740,11 +1740,11 @@ class NativeInferenceRuntimeApiTests(unittest.TestCase):
         ) as install:
             response = self.client.post(
                 "/api/runtime/native/install",
-                json={"path": "C:/packages/native-runtime"},
+                json={"path": "C:/packages/custom-engine.zip"},
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["runtime"]["runtime_version"], "0.1.0-test")
-        install.assert_called_once_with("C:/packages/native-runtime")
+        install.assert_called_once_with("C:/packages/custom-engine.zip")
 
     def test_native_runtime_can_be_selected_only_when_both_runtimes_are_stopped(self):
         stopped = {"running": False, "installed": True}
@@ -1798,6 +1798,9 @@ class NativeInferenceRuntimeApiTests(unittest.TestCase):
             "qwen35-0.8b-Q4_K_M.gguf",
             context_length=4096,
             reasoning_budget=-1,
+            concurrent_predictions=1,
+            batch_size=512,
+            ubatch_size=128,
         )
 
     def test_native_chat_body_omits_unsupported_generation_controls(self):

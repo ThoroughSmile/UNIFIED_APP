@@ -64,14 +64,13 @@ jobs:
             exit 1
           }
           $script = Get-Content -Raw build-windows-release.ps1
-          if ($script -notmatch '\[switch\]\$IncludeCustomEngine') {
-            throw "Optional engine switch is missing."
+          $appSource = Get-Content -Raw frontend/src/App.jsx
+          if ($script -notmatch 'Custom inference engine') {
+            throw "The release script must validate the custom engine selector."
           }
-          if ($script -notmatch 'if \(\$IncludeCustomEngine\)') {
-            throw "Custom engine operations must be conditional."
+          if ($script -notmatch 'extensions: \["zip"\]') {
+            throw "The release script must validate that custom engine packages are ZIP files."
           }
-          $guardPosition = $script.IndexOf('if ($IncludeCustomEngine) {', [StringComparison]::Ordinal)
-          $pickerPosition = $script.IndexOf('$EngineRepositoryPath = Select-EngineRepository', [StringComparison]::Ordinal)
-          if ($guardPosition -lt 0 -or $pickerPosition -lt $guardPosition) {
-            throw "The custom engine folder picker must be guarded by the optional-engine switch."
+          if ($appSource -notmatch 'Custom inference engine' -or $appSource -notmatch 'extensions: \["zip"\]') {
+            throw "The UI must provide a custom inference ZIP file picker."
           }

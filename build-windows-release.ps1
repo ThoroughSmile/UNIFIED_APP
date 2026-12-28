@@ -260,10 +260,10 @@ function Test-EnginePackage {
 
 $appSourcePath = Join-Path $AppRoot "frontend\src\App.jsx"
 $hasAdvancedToggle = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "Close Advanced" -Quiet)
-$hasCustomEngineSelector = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "Use Custom Inference Engine" -Quiet)
-$hasGpuHardwarePanel = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "GPU hardware and settings" -Quiet)
-if (-not ($hasAdvancedToggle -and $hasCustomEngineSelector -and $hasGpuHardwarePanel)) {
-    throw "This Workspace source is missing the Advanced custom inference section. Use the current main branch source."
+$hasCustomEngineSelector = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch "Custom inference engine" -Quiet)
+$hasPackageFilePicker = [bool](Select-String -LiteralPath $appSourcePath -SimpleMatch 'extensions: ["zip"]' -Quiet)
+if (-not ($hasAdvancedToggle -and $hasCustomEngineSelector -and $hasPackageFilePicker)) {
+    throw "This Workspace source is missing the simplified custom inference ZIP picker. Use the current main branch source."
 }
 
 $EngineOutput = Join-Path $OutputDirectory "engine"

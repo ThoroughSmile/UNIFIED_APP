@@ -25,15 +25,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from runtime_adapters import (
-    OpenAICompatibleAdapter,
-    RuntimeAdapterError,
     RuntimeCapabilities,
     RuntimeEvent,
     RuntimeStreamError,
     UNAVAILABLE_RUNTIME_CAPABILITIES,
     create_runtime_adapter,
 )
-from external_runtime import ExternalRuntimeError, ExternalRuntimeManager
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
 from gpu_devices import detect_system_gpu_devices
@@ -84,7 +81,6 @@ APP_NAME = "Local AI Workspace API"
 DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 DEFAULT_DATA_DIR = resolve_workspace_data_directory()
 llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
-external_runtime_manager = ExternalRuntimeManager(DEFAULT_DATA_DIR)
 native_inference_runtime_manager = NativeInferenceRuntimeManager(DEFAULT_DATA_DIR, llama_runtime_manager)
 LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MCP_CONFIG_PATH = Path(
@@ -571,95 +567,59 @@ def system_memory_snapshot() -> dict:
 
 
 async def get_runtime_snapshot() -> dict:
-    """Return the selected inference runtime and its available text models."""
+    """Return the selected provider, shared model inventory, and declared capabilities."""
     selected_provider = native_inference_runtime_manager.selected_provider
     llama_status = llama_runtime_manager.status()
     native_status = native_inference_runtime_manager.status()
-    external_profile = external_runtime_manager.status()
 
-    if selected_provider == "external_runtime":
-        runtime = {
-            **external_profile,
-            "installed": bool(external_profile.get("configured")),
-            "running": False,
-            "ready": False,
-            "active_model": None,
-            "message": None,
-        }
-        models = []
-        capabilities = UNAVAILABLE_RUNTIME_CAPABILITIES
-        api_mode = "unavailable"
-        if not external_profile.get("configured"):
-            message = "Configure a local OpenAI-compatible inference server in Settings > Advanced."
-        else:
-            try:
-                adapter = OpenAICompatibleAdapter(
-                    external_profile["base_url"],
-                    headers=external_runtime_manager.headers(),
-                    timeout=HTTP_TIMEOUT,
-                )
-                models = await adapter.list_models()
-                for model in models:
-                    model["is_loaded"] = True
-                    model["loaded_instances"] = [{"id": model["id"], "config": {}}]
-                capabilities = adapter.capabilities
-                api_mode = adapter.api_mode
-                runtime.update({
-                    "running": True,
-                    "ready": True,
-                    "model_count": len(models),
-                    "active_model": models[0]["id"] if models else None,
-                    "message": None,
-                })
-                message = (
-                    None if models
-                    else "The custom server is reachable but has not reported any available models."
-                )
-            except (httpx.HTTPError, RuntimeAdapterError, ValueError) as error:
-                runtime.update({
-                    "running": False,
-                    "ready": False,
-                    "model_count": 0,
-                    "error": type(error).__name__,
-                })
-                message = (
-                    "The configured custom inference server could not be reached or did not return "
-                    "a valid OpenAI-compatible model list. Check that it is running and exposes "
-                    "/v1/models. No other engine was selected."
-                )
-        runtime["message"] = message
-    elif selected_provider == "native_inference":
+    if selected_provider == "native_inference":
         runtime = native_status
         models = llama_runtime_manager.list_models()
         for model in models:
             loaded = bool(runtime.get("ready") and model.get("id") == runtime.get("active_model"))
             model["is_loaded"] = loaded
-            model["max_context_length"] = 32768
+            model["max_context_length"] = int(runtime.get("max_context_length") or 32768)
             model["loaded_instances"] = (
                 [{"id": model["id"], "config": dict(runtime.get("load_config") or {})}]
                 if loaded else []
             )
+        declared = runtime.get("capabilities") if isinstance(runtime.get("capabilities"), dict) else {}
         capabilities = RuntimeCapabilities(
             model_inventory=True,
-            chat_stream=True,
+            chat_stream=bool(runtime.get("ready")),
             model_load=bool(runtime.get("installed")),
             model_unload=bool(runtime.get("installed")),
-            normalizes_reasoning_events=False,
-            chat_tool_calling=False,
-            chat_options=frozenset({
-                "temperature", "top_p", "top_k", "max_output_tokens", "system_prompt",
-            }),
-            model_load_options=frozenset({"context_length"}),
+            normalizes_reasoning_events=True,
+            normalizes_tool_events=True,
+            chat_tool_calling=bool(declared.get("tool_calling", False)),
+            chat_options=frozenset(declared.get("chat_options", [])),
+            model_load_options=frozenset(declared.get("model_load_options", [])),
+            tasks=frozenset(declared.get("tasks", ["chat"])),
+            input_modalities=frozenset(declared.get("input_modalities", ["text"])),
+            output_modalities=frozenset(declared.get("output_modalities", ["text"])),
         )
-        api_mode = "native_inference" if runtime.get("ready") else "unavailable"
+        api_mode = runtime.get("api_mode") if runtime.get("ready") else "unavailable"
         if not runtime.get("installed"):
-            message = "Import the native inference package in Manage Inference."
+            message = "Choose a custom inference engine package file in Settings > Advanced."
         elif not models:
-            message = "Add a supported Qwen3.5 0.8B GGUF model to the model library."
+            message = "Add a supported model to the Workspace model library."
         elif not runtime.get("ready"):
-            message = "Choose a model and select Load to start the native runtime."
+            message = "Choose a model and select Load to start the custom inference engine."
         else:
             message = None
+        if runtime.get("ready") and runtime.get("base_url") and api_mode != "unavailable":
+            try:
+                adapter = create_runtime_adapter(api_mode, runtime["base_url"], timeout=HTTP_TIMEOUT)
+                discover = getattr(adapter, "discover_capabilities", None)
+                if callable(discover):
+                    capabilities = await discover()
+            except (httpx.HTTPError, ValueError, RuntimeError):
+                message = "The selected inference engine stopped responding. Check its runtime log and reload the model."
+                runtime = {**runtime, "ready": False, "running": False}
+                api_mode = "unavailable"
+                for model in models:
+                    model["is_loaded"] = False
+                    model["loaded_instances"] = []
     else:
         runtime = llama_status
         models = llama_runtime_manager.list_models()
@@ -678,6 +638,9 @@ async def get_runtime_snapshot() -> dict:
                 "context_length", "threads", "reasoning_budget",
                 "concurrent_predictions", "batch_size", "ubatch_size",
             }),
+            tasks=frozenset({"chat"}),
+            input_modalities=frozenset({"text"}),
+            output_modalities=frozenset({"text"}),
         )
         api_mode = "openai_compatible" if runtime.get("ready") else "unavailable"
         if not runtime.get("installed"):
@@ -688,10 +651,6 @@ async def get_runtime_snapshot() -> dict:
             message = "Choose a model and load it to start chatting."
         else:
             message = None
-
-    runtime_capability_payload = capabilities.as_dict()
-    if selected_provider == "native_inference":
-        runtime_capability_payload["max_output_tokens_limit"] = 4096
 
     return {
         "connected": bool(runtime.get("ready")),
@@ -704,29 +663,19 @@ async def get_runtime_snapshot() -> dict:
                 "running": bool(llama_status.get("running")),
             },
             "native_inference": {
-                "provider": "Custom Inference Engine",
+                "provider": native_status.get("provider", "Custom inference engine"),
                 "installed": bool(native_status.get("installed")),
                 "running": bool(native_status.get("running")),
+                "ready": bool(native_status.get("ready")),
                 "version": native_status.get("runtime_version"),
+                "name": native_status.get("engine_name"),
+                "engine_id": native_status.get("engine_id"),
                 "backend": native_status.get("backend", "cpu"),
                 "gpu_supported": bool(native_status.get("gpu_supported", False)),
             },
-            "external_runtime": {
-                "provider": "Custom inference server",
-                "configured": bool(external_profile.get("configured")),
-                "installed": bool(external_profile.get("configured")),
-                "running": bool(runtime.get("running")) if selected_provider == "external_runtime" else False,
-                "ready": bool(runtime.get("ready")) if selected_provider == "external_runtime" else False,
-                "name": external_profile.get("name"),
-                "base_url": external_profile.get("base_url"),
-                "api_key_configured": bool(external_profile.get("api_key_configured")),
-                "managed_by_workspace": False,
-            },
         },
-        "supports_model_management": (
-            False if selected_provider == "external_runtime" else bool(runtime.get("installed"))
-        ),
-        "runtime_capabilities": runtime_capability_payload,
+        "supports_model_management": bool(runtime.get("installed")),
+        "runtime_capabilities": capabilities.as_dict(),
         "base_url": runtime.get("base_url"),
         "models": models,
         "integrations": [],
@@ -737,18 +686,31 @@ async def get_runtime_snapshot() -> dict:
 
 
 def create_snapshot_runtime_adapter(snapshot: dict[str, Any]):
-    """Build the adapter for the selected provider without exposing saved credentials."""
-    headers = (
-        external_runtime_manager.headers()
-        if snapshot.get("runtime_provider") == "external_runtime"
-        else None
-    )
-    return create_runtime_adapter(
+    """Build the adapter declared by the selected engine package."""
+    adapter = create_runtime_adapter(
         snapshot["api_mode"],
         snapshot["base_url"],
-        headers=headers,
         timeout=HTTP_TIMEOUT,
     )
+    raw = snapshot.get("runtime_capabilities")
+    if isinstance(raw, dict):
+        adapter.capabilities = RuntimeCapabilities(
+            model_inventory=bool(raw.get("model_inventory", False)),
+            chat_stream=bool(raw.get("chat_stream", False)),
+            model_load=bool(raw.get("model_load", False)),
+            model_unload=bool(raw.get("model_unload", False)),
+            response_continuation=bool(raw.get("response_continuation", False)),
+            native_integrations=bool(raw.get("native_integrations", False)),
+            normalizes_reasoning_events=bool(raw.get("normalizes_reasoning_events", False)),
+            normalizes_tool_events=bool(raw.get("normalizes_tool_events", False)),
+            chat_tool_calling=bool(raw.get("chat_tool_calling", False)),
+            chat_options=frozenset(raw.get("chat_options", [])),
+            model_load_options=frozenset(raw.get("model_load_options", [])),
+            tasks=frozenset(raw.get("tasks", ["chat"])),
+            input_modalities=frozenset(raw.get("input_modalities", ["text"])),
+            output_modalities=frozenset(raw.get("output_modalities", ["text"])),
+        )
+    return adapter
 
 def decode_json(value, fallback):
     if not value:
@@ -893,13 +855,7 @@ class NativeRuntimeInstallRequest(BaseModel):
 
 
 class RuntimeProviderRequest(BaseModel):
-    provider: Literal["llama_cpp", "native_inference", "external_runtime"]
-
-
-class ExternalRuntimeConfigRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
-    base_url: str = Field(min_length=1, max_length=512)
-    api_key: str = Field(default="", max_length=512)
+    provider: Literal["llama_cpp", "native_inference"]
 
 
 class MCPApprovalModeRequest(BaseModel):
@@ -981,8 +937,6 @@ async def desktop_shutdown(
 
 @app.get("/api/runtime/lifecycle")
 async def runtime_lifecycle() -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        return (await get_runtime_snapshot())["runtime"]
     if native_inference_runtime_manager.selected_provider == "native_inference":
         return native_inference_runtime_manager.status()
     return llama_runtime_manager.status()
@@ -1007,51 +961,10 @@ async def install_native_runtime(request: NativeRuntimeInstallRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.post("/api/runtime/external/configure")
-async def configure_external_runtime(request: ExternalRuntimeConfigRequest) -> dict:
-    if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
-        raise HTTPException(status_code=409, detail="Unload the Workspace-managed model before connecting another server.")
-    try:
-        base_url = ExternalRuntimeManager.normalize_base_url(request.base_url)
-        token = request.api_key.strip()
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        adapter = OpenAICompatibleAdapter(base_url, headers=headers, timeout=HTTP_TIMEOUT)
-        await adapter.list_models()
-        profile = external_runtime_manager.configure(request.name, base_url, token)
-        selected = native_inference_runtime_manager.select_provider("external_runtime")
-        return {"success": True, "runtime": profile, "provider": selected["provider"]}
-    except ExternalRuntimeError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except NativeInferenceRuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except (httpx.HTTPError, RuntimeAdapterError, ValueError) as error:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not verify the local OpenAI-compatible server ({type(error).__name__}).",
-        ) from error
-
-
-@app.delete("/api/runtime/external/config")
-async def clear_external_runtime() -> dict:
-    if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
-        raise HTTPException(status_code=409, detail="Unload the Workspace-managed model before removing the custom server profile.")
-    try:
-        profile = external_runtime_manager.clear()
-        if native_inference_runtime_manager.selected_provider == "external_runtime":
-            native_inference_runtime_manager.select_provider("llama_cpp")
-        return {"success": True, "runtime": profile, "provider": native_inference_runtime_manager.selected_provider}
-    except ExternalRuntimeError as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
-    except NativeInferenceRuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-
 @app.post("/api/runtime/provider")
 async def select_runtime_provider(request: RuntimeProviderRequest) -> dict:
     if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
-        raise HTTPException(status_code=409, detail="Unload the Workspace-managed model before changing inference runtimes.")
-    if request.provider == "external_runtime" and not external_runtime_manager.configured:
-        raise HTTPException(status_code=409, detail="Connect and verify a local custom inference server first.")
+        raise HTTPException(status_code=409, detail="Unload the active model before changing inference runtimes.")
     try:
         result = native_inference_runtime_manager.select_provider(request.provider)
         return {"success": True, **result}
@@ -1061,11 +974,11 @@ async def select_runtime_provider(request: RuntimeProviderRequest) -> dict:
 
 @app.post("/api/runtime/start")
 async def start_runtime() -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(
-            status_code=409,
-            detail="Workspace does not launch custom inference servers. Start the selected engine with its own controls, then reconnect it in Settings > Advanced.",
-        )
+    if native_inference_runtime_manager.selected_provider == "native_inference":
+        status = native_inference_runtime_manager.status()
+        if not status.get("installed"):
+            raise HTTPException(status_code=409, detail="Choose a custom inference package file before loading a model.")
+        raise HTTPException(status_code=409, detail="Choose a model in Settings and select Load to start the custom inference engine.")
     status = llama_runtime_manager.status()
     if not status.get("installed"):
         raise HTTPException(status_code=409, detail="Set up the AI engine in Settings before loading a model.")
@@ -1075,12 +988,6 @@ async def start_runtime() -> dict:
 @app.post("/api/runtime/stop")
 async def stop_runtime() -> dict:
     try:
-        if native_inference_runtime_manager.selected_provider == "external_runtime":
-            return {
-                "success": True,
-                "managed_by_workspace": False,
-                "message": "Workspace does not own the custom server process. Stop it using the engine's own controls.",
-            }
         if native_inference_runtime_manager.selected_provider == "native_inference":
             return await asyncio.to_thread(native_inference_runtime_manager.stop)
         return await asyncio.to_thread(llama_runtime_manager.stop)
@@ -1111,8 +1018,6 @@ async def set_models_directory(request: ModelDirectoryRequest) -> dict:
 
 @app.post("/api/models/reveal")
 async def reveal_model(request: ModelRevealRequest) -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(status_code=409, detail="Remote server models do not have local Workspace file paths.")
     try:
         result = await asyncio.to_thread(
             llama_runtime_manager.reveal_model_in_file_manager, request.model
@@ -1133,8 +1038,6 @@ async def list_hidden_models() -> dict:
 
 @app.post("/api/models/{model_id:path}/hide")
 async def hide_model(model_id: str) -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(status_code=409, detail="Remote server models are not local Workspace files and cannot be hidden here.")
     active_runtime = (
         native_inference_runtime_manager.status()
         if native_inference_runtime_manager.selected_provider == "native_inference"
@@ -1151,8 +1054,6 @@ async def hide_model(model_id: str) -> dict:
 
 @app.post("/api/models/{model_id:path}/restore")
 async def restore_model(model_id: str) -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(status_code=409, detail="Remote server models are not local Workspace files and cannot be restored here.")
     try:
         await asyncio.to_thread(llama_runtime_manager.restore_model, model_id)
         return {"success": True, "model_id": model_id}
@@ -1162,8 +1063,6 @@ async def restore_model(model_id: str) -> dict:
 
 @app.post("/api/models/rename")
 async def rename_model(request: ModelRenameRequest) -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(status_code=409, detail="Remote server model names are controlled by the engine, not Workspace.")
     try:
         result = await asyncio.to_thread(llama_runtime_manager.rename_model, request.model, request.name)
         return {"success": True, "model": result}
@@ -1207,8 +1106,6 @@ async def download_model(request: ModelDownloadRequest) -> dict:
 
 @app.delete("/api/models/{model_id:path}")
 async def delete_model(model_id: str) -> dict:
-    if native_inference_runtime_manager.selected_provider == "external_runtime":
-        raise HTTPException(status_code=409, detail="Remote server models are not local Workspace files and cannot be deleted here.")
     active_runtime = (
         native_inference_runtime_manager.status()
         if native_inference_runtime_manager.selected_provider == "native_inference"
@@ -1230,7 +1127,7 @@ async def hardware_gpus() -> dict:
 
 @app.post("/api/models/load/cancel")
 async def cancel_model_load() -> dict:
-    if native_inference_runtime_manager.selected_provider in {"native_inference", "external_runtime"}:
+    if native_inference_runtime_manager.selected_provider == "native_inference":
         raise HTTPException(
             status_code=409,
             detail="The selected inference provider does not expose a Workspace-managed model-load cancellation control.",
@@ -1241,22 +1138,6 @@ async def cancel_model_load() -> dict:
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
     selected_provider = native_inference_runtime_manager.selected_provider
-    if selected_provider == "external_runtime":
-        snapshot = await get_runtime_snapshot()
-        if not snapshot["connected"]:
-            raise HTTPException(status_code=503, detail=snapshot["message"] or "The custom inference server is unavailable.")
-        model = next((item for item in snapshot["models"] if item.get("id") == request.model), None)
-        if model is None:
-            raise HTTPException(status_code=404, detail="That model is not reported by the connected custom inference server.")
-        return {
-            "success": True,
-            "result": {
-                "active_model": request.model,
-                "ready": True,
-                "external": True,
-                "managed_by_workspace": False,
-            },
-        }
     runtime = (
         native_inference_runtime_manager.status()
         if selected_provider == "native_inference"
@@ -1264,7 +1145,7 @@ async def load_model(request: ModelLoadRequest) -> dict:
     )
     if not runtime.get("installed"):
         detail = (
-            "Import the native inference package in Manage Inference before loading a model."
+            "Choose a custom inference engine package file in Settings > Advanced before loading a model."
             if selected_provider == "native_inference"
             else "Install llama.cpp before loading a model."
         )
@@ -1278,6 +1159,9 @@ async def load_model(request: ModelLoadRequest) -> dict:
                 request.model,
                 context_length=request.context_length or 4096,
                 reasoning_budget=request.reasoning_budget,
+                concurrent_predictions=request.concurrent_predictions,
+                batch_size=request.batch_size,
+                ubatch_size=request.ubatch_size,
             )
         else:
             result = await asyncio.to_thread(
@@ -1306,11 +1190,6 @@ async def load_model(request: ModelLoadRequest) -> dict:
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
     selected_provider = native_inference_runtime_manager.selected_provider
-    if selected_provider == "external_runtime":
-        raise HTTPException(
-            status_code=409,
-            detail="Workspace does not own the custom server or its loaded model. Unload it using the engine's own controls.",
-        )
     runtime = (
         native_inference_runtime_manager.status()
         if selected_provider == "native_inference"
@@ -1611,6 +1490,7 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
         resource_tracking = start_resource_tracking()
         prompt_started_at = None
         prompt_ended_at = None
+        prompt_processing_estimated = False
         first_output_at = None
         model_load_time = None
         response_text = ""
@@ -1687,6 +1567,8 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                             duration = data.get("duration_seconds")
                             model_load_time = duration if isinstance(duration, (int, float)) else None
                         elif data.get("stage") == "prompt_processing":
+                            if data.get("estimated"):
+                                prompt_processing_estimated = True
                             if data.get("progress") == 0:
                                 prompt_started_at = perf_counter()
                             elif data.get("progress") == 1:
@@ -1714,8 +1596,12 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
                             "input_tokens": data.get("prompt_tokens"),
                             "total_output_tokens": data.get("completion_tokens"),
                             "reasoning_output_tokens": data.get("reasoning_output_tokens"),
-                            "tokens_per_second": None,
+                            "tokens_per_second": (
+                                data.get("timings", {}).get("predicted_per_second")
+                                if isinstance(data.get("timings"), dict) else None
+                            ),
                             "time_to_first_token_seconds": None,
+                            "timing_precision": data.get("timing_precision"),
                         }
                     elif event.kind == "finished":
                         aggregate_message = data.get("message")
@@ -1784,8 +1670,11 @@ async def run_lab_test(request: LabRunRequest) -> StreamingResponse:
             ttft_seconds = stats.get("time_to_first_token_seconds")
             if not isinstance(ttft_seconds, (int, float)) and first_output_at is not None:
                 ttft_seconds = first_output_at - started_at
-            prompt_processing_estimated = False
-            if prompt_processing_ms is None and snapshot["api_mode"] == "openai_compatible" and first_output_at is not None:
+            prompt_processing_estimated = (
+                prompt_processing_estimated
+                or stats.get("timing_precision") == "first_token_estimate"
+            )
+            if prompt_processing_ms is None and snapshot["api_mode"] in {"openai_compatible", "workspace_runtime_v1"} and first_output_at is not None:
                 # TTFT is a client-side estimate for generic servers, not exact prefill time.
                 prompt_processing_ms = round((first_output_at - started_at) * 1000, 1)
                 prompt_processing_estimated = True
@@ -2001,7 +1890,7 @@ async def stream_chat_events_with_mcp_tools(
     # A greeting or acknowledgement has no useful MCP action. Avoid adding even
     # the compact discovery schema to these ordinary chat requests.
     if (
-        runtime_adapter.api_mode != "openai_compatible"
+        not getattr(runtime_adapter.capabilities, "chat_tool_calling", False)
         or not catalog.definitions
         or is_non_tool_chat_message(latest_user_text)
     ):
@@ -2481,7 +2370,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     mcp_tool_catalog = MCPToolCatalog(definitions=[], targets={})
     mcp_catalog_error: str | None = None
     if (
-        snapshot["api_mode"] == "openai_compatible"
+        snapshot.get("runtime_capabilities", {}).get("chat_tool_calling", False)
         and mcp_connection_registry.config_service is mcp_config_service
         and mcp_discovery_service.config_service is mcp_config_service
     ):
@@ -2504,6 +2393,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         first_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
+        prompt_processing_estimated = False
         usage: dict[str, Any] = {}
         request_trace: list[dict[str, Any]] = []
         latest_prompt_tokens: int | float | None = None
@@ -2546,6 +2436,8 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     yield make_event({"type": "heartbeat", "stage": data.get("stage", "chat_stream")})
                 elif event.kind == "progress":
                     if data.get("stage") == "prompt_processing":
+                        if data.get("estimated"):
+                            prompt_processing_estimated = True
                         if data.get("progress") == 0:
                             prompt_started_at = perf_counter()
                         elif data.get("progress") == 1:
@@ -2765,9 +2657,12 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         )
         if prompt_ms is None and isinstance(timing_details.get("prompt_ms"), (int, float)):
             prompt_ms = float(timing_details["prompt_ms"])
-        prompt_processing_estimated = False
-        if prompt_ms is None and effective_api_mode == "openai_compatible" and first_generated_at is not None:
-            # This TTFT-derived client estimate includes transport and queue time;
+        prompt_processing_estimated = (
+            prompt_processing_estimated
+            or usage.get("timing_precision") == "first_token_estimate"
+        )
+        if prompt_ms is None and effective_api_mode in {"openai_compatible", "workspace_runtime_v1"} and first_generated_at is not None:
+            # This TTFT-derived estimate includes transport and queue time;
             # it is not a server-native prefill measurement.
             prompt_ms = (first_generated_at - request_started) * 1000
             prompt_processing_estimated = True
@@ -2787,13 +2682,9 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             )
         )
         runtime_status = (
-            snapshot.get("runtime", {})
-            if native_inference_runtime_manager.selected_provider == "external_runtime"
-            else (
-                native_inference_runtime_manager.status()
-                if native_inference_runtime_manager.selected_provider == "native_inference"
-                else llama_runtime_manager.status()
-            )
+            native_inference_runtime_manager.status()
+            if native_inference_runtime_manager.selected_provider == "native_inference"
+            else llama_runtime_manager.status()
         )
         integrations_available = len({
             target.server_id for target in mcp_tool_catalog.targets.values()
