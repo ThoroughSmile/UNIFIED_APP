@@ -1160,10 +1160,8 @@ export default function App() {
   }
 
   async function chooseCustomInferenceEngine() {
-    if (connection.runtime_providers?.native_inference?.installed) {
-      await selectInferenceProvider("native_inference");
-      return;
-    }
+    // Every selection opens the file manager, so users can choose or replace
+    // the installed custom package without exposing backend runtime settings.
     await importNativeRuntimePackage();
   }
 
