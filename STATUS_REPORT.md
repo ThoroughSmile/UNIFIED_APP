@@ -56,3 +56,19 @@ When revisiting this:
 - Preserve complete saved conversation histories.
 - Validate actual user-facing behavior; mocked tests are supplemental, not proof of end-to-end functionality.
 - Update this file as a concise planning log rather than recreating large handoff/reset prompts.
+
+
+## Custom inference server support — 28 December 2026
+
+**Authorization correction:** The earlier NEW_1-specific application changes were not authorized. They were reverted on `main` by commit `09c1d046afbe2ec7dd96c8bde648e947f3c75402`. The resulting tree matches the pre-integration application tree; the earlier commits remain in history but their application changes are no longer present at the branch head.
+
+**New direction:** Custom Engine must be a generic connection point, not a list of engines that require app-specific importers or manifests. The implementation now introduces a local external-runtime profile based on the existing OpenAI-compatible adapter. It can connect to any engine that is already running locally and exposes:
+
+- `GET /v1/models`
+- `POST /v1/chat/completions` with streaming support
+
+Workspace validates the endpoint before saving or selecting it, accepts an optional bearer token, stores it in its local runtime configuration without returning it to the UI, and limits the endpoint to loopback addresses. It does not launch, stop, install, or reconfigure the external engine. A proprietary engine protocol needs an OpenAI-compatible bridge; there is no single protocol shared by every inference engine.
+
+**Comparison path:** llama.cpp CPU remains the default and unchanged reference path. The user can switch between llama.cpp CPU and the external server, use the same model checkpoint and prompts, and inspect each run's prompt and generation rates in Performance details or Model Lab. Generic servers frequently omit native timing fields. When usage tokens and first-token timing are available, Workspace derives output throughput and marks its TTFT-derived prompt figure as an estimate rather than reporting it as native prefill timing. If token usage is not reported, exact tokens-per-second cannot be calculated.
+
+**Validation:** Focused tests cover local endpoint validation, profile persistence/clearing, bearer-token non-disclosure, and external-provider selection/recovery. Full Windows/Ubuntu backend tests and the production frontend build must pass before treating this change as ready for the local A/B run.

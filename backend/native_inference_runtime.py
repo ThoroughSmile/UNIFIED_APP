@@ -61,7 +61,7 @@ def _is_executable_for_host(path: Path) -> bool:
 class NativeInferenceRuntimeManager:
     """Install, select, start, and stop a verified native inference package."""
 
-    PROVIDERS = {"llama_cpp", "native_inference"}
+    PROVIDERS = {"llama_cpp", "native_inference", "external_runtime"}
     MAX_MANIFEST_BYTES = 64 * 1024
     MAX_BINARY_BYTES = 512 * 1024 * 1024
 
@@ -80,6 +80,7 @@ class NativeInferenceRuntimeManager:
         self.versions_directory = self.runtime_directory / "versions"
         self.current_config_path = self.runtime_directory / "current.json"
         self.provider_config_path = self.data_directory / "runtime-provider.json"
+        self.external_config_path = self.data_directory / "runtime" / "external-runtime.json"
         self.process_state_path = self.runtime_directory / "managed-process.json"
         self.logs_directory = self.data_directory / "logs"
         self.model_store = model_store
@@ -113,6 +114,14 @@ class NativeInferenceRuntimeManager:
             and not self.installed
         ):
             self.select_provider("llama_cpp")
+        elif (
+            self._provider == "external_runtime"
+            and (
+                self.external_config_path.is_symlink()
+                or not self.external_config_path.is_file()
+            )
+        ):
+            self.select_provider("llama_cpp")
 
     def _read_provider(self) -> str:
         try:
@@ -137,6 +146,10 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError("Unload the active model before changing inference runtimes.")
             if provider == "native_inference" and not self.installed:
                 raise NativeInferenceRuntimeError("Import the native inference package before selecting it.")
+            if provider == "external_runtime" and (
+                self.external_config_path.is_symlink() or not self.external_config_path.is_file()
+            ):
+                raise NativeInferenceRuntimeError("Connect and verify a local custom inference server before selecting it.")
             temporary = self.provider_config_path.with_name(self.provider_config_path.name + f".{uuid.uuid4().hex}.tmp")
             try:
                 temporary.write_text(json.dumps({"provider": provider}, indent=2) + "\n", encoding="utf-8")

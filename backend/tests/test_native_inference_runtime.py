@@ -126,6 +126,28 @@ class NativeRuntimePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "Import"):
             self.manager.select_provider("native_inference")
 
+    def test_external_provider_requires_a_saved_profile_and_persists_selection(self):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "Connect and verify"):
+            self.manager.select_provider("external_runtime")
+
+        profile_path = self.root / "workspace-data" / "runtime" / "external-runtime.json"
+        profile_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_path.write_text('{"api_mode":"openai_compatible"}', encoding="utf-8")
+        selected = self.manager.select_provider("external_runtime")
+        self.assertEqual(selected["provider"], "external_runtime")
+
+        restored = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
+        self.assertEqual(restored.selected_provider, "external_runtime")
+
+    def test_saved_external_provider_returns_to_llama_when_profile_is_missing(self):
+        provider_config = self.root / "workspace-data" / "runtime-provider.json"
+        provider_config.parent.mkdir(parents=True, exist_ok=True)
+        provider_config.write_text(json.dumps({"provider": "external_runtime"}), encoding="utf-8")
+
+        restored = NativeInferenceRuntimeManager(self.root / "workspace-data", self.models)
+
+        self.assertEqual(restored.selected_provider, "llama_cpp")
+
     def test_unknown_provider_is_rejected(self):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "supported inference"):
             self.manager.select_provider("unknown")

@@ -250,7 +250,10 @@ function ResponseMetrics({ metrics, compact = false }) {
           <p className="metrics-note">The request was stopped before the runtime supplied its final usage report. Timing and character counts are partial client-side measurements; token counts may be unavailable.</p>
         )}
         {metrics.runtime_api === "openai_compatible" && (
-          <p className="metrics-note">Some native timing and token measurements are not exposed by this runtime.</p>
+          <p className="metrics-note">Some servers do not expose engine-native timing or token usage. When token usage is absent, Workspace cannot calculate an exact token rate.</p>
+        )}
+        {metrics.prompt_processing_estimated && (
+          <p className="metrics-note">Prompt speed is estimated from request start to first token. This includes connection and queue overhead and is not an engine-native prefill measurement.</p>
         )}
         {metrics.mcp_catalog_error && (
           <p className="metrics-note">MCP tools were not offered to the model: {metrics.mcp_catalog_error}</p>
@@ -465,6 +468,10 @@ export default function App() {
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [manageInferenceOpen, setManageInferenceOpen] = useState(false);
   const [nativeRuntimeBusy, setNativeRuntimeBusy] = useState(false);
+  const [externalRuntimeBusy, setExternalRuntimeBusy] = useState(false);
+  const [externalRuntimeName, setExternalRuntimeName] = useState("");
+  const [externalRuntimeUrl, setExternalRuntimeUrl] = useState("http://127.0.0.1:8080");
+  const [externalRuntimeApiKey, setExternalRuntimeApiKey] = useState("");
   const [providerBusy, setProviderBusy] = useState(false);
   const [modelImportBusy, setModelImportBusy] = useState(false);
   const [modelSettingsById, setModelSettingsById] = useState(readSavedModelSettings);
@@ -522,6 +529,8 @@ export default function App() {
     try {
       const data = await apiJson("/api/status");
       setConnection(data);
+      setExternalRuntimeName((current) => current || data.runtime_providers?.external_runtime?.name || "");
+      setExternalRuntimeUrl((current) => current || data.runtime_providers?.external_runtime?.base_url || "http://127.0.0.1:8080");
       setSelectedModel((current) => current && data.models.some((item) => item.id === current)
         ? current
         : (
@@ -1070,9 +1079,11 @@ export default function App() {
     [modelSettingsById, selectedModel],
   );
   const isLoaded = Boolean(currentModel?.is_loaded);
+  const isExternalRuntime = connection.runtime_provider === "external_runtime";
+  const externalRuntimeConfigured = Boolean(connection.runtime_providers?.external_runtime?.configured);
   const loadedModels = connection.models.filter((item) => item.is_loaded && item.type === "llm");
   const llmModels = connection.models.filter((item) => item.type === "llm");
-  const activeChatModel = loadedModels[0] || null;
+  const activeChatModel = loadedModels.find((item) => item.id === selectedModel) || loadedModels[0] || null;
   const latestContextMetrics = [...messages].reverse().find((item) => (
     item.role === "assistant"
     && item.metrics?.context_tokens != null
@@ -1152,7 +1163,10 @@ export default function App() {
   }
 
   async function selectInferenceProvider(provider) {
-    if (providerBusy || connection.runtime?.running) return;
+    if (
+      providerBusy
+      || (connection.runtime?.running && connection.runtime_provider !== "external_runtime")
+    ) return;
     setProviderBusy(true);
     try {
       await apiJson("/api/runtime/provider", {
@@ -1160,13 +1174,59 @@ export default function App() {
         body: JSON.stringify({ provider }),
       });
       await refreshConnection();
-      setStatusMessage(provider === "native_inference"
-        ? "Custom Inference Engine selected. Choose a supported Qwen3.5 0.8B GGUF and load it."
-        : "llama.cpp selected.");
+      setStatusMessage(provider === "external_runtime"
+        ? "Custom inference server selected. Workspace will use its reported models and will not manage its process."
+        : provider === "native_inference"
+          ? "The previously installed custom runtime was selected."
+          : "llama.cpp CPU selected as the comparison runtime.");
     } catch (error) {
       setStatusMessage("Could not change inference runtime: " + error.message);
     } finally {
       setProviderBusy(false);
+    }
+  }
+
+  async function configureExternalRuntime() {
+    if (externalRuntimeBusy || providerBusy) return;
+    if (!externalRuntimeName.trim() || !externalRuntimeUrl.trim()) {
+      setStatusMessage("Enter an engine name and a local server address.");
+      return;
+    }
+    setExternalRuntimeBusy(true);
+    setStatusMessage("Verifying the custom inference server…");
+    try {
+      await apiJson("/api/runtime/external/configure", {
+        method: "POST",
+        body: JSON.stringify({
+          name: externalRuntimeName.trim(),
+          base_url: externalRuntimeUrl.trim(),
+          api_key: externalRuntimeApiKey,
+        }),
+      });
+      setExternalRuntimeApiKey("");
+      await refreshConnection();
+      setStatusMessage("The custom server responded successfully and is now selected.");
+    } catch (error) {
+      setStatusMessage("Could not connect to the custom inference server: " + error.message);
+    } finally {
+      setExternalRuntimeBusy(false);
+    }
+  }
+
+  async function disconnectExternalRuntime() {
+    if (externalRuntimeBusy || connection.runtime?.running && !isExternalRuntime) return;
+    setExternalRuntimeBusy(true);
+    try {
+      await apiJson("/api/runtime/external/config", { method: "DELETE" });
+      setExternalRuntimeName("");
+      setExternalRuntimeUrl("http://127.0.0.1:8080");
+      setExternalRuntimeApiKey("");
+      await refreshConnection();
+      setStatusMessage("Custom server profile removed. The external engine process was not stopped.");
+    } catch (error) {
+      setStatusMessage("Could not disconnect the custom server: " + error.message);
+    } finally {
+      setExternalRuntimeBusy(false);
     }
   }
 
@@ -1328,13 +1388,15 @@ export default function App() {
         context_length: settings.contextLength
           ? Math.min(Number(settings.contextLength), connection.runtime?.max_context_length || Number(settings.contextLength))
           : undefined,
-        reasoning_budget: connection.runtime_provider === "native_inference"
-          ? -1
-          : Number(settings.reasoningBudget ?? -1),
-        ...(connection.runtime_provider !== "native_inference" ? {
-          concurrent_predictions: Number(settings.concurrentPredictions || 1),
-          batch_size: Number(settings.batchSize || 512),
-          ubatch_size: Number(settings.ubatchSize || 128),
+        ...(connection.runtime_provider !== "external_runtime" ? {
+          reasoning_budget: connection.runtime_provider === "native_inference"
+            ? -1
+            : Number(settings.reasoningBudget ?? -1),
+          ...(connection.runtime_provider !== "native_inference" ? {
+            concurrent_predictions: Number(settings.concurrentPredictions || 1),
+            batch_size: Number(settings.batchSize || 512),
+            ubatch_size: Number(settings.ubatchSize || 128),
+          } : {}),
         } : {}),
       }),
     });
@@ -2067,52 +2129,103 @@ export default function App() {
                 <div className="section-heading">
                   <div>
                     <h2>Advanced</h2>
-                    <p>Custom engine selection, GPU hardware detection, and accelerator settings. The standard llama.cpp engine remains CPU-only.</p>
+                    <p>Connect any local inference server that exposes the OpenAI-compatible API. No engine-specific Workspace integration or package import is required.</p>
                   </div>
                   <span className="engine-state ready">
-                    {connection.runtime_provider === "native_inference" ? "Custom engine selected" : "llama.cpp · CPU default"}
+                    {isExternalRuntime
+                      ? (connection.runtime?.ready ? "Custom server active" : "Custom server selected · offline")
+                      : connection.runtime_provider === "native_inference"
+                        ? "Legacy custom runtime selected"
+                        : "llama.cpp · CPU default"}
                   </span>
                 </div>
+
                 <div className="settings-actions">
                   <button
                     className={connection.runtime_provider === "llama_cpp" ? "button primary" : "button secondary"}
                     type="button"
                     onClick={() => selectInferenceProvider("llama_cpp")}
-                    disabled={providerBusy || connection.runtime?.running}
+                    disabled={providerBusy || (connection.runtime?.running && !isExternalRuntime)}
                   >
                     {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Use llama.cpp (CPU default)"}
                   </button>
                   <button
-                    className={connection.runtime_provider === "native_inference" ? "button primary" : "button secondary"}
+                    className={isExternalRuntime ? "button primary" : "button secondary"}
                     type="button"
-                    onClick={() => selectInferenceProvider("native_inference")}
-                    disabled={!connection.runtime_providers?.native_inference?.installed || providerBusy || connection.runtime?.running}
+                    onClick={() => selectInferenceProvider("external_runtime")}
+                    disabled={!externalRuntimeConfigured || providerBusy || externalRuntimeBusy || (connection.runtime?.running && !isExternalRuntime)}
                   >
-                    {providerBusy && connection.runtime_provider === "native_inference" ? "Switching…" : "Use Custom Inference Engine"}
+                    {providerBusy && isExternalRuntime ? "Switching…" : "Use custom inference server"}
                   </button>
                 </div>
+
                 <div className="model-storage-location">
                   <div>
-                    <strong>Custom Inference Engine</strong>
-                    <span>{connection.runtime_providers?.native_inference?.installed
-                      ? "Installed version " + (connection.runtime_providers.native_inference.version || "unknown")
-                      : "Not installed"}</span>
-                    <small>Current Qwen3.5 0.8B package uses its CPU backend. GPU-enabled custom packages can expose accelerator settings here.</small>
+                    <strong>Custom inference server</strong>
+                    <span>{externalRuntimeConfigured
+                      ? (connection.runtime_providers?.external_runtime?.ready
+                        ? "Reachable · " + (connection.runtime_providers.external_runtime.name || "Unnamed server")
+                        : "Saved profile · server not currently verified")
+                      : "Not configured"}</span>
+                    <small>Works with local engines that support GET /v1/models and POST /v1/chat/completions. Start the engine separately; Workspace connects to it but does not install, launch, stop, or reconfigure it.</small>
                   </div>
-                  <button className="button secondary" type="button" onClick={importNativeRuntimePackage}
-                    disabled={nativeRuntimeBusy || connection.runtime?.running}>
-                    {nativeRuntimeBusy ? "Verifying package…" : "Import runtime package"}
-                  </button>
                 </div>
+
+                <div className="generation-grid">
+                  <label>
+                    Engine name
+                    <input
+                      type="text"
+                      maxLength="80"
+                      value={externalRuntimeName}
+                      onChange={(event) => setExternalRuntimeName(event.target.value)}
+                      disabled={externalRuntimeBusy}
+                      placeholder="NEW_1 local server"
+                    />
+                  </label>
+                  <label>
+                    Local server address
+                    <input
+                      type="url"
+                      maxLength="512"
+                      value={externalRuntimeUrl}
+                      onChange={(event) => setExternalRuntimeUrl(event.target.value)}
+                      disabled={externalRuntimeBusy}
+                      placeholder="http://127.0.0.1:8080"
+                    />
+                  </label>
+                  <label>
+                    Optional bearer token
+                    <input
+                      type="password"
+                      maxLength="512"
+                      autoComplete="off"
+                      value={externalRuntimeApiKey}
+                      onChange={(event) => setExternalRuntimeApiKey(event.target.value)}
+                      disabled={externalRuntimeBusy}
+                      placeholder="Leave blank when authentication is not required"
+                    />
+                  </label>
+                </div>
+                <div className="settings-actions">
+                  <button className="button primary" type="button" onClick={configureExternalRuntime}
+                    disabled={externalRuntimeBusy || providerBusy || (connection.runtime?.running && !isExternalRuntime)}>
+                    {externalRuntimeBusy ? "Verifying server…" : "Connect and select"}
+                  </button>
+                  {externalRuntimeConfigured && (
+                    <button className="button secondary" type="button" onClick={disconnectExternalRuntime}
+                      disabled={externalRuntimeBusy || providerBusy || (connection.runtime?.running && !isExternalRuntime)}>
+                      Disconnect profile
+                    </button>
+                  )}
+                </div>
+
                 <div className="gpu-offload-panel">
                   <div className="gpu-offload-heading">
                     <div>
-                      <strong>GPU hardware and settings · Custom engines</strong>
-                      <p>GPU configuration belongs to custom inference engines. The standard llama.cpp engine always runs CPU-only.</p>
+                      <strong>Hardware detection</strong>
+                      <p>Workspace can list detected graphics devices, but accelerator flags and GPU offload configuration remain engine-specific.</p>
                     </div>
-                    <span>{connection.runtime_providers?.native_inference?.gpu_supported
-                      ? "GPU backend available"
-                      : "Custom engine is CPU-only"}</span>
                   </div>
                   <div className="gpu-device-actions">
                     <button className="button secondary" type="button" onClick={detectGpuDevices} disabled={gpuDeviceBusy}>
@@ -2135,14 +2248,18 @@ export default function App() {
                       ))}
                     </ul>
                   )}
-                  {connection.runtime_providers?.native_inference?.gpu_supported ? (
-                    <p className="inline-hint">The installed custom package reports a GPU backend. Device and offload settings must follow that engine's supported configuration.</p>
-                  ) : (
-                    <p className="inline-hint">The current Custom Inference Engine package declares a CPU backend and has no GPU controls. Hardware detection is independent of the engine; GPU offloading will become available here when a GPU-enabled custom engine and its supported settings are installed.</p>
-                  )}
                 </div>
-                {connection.runtime?.running && (
-                  <p className="inline-hint">Unload the active model before switching providers or importing an updated package.</p>
+
+                <p className="inline-hint">
+                  A/B comparison: keep llama.cpp CPU as the baseline, connect the other engine here, and run the same model checkpoint, prompt, context length, and generation settings through both. Compare Prompt speed and Generation speed in each response's Performance details or in Model Lab. External servers that omit native phase timings are clearly marked when Workspace uses a TTFT-based prefill estimate.
+                </p>
+                {isExternalRuntime && connection.runtime?.ready && (
+                  <p className="inline-hint">
+                    Connected to {connection.runtime.name || "custom inference server"} at {connection.runtime.base_url}. {connection.models.length} model{connection.models.length === 1 ? "" : "s"} reported. The server remains independently managed.
+                  </p>
+                )}
+                {isExternalRuntime && !connection.runtime?.ready && (
+                  <p className="inline-hint">{connection.message || "The selected custom server is not reachable. Check that it is running and still uses the saved local address."}</p>
                 )}
                 {statusMessage && <p className="status-message">{statusMessage}</p>}
               </section>
@@ -2152,40 +2269,46 @@ export default function App() {
               <div className="section-heading">
                 <div>
                   <h2>Models</h2>
-                  <p>Add a model to Workspace. You can load it after it has been added.</p>
+                  <p>{isExternalRuntime
+                    ? "Models reported by the selected custom inference server."
+                    : "Add a model to Workspace. You can load it after it has been added."}</p>
                 </div>
-                <span className="model-count">{connection.models.length} saved</span>
+                <span className="model-count">{connection.models.length} {isExternalRuntime ? "reported" : "saved"}</span>
               </div>
 
-              <div className="model-add-actions">
-                <label className="button secondary" htmlFor="workspace-model-file">
-                  {modelImportBusy ? "Adding…" : "Import from computer"}
-                </label>
-                <input
-                  id="workspace-model-file"
-                  type="file"
-                  accept=".gguf,application/octet-stream"
-                  onChange={importModelFile}
-                  disabled={modelImportBusy}
-                  hidden
-                />
-              </div>
-              <div className="model-storage-location">
-                <div>
-                  <div className="setting-label-with-info">
-                    <strong>Model storage folder</strong>
-                    <button className="info-button" type="button" aria-label="About model storage folder"
-                      title="Workspace looks for existing GGUF models here and stores models imported or downloaded into Workspace here. Existing files are used in place; they are not copied or moved. Subfolders are scanned automatically." tabIndex={0}>?</button>
-                  </div>
-                  <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
-                  {connection.runtime?.models_directory_free_bytes != null && (
-                    <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
-                  )}
+              {!isExternalRuntime && (
+                <div className="model-add-actions">
+                  <label className="button secondary" htmlFor="workspace-model-file">
+                    {modelImportBusy ? "Adding…" : "Import from computer"}
+                  </label>
+                  <input
+                    id="workspace-model-file"
+                    type="file"
+                    accept=".gguf,application/octet-stream"
+                    onChange={importModelFile}
+                    disabled={modelImportBusy}
+                    hidden
+                  />
                 </div>
-                <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={isLoaded || modelBusy || modelImportBusy} title={isLoaded ? "Unload the active model to change folders" : "Change model storage folder"}>
-                  Change folder
-                </button>
-              </div>
+              )}
+              {!isExternalRuntime && (
+                <div className="model-storage-location">
+                  <div>
+                    <div className="setting-label-with-info">
+                      <strong>Model storage folder</strong>
+                      <button className="info-button" type="button" aria-label="About model storage folder"
+                        title="Workspace looks for existing GGUF models here and stores models imported or downloaded into Workspace here. Existing files are used in place; they are not copied or moved. Subfolders are scanned automatically." tabIndex={0}>?</button>
+                    </div>
+                    <span>{connection.runtime?.models_directory || "Default Workspace model folder"}</span>
+                    {connection.runtime?.models_directory_free_bytes != null && (
+                      <small>{formatBytes(connection.runtime.models_directory_free_bytes)} free</small>
+                    )}
+                  </div>
+                  <button className="button secondary" type="button" onClick={chooseModelDirectory} disabled={isLoaded || modelBusy || modelImportBusy} title={isLoaded ? "Unload the active model to change folders" : "Change model storage folder"}>
+                    Change folder
+                  </button>
+                </div>
+              )}
 
               {connection.models.length ? (
                 <div className="settings-model-list">
@@ -2200,9 +2323,9 @@ export default function App() {
                         <span className="settings-model-name">{model.name}</span>
                         <small className="settings-model-path">{model.path || model.id}</small>
                       </span>
-                      <span className="settings-model-size">{formatBytes(model.size_bytes)}</span>
+                      <span className="settings-model-size">{isExternalRuntime ? "Server model" : formatBytes(model.size_bytes)}</span>
                       <span className={"model-state" + (model.is_loaded ? " loaded" : "")}>
-                        {model.is_loaded ? "Loaded" : "Not loaded"}
+                        {isExternalRuntime ? "Reported" : model.is_loaded ? "Loaded" : "Not loaded"}
                       </span>
                     </button>
                   ))}
@@ -2211,7 +2334,7 @@ export default function App() {
                 <div className="empty-state settings-empty">No models added yet.</div>
               )}
 
-              {hiddenModels.length > 0 && (
+              {!isExternalRuntime && hiddenModels.length > 0 && (
                 <div className="hidden-models-panel">
                   <div className="hidden-models-heading">
                     <strong>Removed from Workspace</strong>
@@ -2240,37 +2363,43 @@ export default function App() {
                     <ModelMeta model={currentModel} />
                   </div>
                   <div className="settings-model-controls">
-                    <button className="button secondary" type="button" onClick={openSelectedModelFile} disabled={modelBusy}>
-                      Go to file
-                    </button>
-                    <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
-                      {currentModel.is_renamed ? "Rename" : "Set display name"}
-                    </button>
-                    {modelLoading && connection.runtime_provider !== "native_inference" ? (
-                      <button className="button stop-button" type="button" onClick={cancelModelLoad}>
-                        Stop loading
-                      </button>
-                    ) : isLoaded ? (
-                      <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
-                        {modelBusy ? "Working…" : "Unload"}
-                      </button>
+                    {isExternalRuntime ? (
+                      <small>This model is supplied by the custom server. Manage its loading and files using that engine's controls.</small>
                     ) : (
-                      <button
-                        className="button primary"
-                        type="button"
-                        onClick={loadSelectedModel}
-                        disabled={!connection.runtime?.installed || modelBusy}
-                      >
-                        {modelBusy ? "Loading…" : "Load"}
-                      </button>
+                      <>
+                        <button className="button secondary" type="button" onClick={openSelectedModelFile} disabled={modelBusy}>
+                          Go to file
+                        </button>
+                        <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
+                          {currentModel.is_renamed ? "Rename" : "Set display name"}
+                        </button>
+                        {modelLoading && connection.runtime_provider !== "native_inference" ? (
+                          <button className="button stop-button" type="button" onClick={cancelModelLoad}>
+                            Stop loading
+                          </button>
+                        ) : isLoaded ? (
+                          <button className="button secondary" type="button" onClick={unloadSelectedModel} disabled={modelBusy}>
+                            {modelBusy ? "Working…" : "Unload"}
+                          </button>
+                        ) : (
+                          <button
+                            className="button primary"
+                            type="button"
+                            onClick={loadSelectedModel}
+                            disabled={!connection.runtime?.installed || modelBusy}
+                          >
+                            {modelBusy ? "Loading…" : "Load"}
+                          </button>
+                        )}
+                        <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy} title="Choose whether to hide this model or delete its file">
+                          Remove
+                        </button>
+                      </>
                     )}
-                    <button className="button secondary" type="button" onClick={deleteSelectedModel} disabled={isLoaded || modelBusy} title="Choose whether to hide this model or delete its file">
-                      Remove
-                    </button>
                   </div>
                 </div>
               )}
-              {currentModel && (
+              {!isExternalRuntime && currentModel && (
                 <div className="generation-settings">
                   <div className="generation-settings-heading">
                     <h3>Generation settings</h3>
@@ -2563,16 +2692,18 @@ export default function App() {
                           </option>
                         ))}
                       </select>
-                      {activeChatModel && (
+                      {activeChatModel && !isExternalRuntime && (
                         <button className="button secondary" type="button" onClick={unloadChatModel}
                           disabled={modelBusy || chatSending}>Unload</button>
                       )}
                     </div>
-                    {activeChatModel && (
+                    {activeChatModel && !isExternalRuntime && (
                       <ContextUsageIndicator used={chatContextUsed} limit={chatContextLimit} />
                     )}
                     {!llmModels.length && (
-                      <button className="button primary" type="button" onClick={() => setTab("settings")}>Add a model</button>
+                      isExternalRuntime
+                        ? <span className="inline-hint">No models are currently reported by the custom server. Load one through that engine's controls.</span>
+                        : <button className="button primary" type="button" onClick={() => setTab("settings")}>Add a model</button>
                     )}
                     {llmModels.length > 0 && !connection.runtime?.installed && (
                       <button className="button primary" type="button" onClick={() => setTab("settings")}>Set up engine</button>
