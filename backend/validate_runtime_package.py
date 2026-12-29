@@ -167,7 +167,7 @@ def main() -> int:
 
             if llama.binary_path is None or llama.bundled_binary_path is None:
                 raise RuntimeError("The bundled llama.cpp CPU executable was not found by the production runtime manager.")
-            if llama.runtime_source != "bundled":
+            if llama.status().get("runtime_source") != "bundled":
                 raise RuntimeError("The baseline did not resolve to the app's bundled llama.cpp executable.")
 
             baseline_load = llama.start_model(
