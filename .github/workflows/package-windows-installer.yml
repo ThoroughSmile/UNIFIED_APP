@@ -362,7 +362,12 @@ jobs:
           }
           finally {
             if ($appProcess -and -not $appProcess.HasExited) {
-              Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue
+              # Force-close the complete Tauri process tree so its sidecar cannot outlive the test host.
+              $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
+              $kill = Start-Process -FilePath $taskkill -ArgumentList @("/PID", [string]$appProcess.Id, "/T", "/F") -Wait -PassThru -NoNewWindow
+              if ($kill.ExitCode -ne 0 -and -not $appProcess.HasExited) {
+                throw "Could not stop the installed desktop process tree (taskkill exit $($kill.ExitCode))."
+              }
               $appProcess.WaitForExit(15000) | Out-Null
             }
             $env:LOCALAPPDATA = $savedLocalAppData
@@ -378,8 +383,20 @@ jobs:
           catch {
             $portStillOpen = $false
           }
+          for ($attempt = 0; $attempt -lt 20 -and $portStillOpen; $attempt++) {
+            Start-Sleep -Milliseconds 250
+            try {
+              $probe = [System.Net.Sockets.TcpClient]::new()
+              $probe.Connect("127.0.0.1", 8000)
+              $portStillOpen = $true
+              $probe.Dispose()
+            }
+            catch {
+              $portStillOpen = $false
+            }
+          }
           if ($portStillOpen) {
-            throw "The packaged desktop backend remained active after its desktop host exited."
+            throw "The packaged desktop backend remained active after its desktop host process tree exited."
           }
           Write-Host "PASS: packaged desktop and sidecar shut down after live model acceptance."
 
