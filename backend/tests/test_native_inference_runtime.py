@@ -138,7 +138,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
 
     def _write_package(self, *, engine_id="different-engine", version="2.3.1", protocol="workspace_runtime_v1",
                        executable_name=None, tamper_after_manifest=False, malicious_path=None, platform_id=None,
-                       model_profile=None, fallback_arguments=None):
+                       model_profile=None, fallback_arguments=None, arguments=None):
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
         executable_name = executable_name or f"engine-host{self.extension}"
         daemon_name = f"engine-worker{self.extension}"
@@ -159,7 +159,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             "platform": platform_id or self.platform_id,
             "protocol": protocol,
             "executable": f"bin/{executable_name}",
-            "arguments": [
+            "arguments": arguments or [
                 "--worker", "{package}/bin/" + daemon_name,
                 "--model", "{model_path}",
                 "--model-id", "{model_id}",
@@ -421,6 +421,17 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self._write_package(
             engine_id="new1",
             model_profile=profile,
+            arguments=[
+                "--daemon", "{package}/bin/engine-worker" + self.extension,
+                "--model", "{model_path}",
+                "--model-id", "{model_id}",
+                "--host", "{host}",
+                "--port", "{port}",
+                "--max-context", "{context_length}",
+                "--native-q4-model-dir", "{asset:native_q4}",
+                "--native-q4-weights", "{asset:native_q4}/model.q35h",
+                "--threads", "{threads}",
+            ],
             fallback_arguments=[
                 "--llama-server", "{package}/bin/llama-server" + self.extension,
                 "--model", "{model_path}",
