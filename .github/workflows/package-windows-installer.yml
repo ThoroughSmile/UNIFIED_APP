@@ -50,42 +50,37 @@ jobs:
         run: |
           python -m pip install -r .\backend\requirements.txt
 
-      - name: Download and verify the NEW_1 main source ZIP
+      - name: Download and verify the pinned NEW_1 package source
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
-          $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/main/workspace-runtime.json"
-          $ready = $false
-          for ($attempt = 0; $attempt -lt 90; $attempt++) {
-            try {
-              $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 20
-              if (
-                $publishedManifest.engine_id -eq "new1" -and
-                $publishedManifest.version -eq "0.1.0-preview.14" -and
-                $publishedManifest.protocol -eq "workspace_runtime_v1" -and
-                $publishedManifest.fallback_engine -eq "llama.cpp" -and
-                $publishedManifest.fallback_arguments -and
-                $publishedManifest.model_profile.model_sha256 -eq "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526" -and
-                $publishedManifest.files.'bin/llama-server.exe' -and
-                $publishedManifest.files.'bin/vcomp140.dll' -and
-                $publishedManifest.files.'bin/vcruntime140.dll' -and
-                $publishedManifest.files.'bin/msvcp140.dll' -and
-                $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -eq 1077
-              ) {
-                $ready = $true
-                break
-              }
-            }
-            catch {
-              # NEW_1's Windows build has not committed its verified binaries yet.
-            }
-            Start-Sleep -Seconds 15
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
+          $new1Ref = "8b1e0501907a991f2cac8befecfacd9552f217db"
+          $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/$new1Ref/workspace-runtime.json"
+          try {
+            $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 30
           }
-          if (-not $ready) {
-            throw "NEW_1 did not publish its verified preview.14 dual-route engine manifest to main within the acceptance window."
+          catch {
+            throw "The pinned, successfully built NEW_1 package manifest could not be fetched: $($_.Exception.Message)"
           }
 
-          $uri = "https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip"
+          if (
+            $publishedManifest.engine_id -ne "new1" -or
+            $publishedManifest.version -ne "0.1.0-preview.14" -or
+            $publishedManifest.platform -ne "windows-x64" -or
+            $publishedManifest.protocol -ne "workspace_runtime_v1" -or
+            $publishedManifest.fallback_engine -ne "llama.cpp" -or
+            -not $publishedManifest.fallback_arguments -or
+            $publishedManifest.model_profile.model_sha256 -ne "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526" -or
+            -not $publishedManifest.files.'bin/llama-server.exe' -or
+            -not $publishedManifest.files.'bin/vcomp140.dll' -or
+            -not $publishedManifest.files.'bin/vcruntime140.dll' -or
+            -not $publishedManifest.files.'bin/msvcp140.dll' -or
+            $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -ne 1077
+          ) {
+            throw "The pinned NEW_1 commit does not contain the required verified preview.14 dual-route package."
+          }
+
+          $uri = "https://github.com/ThoroughSmile/NEW_1/archive/$new1Ref.zip"
           Invoke-WebRequest -Uri $uri -OutFile $archive
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -146,6 +141,83 @@ jobs:
           Set-Content -LiteralPath "$installer.sha256" -Value "$hash  Local-AI-Workspace-Setup.exe" -Encoding ASCII
           Write-Host "Workspace installer SHA-256: $hash"
 
+      - name: Install Workspace and verify the packaged desktop backend sidecar
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "workspace-release\Local-AI-Workspace-Setup.exe"
+          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
+          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-sidecar-data"
+          New-Item -ItemType Directory -Force -Path $installRoot, $testLocalAppData | Out-Null
+
+          $install = Start-Process -FilePath $installer -ArgumentList @("/S", "/D=$installRoot") -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "The built Workspace installer failed its silent installation test with exit code $($install.ExitCode)."
+          }
+
+          $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "Local AI Workspace.exe" -File -Recurse |
+            Select-Object -First 1
+          $sidecar = Get-ChildItem -LiteralPath $installRoot -Filter "workspace-backend*.exe" -File -Recurse |
+            Select-Object -First 1
+          $llamaServer = Get-ChildItem -LiteralPath $installRoot -Filter "llama-server.exe" -File -Recurse |
+            Select-Object -First 1
+
+          if (-not $appExecutable) { throw "The installed package is missing the Local AI Workspace desktop executable." }
+          if (-not $sidecar -or $sidecar.Length -lt 1MB) { throw "The installed package is missing its compiled Workspace backend sidecar." }
+          if (-not $llamaServer -or $llamaServer.Length -lt 1MB) { throw "The installed package is missing its bundled llama.cpp server." }
+
+          $savedLocalAppData = $env:LOCALAPPDATA
+          $savedLlamaDirectory = $env:WORKSPACE_BUNDLED_LLAMA_DIR
+          $savedShutdownToken = $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN
+          $token = [guid]::NewGuid().ToString("N")
+          $backendProcess = $null
+          try {
+            $env:LOCALAPPDATA = $testLocalAppData
+            $env:WORKSPACE_BUNDLED_LLAMA_DIR = Split-Path -Parent $llamaServer.FullName
+            $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $token
+
+            $backendProcess = Start-Process -FilePath $sidecar.FullName -WorkingDirectory $installRoot -PassThru
+            $healthy = $false
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+              if ($backendProcess.HasExited) {
+                throw "The installed Workspace backend sidecar exited before becoming healthy (exit $($backendProcess.ExitCode))."
+              }
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 2
+                if ($health.status -eq "ok" -and $health.application -eq "Local AI Workspace API") {
+                  $healthy = $true
+                  break
+                }
+              }
+              catch {
+                # The packaged backend is still starting.
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $healthy) {
+              throw "The installed Workspace backend sidecar did not pass its HTTP health check."
+            }
+
+            $shutdown = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/desktop/shutdown" -Headers @{
+              "X-Workspace-Desktop-Token" = $token
+            } -TimeoutSec 5
+            if ($shutdown.status -ne "shutting_down") {
+              throw "The installed Workspace backend rejected its authenticated shutdown request."
+            }
+            if (-not $backendProcess.WaitForExit(15000)) {
+              throw "The installed Workspace backend did not shut down cleanly."
+            }
+            Write-Host "Installed desktop executable, backend sidecar, bundled llama.cpp payload, health endpoint, and graceful shutdown: PASSED"
+          }
+          finally {
+            if ($backendProcess -and -not $backendProcess.HasExited) {
+              Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+              $backendProcess.WaitForExit(5000) | Out-Null
+            }
+            $env:LOCALAPPDATA = $savedLocalAppData
+            $env:WORKSPACE_BUNDLED_LLAMA_DIR = $savedLlamaDirectory
+            $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $savedShutdownToken
+          }
+
       - name: Run the on-machine comparison acceptance through Workspace runtime managers
         shell: pwsh
         run: |
@@ -167,7 +239,7 @@ jobs:
             throw "The Qwen3.5 4B fallback model failed its pinned SHA-256 check."
           }
 
-          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
           $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
           & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 256
           if ($LASTEXITCODE -ne 0) {
