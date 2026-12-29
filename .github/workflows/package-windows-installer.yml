@@ -50,7 +50,7 @@ jobs:
         run: |
           python -m pip install -r .\backend\requirements.txt
 
-      - name: Verify the published NEW_1 ZIP imports on Windows
+      - name: Download and verify the published NEW_1 runtime ZIP
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
@@ -60,10 +60,6 @@ jobs:
           $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualHash -ne $expectedHash) {
             throw "The published NEW_1 ZIP failed its pinned SHA-256 check."
-          }
-          & python .\backend\validate_runtime_package.py --archive $archive --expected-engine new1 --expected-api workspace_runtime_v1
-          if ($LASTEXITCODE -ne 0) {
-            throw "Workspace could not import the actual published NEW_1 runtime ZIP."
           }
 
       - name: Build, test and package Workspace
@@ -87,6 +83,25 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$installer.sha256" -Value "$hash  Local-AI-Workspace-Setup.exe" -Encoding ASCII
           Write-Host "Workspace installer SHA-256: $hash"
+
+      - name: Run the on-machine comparison acceptance through Workspace runtime managers
+        shell: pwsh
+        run: |
+          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          $modelUri = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          Invoke-WebRequest -Uri $modelUri -OutFile $model
+          $expectedModelHash = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          $actualModelHash = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualModelHash -ne $expectedModelHash) {
+            throw "The Qwen3.5 Q4_K_M comparison model failed its pinned SHA-256 check."
+          }
+
+          $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
+          $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
+          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 24
+          if ($LASTEXITCODE -ne 0) {
+            throw "The installed Workspace runtime managers could not complete the matched llama.cpp / NEW_1 comparison acceptance."
+          }
 
       - name: Upload Workspace installer artifact
         uses: actions/upload-artifact@v4

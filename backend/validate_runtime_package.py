@@ -1,51 +1,278 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
+import os
+import shutil
 import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
-from native_inference_runtime import NativeInferenceRuntimeManager
+import psutil
+
+from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
+from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
+from runtime_adapters import (
+    OpenAICompatibleAdapter,
+    RuntimeEvent,
+    RuntimeStreamError,
+    WorkspaceRuntimeAdapter,
+)
 
 
-class ValidationModelStore:
-    def __init__(self, root: Path):
-        self.models_directory = root / "models"
-        self.models_directory.mkdir(parents=True)
+EXPECTED_MODEL_SHA256 = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
 
-    def resolve_model(self, model_id: str) -> Path:
-        raise ValueError("This package-import acceptance test does not load a model.")
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    started = time.perf_counter()
+    first_token_seconds: float | None = None
+    text_parts: list[str] = []
+    usage: dict[str, Any] = {}
+
+    async for event in adapter.stream_chat(payload):
+        if isinstance(event, RuntimeStreamError):
+            raise RuntimeError(f"Inference stream failed with HTTP {event.status_code}: {event.message}")
+        if not isinstance(event, RuntimeEvent):
+            continue
+        if event.kind == "error":
+            raise RuntimeError(str(event.data.get("message") or "The inference provider reported an error."))
+        if event.kind in {"text_delta", "reasoning_delta"}:
+            fragment = event.data.get("content")
+            if isinstance(fragment, str) and fragment:
+                if first_token_seconds is None:
+                    first_token_seconds = time.perf_counter() - started
+                if event.kind == "text_delta":
+                    text_parts.append(fragment)
+        if event.kind == "usage":
+            usage.update(event.data)
+        elif event.kind == "finished" and isinstance(event.data.get("usage"), dict):
+            usage.update(event.data["usage"])
+
+    elapsed = time.perf_counter() - started
+    output = "".join(text_parts).strip()
+    if not output:
+        raise RuntimeError("The provider completed without streaming visible response text.")
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    if not isinstance(prompt_tokens, int) or prompt_tokens < 1:
+        raise RuntimeError(f"The provider did not report valid prompt-token usage: {usage}")
+    if not isinstance(completion_tokens, int) or completion_tokens < 1:
+        raise RuntimeError(f"The provider did not report valid completion-token usage: {usage}")
+
+    timings = usage.get("timings") if isinstance(usage.get("timings"), dict) else {}
+    return {
+        "text": output,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "first_token_seconds": first_token_seconds,
+        "elapsed_seconds": elapsed,
+        "end_to_end_tokens_per_second": completion_tokens / elapsed if elapsed > 0 else 0.0,
+        "prompt_per_second": timings.get("prompt_per_second"),
+        "predicted_per_second": timings.get("predicted_per_second"),
+        "timing_precision": usage.get("timing_precision", timings.get("timing_precision")),
+    }
+
+
+def run_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    return asyncio.run(collect_stream(adapter, payload))
+
+
+def print_result(label: str, load_seconds: float, result: dict[str, Any], threads: int, context: int) -> None:
+    print(
+        f"{label}: threads={threads}; context={context}; "
+        f"load_seconds={load_seconds:.3f}; "
+        f"ttft_seconds={result['first_token_seconds']:.3f}" if result["first_token_seconds"] is not None
+        else f"{label}: threads={threads}; context={context}; load_seconds={load_seconds:.3f}; ttft_seconds=unavailable"
+    )
+    print(
+        f"{label}: prompt_tokens={result['prompt_tokens']}; "
+        f"completion_tokens={result['completion_tokens']}; "
+        f"end_to_end_tokens_per_second={result['end_to_end_tokens_per_second']:.3f}; "
+        f"provider_predicted_tokens_per_second={result['predicted_per_second']}; "
+        f"timing_precision={result['timing_precision']}"
+    )
+    print(f"{label}: response={result['text']!r}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Import-test a real Workspace runtime ZIP.")
-    parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--expected-engine", required=True)
-    parser.add_argument("--expected-api", required=True)
+    parser = argparse.ArgumentParser(
+        description="Exercise the production Workspace managers against bundled llama.cpp CPU and the published NEW_1 runtime."
+    )
+    parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("--model-path", required=True, type=Path)
+    parser.add_argument("--bundled-runtime-dir", required=True, type=Path)
+    parser.add_argument("--context-length", type=int, default=8192)
+    parser.add_argument("--max-output-tokens", type=int, default=24)
+    parser.add_argument("--expected-model-sha256", default=EXPECTED_MODEL_SHA256)
     args = parser.parse_args()
 
     archive = args.archive.expanduser().resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="workspace-runtime-package-acceptance-") as temporary:
-        root = Path(temporary)
-        model_store = ValidationModelStore(root)
-        manager = NativeInferenceRuntimeManager(root / "workspace-data", model_store)
-        status = manager.install_package(archive)
-        if not status.get("installed"):
-            raise SystemExit("The package manager did not report a successful installation.")
-        if status.get("engine_id") != args.expected_engine:
-            raise SystemExit(
-                f"Expected engine {args.expected_engine!r}, received {status.get('engine_id')!r}."
+    model_path = args.model_path.expanduser().resolve(strict=True)
+    bundled_runtime_dir = args.bundled_runtime_dir.expanduser().resolve(strict=True)
+
+    if not archive.is_file() or archive.suffix.casefold() != ".zip":
+        raise SystemExit("A NEW_1 Workspace runtime ZIP is required.")
+    if not model_path.is_file() or model_path.suffix.casefold() != ".gguf":
+        raise SystemExit("A complete Qwen3.5 GGUF model file is required.")
+    if not bundled_runtime_dir.is_dir():
+        raise SystemExit("The app's bundled llama.cpp runtime directory is missing.")
+    if not 256 <= args.context_length <= 32768:
+        raise SystemExit("Context length must be between 256 and 32768.")
+    if not 1 <= args.max_output_tokens <= 4096:
+        raise SystemExit("Maximum output tokens must be between 1 and 4096.")
+
+    if sha256_file(model_path) != args.expected_model_sha256:
+        raise SystemExit("The selected Qwen3.5 GGUF failed its pinned SHA-256 check.")
+    with model_path.open("rb") as source:
+        if source.read(4) != b"GGUF":
+            raise SystemExit("The selected Qwen3.5 model is not a valid GGUF file.")
+
+    physical_threads = psutil.cpu_count(logical=False)
+    threads = max(1, int(physical_threads or 4))
+    model_id = model_path.name
+    prompt = "Reply with exactly the single word READY."
+    request = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": args.max_output_tokens,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": 1,
+        "seed": 123,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    with tempfile.TemporaryDirectory(prefix="workspace-runtime-comparison-") as temporary:
+        data_dir = Path(temporary) / "workspace-data"
+        os.environ["WORKSPACE_BUNDLED_LLAMA_DIR"] = str(bundled_runtime_dir)
+        llama = LlamaCppRuntimeManager(data_dir, startup_timeout=600.0)
+        native = NativeInferenceRuntimeManager(data_dir, llama, startup_timeout=900.0)
+
+        try:
+            selected_models = llama.set_models_directory(model_path.parent)
+            resolved_model = llama.resolve_model(model_id)
+            if resolved_model != model_path:
+                raise RuntimeError("Workspace did not resolve the exact verified GGUF selected for comparison.")
+
+            if llama.binary_path is None or llama.bundled_binary_path is None:
+                raise RuntimeError("The bundled llama.cpp CPU executable was not found by the production runtime manager.")
+            if llama.runtime_source != "bundled":
+                raise RuntimeError("The baseline did not resolve to the app's bundled llama.cpp executable.")
+
+            baseline_load = llama.start_model(
+                model_id,
+                context_length=args.context_length,
+                threads=threads,
+                concurrent_predictions=1,
+                batch_size=512,
+                ubatch_size=128,
             )
-        if status.get("api_mode") != args.expected_api:
-            raise SystemExit(
-                f"Expected API {args.expected_api!r}, received {status.get('api_mode')!r}."
+            if not llama.status().get("ready"):
+                raise RuntimeError(f"Bundled llama.cpp did not become ready: {llama.status()}")
+            baseline_adapter = OpenAICompatibleAdapter(
+                llama.base_url,
+                timeout=180.0,
             )
-        print(
-            "PASS: real package imported and verified; "
-            f"engine={status['engine_id']}, protocol={status['api_mode']}, "
-            f"version={status['runtime_version']}."
-        )
+            baseline_result = run_stream(baseline_adapter, request)
+            print_result(
+                "BUNDLED_LLAMA_CPP_CPU",
+                float(baseline_load["load_time_seconds"]),
+                baseline_result,
+                threads,
+                args.context_length,
+            )
+            llama.stop()
+            if llama.status().get("running"):
+                raise RuntimeError("Bundled llama.cpp did not unload cleanly.")
+
+            installed = native.install_package(archive)
+            if (
+                not installed.get("installed")
+                or installed.get("engine_id") != "new1"
+                or installed.get("runtime_protocol") != "workspace_runtime_v1"
+            ):
+                raise RuntimeError(f"The published NEW_1 runtime was not installed as expected: {installed}")
+
+            native.select_provider("native_inference")
+            if native.selected_provider != "native_inference":
+                raise RuntimeError("Workspace did not select NEW_1 after installing its runtime package.")
+            native_load = native.start_model(
+                model_id,
+                context_length=args.context_length,
+                concurrent_predictions=1,
+                batch_size=512,
+                ubatch_size=128,
+            )
+            native_status = native.status()
+            if not native_status.get("ready"):
+                raise RuntimeError(f"NEW_1 did not become ready: {native_status}")
+            native_threads = int(native_status.get("load_config", {}).get("threads", threads))
+            if native_threads != threads:
+                raise RuntimeError(
+                    f"The two providers did not use the same physical-core thread count: "
+                    f"llama.cpp={threads}, NEW_1={native_threads}."
+                )
+
+            native_adapter = WorkspaceRuntimeAdapter(
+                native.base_url,
+                timeout=180.0,
+            )
+            capabilities = asyncio.run(native_adapter.discover_capabilities())
+            if not capabilities.chat_stream or "chat" not in capabilities.tasks:
+                raise RuntimeError(f"NEW_1 did not advertise streamed chat support: {capabilities.as_dict()}")
+            native_result = run_stream(native_adapter, request)
+            print_result(
+                "NEW1_NATIVE_Q4_CPU",
+                float(native_load["load_time_seconds"]),
+                native_result,
+                native_threads,
+                args.context_length,
+            )
+            native.stop()
+            if native.status().get("running"):
+                raise RuntimeError("NEW_1 did not unload cleanly.")
+
+            native.select_provider("llama_cpp")
+            if native.selected_provider != "llama_cpp":
+                raise RuntimeError("Workspace could not switch back to its llama.cpp CPU baseline.")
+            recovery_load = llama.start_model(
+                model_id,
+                context_length=args.context_length,
+                threads=threads,
+                concurrent_predictions=1,
+                batch_size=512,
+                ubatch_size=128,
+            )
+            if not llama.status().get("ready"):
+                raise RuntimeError("llama.cpp did not become ready after switching back from NEW_1.")
+            llama.stop()
+            print(
+                "PASS: production Workspace managers imported NEW_1, ran both providers with the same GGUF, "
+                "context, CPU threads and streamed request, unloaded both, then switched back to bundled llama.cpp. "
+                f"Recovery load={float(recovery_load['load_time_seconds']):.3f}s."
+            )
+        finally:
+            native.shutdown()
+            llama.shutdown()
+            os.environ.pop("WORKSPACE_BUNDLED_LLAMA_DIR", None)
+
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(f"Workspace runtime comparison acceptance failed: {error}", flush=True)
+        raise SystemExit(1) from error
