@@ -116,3 +116,16 @@ A later integration change removed `_synthesize_llama_server_manifest` and the r
 The compatibility helper has been restored. It converts a plain llama.cpp or IK llama.cpp server ZIP containing exactly one recognised server executable into a verified internal `openai_compatible` manifest. Ambiguous server archives are rejected explicitly; archives without a supported manifest or recognised server executable are rejected as invalid packages rather than failing with an implementation exception. Regression tests cover plain llama.cpp, plain IK llama.cpp, ambiguous server executables, and unsupported ZIPs.
 
 **Verification status:** source and regression tests are committed; Windows/Ubuntu backend CI and the refreshed Windows installer acceptance must pass before treating this correction as released.
+
+## NEW_1 model compatibility preflight — 29 December 2026
+
+A real Workspace model-load attempt reached the NEW_1 daemon, which rejected the selected GGUF because the native Q4 loader expects Qwen3.5 0.8B dimensions (embedding length 1024) while the selected model declared 2560. The engine's strict C++ profile checks were correct; the Workspace manifest advertised only the broad \`gguf\` file extension and did not declare the narrower model architecture supported by this optional native-Q4 route.
+
+The correction adds an optional \`model_profile\` to Workspace runtime manifests. NEW_1 includes it only when the native-Q4 backend is built. Before downloading the pinned native checkpoint or starting the server, Workspace reads the GGUF v2/v3 metadata with bounded parsing and verifies the architecture, embedding length, decoder trunk block count (including optional NextN/MTP), and feed-forward width. Generic llama.cpp and third-party packages without a model profile retain their existing model-format behavior.
+
+Regression coverage exercises a supported 0.8B GGUF metadata fixture, the reported 4B embedding-width mismatch, an unrelated architecture, malformed metadata, and the optional MTP-block case. The 4B rejection must occur before asset download or process creation.
+
+The acceptance gate is advanced to NEW_1 \`0.1.0-preview.13\`. The existing Windows release test downloads the pinned real Qwen3.5 0.8B GGUF, imports NEW_1 through the actual Workspace HTTP route, loads and streams a response through NEW_1's native-Q4 path, unloads it, switches back to bundled llama.cpp, and verifies fallback recovery. This is a functional integration gate, not a performance benchmark.
+
+**Verification status:** source changes and regression tests are prepared; do not treat preview.13 as install-ready until both backend test suites and the Windows real-model installer acceptance complete successfully. The previous preview.12 package must not be reused because Workspace keeps an installed version directory immutable when the same engine/version is imported again.
+

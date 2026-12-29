@@ -61,7 +61,7 @@ jobs:
               $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 20
               if (
                 $publishedManifest.engine_id -eq "new1" -and
-                $publishedManifest.version -eq "0.1.0-preview.12" -and
+                $publishedManifest.version -eq "0.1.0-preview.13" -and
                 $publishedManifest.protocol -eq "workspace_runtime_v1" -and
                 $publishedManifest.files.'bin/vcomp140.dll' -and
                 $publishedManifest.files.'bin/vcruntime140.dll' -and

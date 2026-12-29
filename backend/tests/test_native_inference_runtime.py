@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import struct
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,36 @@ class ModelStoreFixture:
         self.models_directory = root / "models"
         self.models_directory.mkdir()
         (self.models_directory / "small-test.gguf").write_bytes(b"GGUF" + bytes(128))
+
+    def add_gguf_model(self, name: str, *, architecture="qwen35", embedding_length=1024,
+                       block_count=25, nextn_predict_layers=1, feed_forward_length=3584) -> Path:
+        def gguf_string(value: str) -> bytes:
+            encoded = value.encode("utf-8")
+            return struct.pack("<Q", len(encoded)) + encoded
+
+        entries = [
+            gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string(architecture),
+        ]
+        prefix = architecture + "."
+        for key, value in (
+            ("embedding_length", embedding_length),
+            ("block_count", block_count),
+            ("nextn_predict_layers", nextn_predict_layers),
+            ("feed_forward_length", feed_forward_length),
+        ):
+            entries.append(
+                gguf_string(prefix + key) + struct.pack("<I", 4) + struct.pack("<I", value)
+            )
+        # Include a variable-length string array before tensor data to exercise bounded array skipping.
+        token_values = (gguf_string("one") + gguf_string("two"))
+        entries.append(
+            gguf_string("tokenizer.ggml.tokens")
+            + struct.pack("<IIQ", 9, 8, 2)
+            + token_values
+        )
+        path = self.models_directory / name
+        path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries)) + b"".join(entries))
+        return path
 
     def resolve_model(self, model_id: str) -> Path:
         path = (self.models_directory / model_id).resolve(strict=True)
@@ -70,7 +101,8 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self._write_package()
 
     def _write_package(self, *, engine_id="different-engine", version="2.3.1", protocol="workspace_runtime_v1",
-                       executable_name=None, tamper_after_manifest=False, malicious_path=None, platform_id=None):
+                       executable_name=None, tamper_after_manifest=False, malicious_path=None, platform_id=None,
+                       model_profile=None):
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
         executable_name = executable_name or f"engine-host{self.extension}"
         daemon_name = f"engine-worker{self.extension}"
@@ -112,6 +144,8 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             "assets": [],
             "files": files,
         }
+        if model_profile is not None:
+            manifest["model_profile"] = model_profile
         with zipfile.ZipFile(self.package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("workspace-runtime.json", json.dumps(manifest))
             for relative, payload in payloads.items():
@@ -314,6 +348,89 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(result["model_id"], "small-test.gguf")
         self.assertEqual(result["load_config"]["engine_id"], "different-engine")
         self.manager.stop()
+
+
+    @staticmethod
+    def _qwen35_08b_profile():
+        return {
+            "format": "gguf",
+            "name": "Qwen3.5 0.8B",
+            "architecture": "qwen35",
+            "embedding_length": 1024,
+            "decoder_blocks": 24,
+            "feed_forward_length": 3584,
+            "max_optional_nextn_layers": 1,
+        }
+
+    def _install_qwen35_profile(self):
+        self._write_package(engine_id="new1", model_profile=self._qwen35_08b_profile())
+        self.manager.install_package(self.package)
+        self.manager.select_provider("native_inference")
+
+    def test_qwen35_native_profile_rejects_4b_before_starting_server_or_downloading_assets(self):
+        self.models.add_gguf_model(
+            "qwen35-4b.gguf",
+            embedding_length=2560,
+            block_count=40,
+            nextn_predict_layers=1,
+            feed_forward_length=5120,
+        )
+        self._install_qwen35_profile()
+        self.manager.process_factory = Mock()
+        with (
+            patch.object(self.manager, "_ensure_manifest_assets") as ensure_assets,
+            self.assertRaisesRegex(
+                NativeInferenceRuntimeError,
+                r"expected embedding length 1024, but the selected GGUF declares 2560",
+            ),
+        ):
+            self.manager.start_model("qwen35-4b.gguf")
+        self.manager.process_factory.assert_not_called()
+        ensure_assets.assert_not_called()
+
+    def test_qwen35_native_profile_accepts_08b_with_optional_mtp_block(self):
+        self.models.add_gguf_model(
+            "qwen35-08b.gguf",
+            embedding_length=1024,
+            block_count=25,
+            nextn_predict_layers=1,
+            feed_forward_length=3584,
+        )
+        self._install_qwen35_profile()
+        process = FakeProcess()
+        self.manager.process_factory = Mock(return_value=process)
+        with (
+            patch.object(self.manager, "_free_loopback_port", return_value=41234),
+            patch.object(self.manager, "_probe_health", return_value=True),
+            patch.object(self.manager, "_write_process_record"),
+        ):
+            result = self.manager.start_model("qwen35-08b.gguf", context_length=8192)
+        self.assertEqual(result["model_id"], "qwen35-08b.gguf")
+        self.manager.stop()
+
+    def test_qwen35_native_profile_rejects_unrelated_architecture_before_launch(self):
+        self.models.add_gguf_model(
+            "unrelated.gguf",
+            architecture="llama",
+            embedding_length=4096,
+            block_count=32,
+            nextn_predict_layers=0,
+            feed_forward_length=11008,
+        )
+        self._install_qwen35_profile()
+        self.manager.process_factory = Mock()
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "architecture 'llama'"):
+            self.manager.start_model("unrelated.gguf")
+        self.manager.process_factory.assert_not_called()
+
+    def test_qwen35_native_profile_rejects_truncated_gguf_metadata_cleanly(self):
+        self._install_qwen35_profile()
+        path = self.models.models_directory / "truncated.gguf"
+        path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + b"short")
+        self.manager.process_factory = Mock()
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "GGUF metadata"):
+            self.manager.start_model("truncated.gguf")
+        self.manager.process_factory.assert_not_called()
 
     def test_package_must_be_selected_as_a_zip_file(self):
         folder = self.root / "folder"

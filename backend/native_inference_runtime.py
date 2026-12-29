@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -29,6 +30,9 @@ import psutil
 MAX_NATIVE_CONTEXT_TOKENS = 1_048_576
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_PACKAGE_FILES = 4096
+MAX_GGUF_METADATA_ENTRIES = 100_000
+MAX_GGUF_STRING_BYTES = 16 * 1024 * 1024
+MAX_GGUF_ARRAY_ELEMENTS = 2_000_000
 MAX_ASSET_FILE_BYTES = 1024 * 1024 * 1024
 MAX_ASSET_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
 PACKAGE_FREE_SPACE_RESERVE_BYTES = 256 * 1024 * 1024
@@ -59,6 +63,177 @@ def _package_extraction_budget(free_bytes: int) -> int:
     """Allow packages up to available disk space, retaining a small free-space reserve."""
     reserve = min(PACKAGE_FREE_SPACE_RESERVE_BYTES, max(0, free_bytes // 20))
     return max(0, free_bytes - reserve)
+
+
+
+_GGUF_SCALAR_FORMATS = {
+    0: "<B",   # UINT8
+    1: "<b",   # INT8
+    2: "<H",   # UINT16
+    3: "<h",   # INT16
+    4: "<I",   # UINT32
+    5: "<i",   # INT32
+    6: "<f",   # FLOAT32
+    7: "<?",   # BOOL
+    10: "<Q",  # UINT64
+    11: "<q",  # INT64
+    12: "<d",  # FLOAT64
+}
+
+
+def _gguf_read_exact(source: Any, size: int, file_size: int) -> bytes:
+    if size < 0 or source.tell() + size > file_size:
+        raise NativeInferenceRuntimeError("The GGUF metadata is truncated or has an invalid length.")
+    value = source.read(size)
+    if len(value) != size:
+        raise NativeInferenceRuntimeError("The GGUF metadata ended unexpectedly.")
+    return value
+
+
+def _gguf_read_string(source: Any, file_size: int, *, decode: bool = True) -> str | None:
+    length = struct.unpack("<Q", _gguf_read_exact(source, 8, file_size))[0]
+    if length > MAX_GGUF_STRING_BYTES:
+        raise NativeInferenceRuntimeError("The GGUF metadata contains an oversized string.")
+    value = _gguf_read_exact(source, length, file_size)
+    if not decode:
+        return None
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise NativeInferenceRuntimeError("The GGUF metadata contains a string that is not valid UTF-8.") from error
+
+
+def _gguf_skip_value(source: Any, value_type: int, file_size: int) -> Any:
+    if value_type == 8:  # STRING
+        return _gguf_read_string(source, file_size)
+    scalar_format = _GGUF_SCALAR_FORMATS.get(value_type)
+    if scalar_format is not None:
+        size = struct.calcsize(scalar_format)
+        payload = _gguf_read_exact(source, size, file_size)
+        return struct.unpack(scalar_format, payload)[0]
+
+    if value_type != 9:  # ARRAY
+        raise NativeInferenceRuntimeError(f"The GGUF metadata uses unsupported value type {value_type}.")
+    element_type = struct.unpack("<I", _gguf_read_exact(source, 4, file_size))[0]
+    count = struct.unpack("<Q", _gguf_read_exact(source, 8, file_size))[0]
+    if element_type == 9 or count > MAX_GGUF_ARRAY_ELEMENTS:
+        raise NativeInferenceRuntimeError("The GGUF metadata contains an unsupported or oversized array.")
+    if element_type == 8:  # STRING arrays have individually-sized entries.
+        for _ in range(count):
+            _gguf_read_string(source, file_size, decode=False)
+        return None
+    element_format = _GGUF_SCALAR_FORMATS.get(element_type)
+    if element_format is None:
+        raise NativeInferenceRuntimeError(
+            f"The GGUF metadata array uses unsupported element type {element_type}."
+        )
+    byte_count = count * struct.calcsize(element_format)
+    if source.tell() + byte_count > file_size:
+        raise NativeInferenceRuntimeError("The GGUF metadata array extends beyond the model file.")
+    source.seek(byte_count, os.SEEK_CUR)
+    return None
+
+
+def _read_gguf_metadata(path: Path, wanted_keys: set[str]) -> dict[str, Any]:
+    """Read bounded GGUF v2/v3 metadata without loading tensor payloads."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 24:
+            raise NativeInferenceRuntimeError("The selected GGUF file is too small to contain a valid header.")
+        with path.open("rb") as source:
+            if _gguf_read_exact(source, 4, file_size) != b"GGUF":
+                raise NativeInferenceRuntimeError("The selected model does not have a GGUF signature.")
+            version, tensor_count, metadata_count = struct.unpack(
+                "<IQQ", _gguf_read_exact(source, 20, file_size)
+            )
+            if version not in {2, 3}:
+                raise NativeInferenceRuntimeError(
+                    f"The selected GGUF uses unsupported format version {version}; expected version 2 or 3."
+                )
+            if tensor_count > 10_000_000 or metadata_count > MAX_GGUF_METADATA_ENTRIES:
+                raise NativeInferenceRuntimeError("The GGUF header declares unreasonable tensor or metadata counts.")
+
+            values: dict[str, Any] = {}
+            for _ in range(metadata_count):
+                key = _gguf_read_string(source, file_size)
+                if not isinstance(key, str) or not key:
+                    raise NativeInferenceRuntimeError("The GGUF metadata contains an empty key.")
+                value_type = struct.unpack("<I", _gguf_read_exact(source, 4, file_size))[0]
+                value = _gguf_skip_value(source, value_type, file_size)
+                if key in wanted_keys:
+                    if key in values:
+                        raise NativeInferenceRuntimeError(f"The GGUF metadata contains duplicate key '{key}'.")
+                    values[key] = value
+            return values
+    except NativeInferenceRuntimeError:
+        raise
+    except (OSError, struct.error) as error:
+        raise NativeInferenceRuntimeError(f"Could not inspect the selected GGUF model metadata: {error}") from error
+
+
+def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> None:
+    architecture = profile["architecture"]
+    prefix = architecture + "."
+    wanted = {
+        "general.architecture",
+        prefix + "embedding_length",
+        prefix + "block_count",
+        prefix + "nextn_predict_layers",
+        prefix + "feed_forward_length",
+    }
+    metadata = _read_gguf_metadata(model_path, wanted)
+    actual_architecture = metadata.get("general.architecture")
+    if actual_architecture != architecture:
+        raise NativeInferenceRuntimeError(
+            f"This custom engine supports {profile['name']} GGUF models with architecture "
+            f"'{architecture}' only; the selected model declares "
+            f"'{actual_architecture if actual_architecture is not None else 'no architecture'}'. "
+            "Use a compatible model or switch to the bundled llama.cpp runtime."
+        )
+
+    required = (prefix + "embedding_length", prefix + "block_count", prefix + "feed_forward_length")
+    missing = [key for key in required if key not in metadata]
+    if missing:
+        raise NativeInferenceRuntimeError(
+            "The selected GGUF is missing required model metadata: " + ", ".join(missing) + "."
+        )
+    for key in required:
+        value = metadata[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise NativeInferenceRuntimeError(f"The selected GGUF has an invalid integer metadata value for '{key}'.")
+
+    expected_embedding = profile["embedding_length"]
+    actual_embedding = metadata[prefix + "embedding_length"]
+    if actual_embedding != expected_embedding:
+        raise NativeInferenceRuntimeError(
+            f"This custom engine supports {profile['name']} only: expected embedding length "
+            f"{expected_embedding}, but the selected GGUF declares {actual_embedding}. "
+            "Use the bundled llama.cpp runtime for this model."
+        )
+
+    optional_layers = metadata.get(prefix + "nextn_predict_layers", 0)
+    if isinstance(optional_layers, bool) or not isinstance(optional_layers, int):
+        optional_layers = -1
+    total_blocks = metadata[prefix + "block_count"]
+    trunk_blocks = total_blocks - optional_layers
+    if (
+        optional_layers < 0
+        or optional_layers > profile["max_optional_nextn_layers"]
+        or trunk_blocks != profile["decoder_blocks"]
+    ):
+        raise NativeInferenceRuntimeError(
+            f"This custom engine supports {profile['name']} with {profile['decoder_blocks']} decoder blocks "
+            f"and at most {profile['max_optional_nextn_layers']} optional NextN/MTP layer(s); "
+            f"the selected GGUF declares {total_blocks} total block(s) and {optional_layers} optional layer(s)."
+        )
+
+    expected_ffn = profile["feed_forward_length"]
+    actual_ffn = metadata[prefix + "feed_forward_length"]
+    if actual_ffn != expected_ffn:
+        raise NativeInferenceRuntimeError(
+            f"This custom engine supports {profile['name']} only: expected feed-forward length "
+            f"{expected_ffn}, but the selected GGUF declares {actual_ffn}."
+        )
 
 
 def _validate_package_extraction_size(total_uncompressed_bytes: int, free_bytes: int) -> int:
@@ -246,6 +421,36 @@ class NativeInferenceRuntimeManager:
             or any(not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9._+-]{1,32}", value) for value in model_formats)
         ):
             return None
+
+        model_profile = document.get("model_profile")
+        if model_profile is not None:
+            if not isinstance(model_profile, dict):
+                return None
+            profile_name = model_profile.get("name")
+            profile_architecture = model_profile.get("architecture")
+            profile_format = model_profile.get("format")
+            integer_profile_fields = (
+                "embedding_length", "decoder_blocks", "feed_forward_length", "max_optional_nextn_layers"
+            )
+            if (
+                not isinstance(profile_name, str)
+                or not profile_name.strip()
+                or len(profile_name) > 120
+                or profile_format not in model_formats
+                or not isinstance(profile_architecture, str)
+                or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", profile_architecture)
+                or any(
+                    isinstance(model_profile.get(field), bool)
+                    or not isinstance(model_profile.get(field), int)
+                    or model_profile[field] <= 0
+                    for field in integer_profile_fields[:3]
+                )
+                or isinstance(model_profile.get("max_optional_nextn_layers"), bool)
+                or not isinstance(model_profile.get("max_optional_nextn_layers"), int)
+                or not 0 <= model_profile["max_optional_nextn_layers"] <= 16
+            ):
+                return None
+
         capabilities = document.get("capabilities", {})
         if not isinstance(capabilities, dict):
             return None
@@ -319,6 +524,8 @@ class NativeInferenceRuntimeManager:
         document["executable"] = executable_name
         document["arguments"] = raw_arguments
         document["capabilities"] = capabilities
+        if model_profile is not None:
+            document["model_profile"] = model_profile
         return document
 
 
@@ -923,6 +1130,9 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError(
                     f"This engine accepts {', '.join(sorted(formats))} model files; the selected file is {model_path.suffix}."
                 )
+            model_profile = manifest.get("model_profile")
+            if model_profile is not None:
+                _validate_gguf_model_profile(model_path, model_profile)
             if self._is_process_running():
                 if self._model_id == model_id:
                     return {
