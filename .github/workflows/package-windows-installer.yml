@@ -63,7 +63,8 @@ jobs:
                 $publishedManifest.engine_id -eq "new1" -and
                 $publishedManifest.version -eq "0.1.0-preview.12" -and
                 $publishedManifest.protocol -eq "workspace_runtime_v1" -and
-                $publishedManifest.files.'bin/vcomp140.dll'
+                $publishedManifest.files.'bin/vcomp140.dll' -and
+                $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -eq 1077
               ) {
                 $ready = $true
                 break
