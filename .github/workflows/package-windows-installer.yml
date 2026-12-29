@@ -177,13 +177,21 @@ jobs:
           if (-not $llamaServer) {
             throw "The installed package is missing its bundled llama.cpp server. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
           }
-          if ($llamaServer.Length -lt 65536) {
-            throw "The bundled llama.cpp server is unexpectedly small ($($llamaServer.Length) bytes): $($llamaServer.FullName)"
+          # Some Windows release executables are small launchers linked to companion DLLs.
+          # Validate actual execution instead of assuming a minimum file size.
+          $llamaVersionOutput = @(& $llamaServer.FullName --version 2>&1)
+          $llamaVersionExitCode = $LASTEXITCODE
+          if ($llamaVersionExitCode -ne 0) {
+            $llamaVersionText = ($llamaVersionOutput | Out-String).Trim()
+            $nearbyDlls = @(Get-ChildItem -LiteralPath (Split-Path -Parent $llamaServer.FullName) -Filter "*.dll" -File |
+              ForEach-Object { "$($_.Name) ($($_.Length) bytes)" })
+            throw "The installed llama-server.exe could not execute --version (exit $llamaVersionExitCode). Output: $llamaVersionText. Companion DLLs: $($nearbyDlls -join '; ')"
           }
-          $llamaHeader = [System.IO.File]::ReadAllBytes($llamaServer.FullName)
-          if ($llamaHeader.Length -lt 2 -or $llamaHeader[0] -ne 0x4D -or $llamaHeader[1] -ne 0x5A) {
-            throw "The bundled llama.cpp server does not have a valid Windows executable header: $($llamaServer.FullName)"
+          $llamaVersionText = ($llamaVersionOutput | Out-String).Trim()
+          if ([string]::IsNullOrWhiteSpace($llamaVersionText)) {
+            throw "The installed llama-server.exe returned no version output."
           }
+          Write-Host "Installed llama.cpp server executable passed --version: $llamaVersionText"
 
           $savedLocalAppData = $env:LOCALAPPDATA
           $savedLlamaDirectory = $env:WORKSPACE_BUNDLED_LLAMA_DIR
