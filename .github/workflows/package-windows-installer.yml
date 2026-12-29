@@ -274,6 +274,115 @@ jobs:
             throw "The Workspace runtime managers could not import the NEW_1 main source ZIP and complete the matched llama.cpp / NEW_1 comparison."
           }
 
+      - name: Launch installed desktop and test real models through its live sidecar
+        shell: pwsh
+        run: |
+          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
+          $modelUri = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          $fallbackModelUri = "https://huggingface.co/Canfield/Qwen3.5-4B-Q4_K_M-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+          $expectedModelHash = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          $expectedFallbackHash = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
+
+          if (-not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            Invoke-WebRequest -Uri $modelUri -OutFile $model
+          }
+          if (-not (Test-Path -LiteralPath $fallbackModel -PathType Leaf)) {
+            Invoke-WebRequest -Uri $fallbackModelUri -OutFile $fallbackModel
+          }
+          if ((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedModelHash) {
+            throw "The Qwen3.5 0.8B model failed its pinned SHA-256 check."
+          }
+          if ((Get-FileHash -LiteralPath $fallbackModel -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedFallbackHash) {
+            throw "The Qwen3.5 4B fallback model failed its pinned SHA-256 check."
+          }
+
+          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
+          $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "local-ai-workspace.exe" -File -Recurse |
+            Select-Object -First 1
+          if (-not $appExecutable) {
+            throw "The installed desktop executable could not be found for live model acceptance."
+          }
+
+          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-live-desktop-data"
+          New-Item -ItemType Directory -Force -Path $testLocalAppData | Out-Null
+          $savedLocalAppData = $env:LOCALAPPDATA
+          $appProcess = $null
+          try {
+            $env:LOCALAPPDATA = $testLocalAppData
+            $appProcess = Start-Process -FilePath $appExecutable.FullName -WorkingDirectory $installRoot -PassThru
+            $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
+            $backendReady = $false
+
+            for ($attempt = 0; $attempt -lt 90; $attempt++) {
+              if ($appProcess.HasExited) {
+                $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
+                throw "The installed desktop exited before its backend became healthy (exit $($appProcess.ExitCode)). $details"
+              }
+              if (Test-Path -LiteralPath $desktopLog) {
+                $log = Get-Content -Raw -LiteralPath $desktopLog
+                if ($log -match "Backend health check passed\.") {
+                  $backendReady = $true
+                  break
+                }
+                if ($log -match "Backend startup failed:") {
+                  throw "The installed desktop host reported a backend startup failure: $log"
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+
+            if (-not $backendReady) {
+              $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
+              throw "The installed desktop did not launch and health-check its packaged backend sidecar. $details"
+            }
+            if ($appProcess.HasExited) {
+              throw "The installed desktop exited after backend startup."
+            }
+
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 5
+            if ($health.status -ne "ok" -or $health.application -ne "Local AI Workspace API") {
+              throw "The backend launched by the installed desktop returned an invalid health response."
+            }
+            Write-Host "PASS: installed Tauri desktop launched its own packaged backend sidecar and completed the desktop-host health handshake."
+
+            & python .\backend\validate_desktop_runtime.py --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
+            if ($LASTEXITCODE -ne 0) {
+              throw "Real model import, load, chat, or unload failed through the live backend launched by the installed desktop."
+            }
+
+            if ($appProcess.HasExited) {
+              throw "The installed desktop host exited during live model acceptance."
+            }
+            $finalLog = Get-Content -Raw -LiteralPath $desktopLog
+            if ($finalLog -match "Backend startup failed:") {
+              throw "The installed desktop host logged a backend startup failure: $finalLog"
+            }
+          }
+          finally {
+            if ($appProcess -and -not $appProcess.HasExited) {
+              Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue
+              $appProcess.WaitForExit(15000) | Out-Null
+            }
+            $env:LOCALAPPDATA = $savedLocalAppData
+          }
+
+          $portStillOpen = $false
+          try {
+            $connection = [System.Net.Sockets.TcpClient]::new()
+            $connection.Connect("127.0.0.1", 8000)
+            $portStillOpen = $true
+            $connection.Dispose()
+          }
+          catch {
+            $portStillOpen = $false
+          }
+          if ($portStillOpen) {
+            throw "The packaged desktop backend remained active after its desktop host exited."
+          }
+          Write-Host "PASS: packaged desktop and sidecar shut down after live model acceptance."
+
       - name: Upload Workspace installer artifact
         uses: actions/upload-artifact@v4
         with:
