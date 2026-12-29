@@ -98,7 +98,7 @@ jobs:
 
           $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
           $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
-          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 24
+          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 96
           if ($LASTEXITCODE -ne 0) {
             throw "The installed Workspace runtime managers could not complete the matched llama.cpp / NEW_1 comparison acceptance."
           }

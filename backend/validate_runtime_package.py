@@ -37,6 +37,9 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
     started = time.perf_counter()
     first_token_seconds: float | None = None
     text_parts: list[str] = []
+    reasoning_characters = 0
+    event_counts: dict[str, int] = {}
+    finished_message = ""
     usage: dict[str, Any] = {}
 
     async for event in adapter.stream_chat(payload):
@@ -44,6 +47,8 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
             raise RuntimeError(f"Inference stream failed with HTTP {event.status_code}: {event.message}")
         if not isinstance(event, RuntimeEvent):
             continue
+
+        event_counts[event.kind] = event_counts.get(event.kind, 0) + 1
         if event.kind == "error":
             raise RuntimeError(str(event.data.get("message") or "The inference provider reported an error."))
         if event.kind in {"text_delta", "reasoning_delta"}:
@@ -53,21 +58,36 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
                     first_token_seconds = time.perf_counter() - started
                 if event.kind == "text_delta":
                     text_parts.append(fragment)
+                else:
+                    reasoning_characters += len(fragment)
         if event.kind == "usage":
             usage.update(event.data)
-        elif event.kind == "finished" and isinstance(event.data.get("usage"), dict):
-            usage.update(event.data["usage"])
+        elif event.kind == "finished":
+            message = event.data.get("message")
+            if isinstance(message, str) and message.strip():
+                finished_message = message.strip()
+            if isinstance(event.data.get("usage"), dict):
+                usage.update(event.data["usage"])
 
     elapsed = time.perf_counter() - started
-    output = "".join(text_parts).strip()
+    # Some Workspace Runtime providers send their accumulated final message only
+    # in the terminal event; streamed deltas remain preferred for TTFT.
+    output = "".join(text_parts).strip() or finished_message
     if not output:
-        raise RuntimeError("The provider completed without streaming visible response text.")
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
+        raise RuntimeError(
+            "The provider finished without a final text response. "
+            f"Received events={event_counts}; reasoning_characters={reasoning_characters}; "
+            f"usage={usage}."
+        )
+    prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    completion_tokens = usage.get(
+        "completion_tokens",
+        usage.get("output_tokens", usage.get("total_output_tokens")),
+    )
     if not isinstance(prompt_tokens, int) or prompt_tokens < 1:
-        raise RuntimeError(f"The provider did not report valid prompt-token usage: {usage}")
+        raise RuntimeError(f"The provider did not report valid prompt-token usage: {usage}; events={event_counts}")
     if not isinstance(completion_tokens, int) or completion_tokens < 1:
-        raise RuntimeError(f"The provider did not report valid completion-token usage: {usage}")
+        raise RuntimeError(f"The provider did not report valid completion-token usage: {usage}; events={event_counts}")
 
     timings = usage.get("timings") if isinstance(usage.get("timings"), dict) else {}
     return {
@@ -112,7 +132,7 @@ def main() -> int:
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--bundled-runtime-dir", required=True, type=Path)
     parser.add_argument("--context-length", type=int, default=8192)
-    parser.add_argument("--max-output-tokens", type=int, default=24)
+    parser.add_argument("--max-output-tokens", type=int, default=96)
     parser.add_argument("--expected-model-sha256", default=EXPECTED_MODEL_SHA256)
     args = parser.parse_args()
 
@@ -140,7 +160,7 @@ def main() -> int:
     physical_threads = psutil.cpu_count(logical=False)
     threads = max(1, int(physical_threads or 4))
     model_id = model_path.name
-    prompt = "Reply with exactly the single word READY."
+    prompt = "Reply with exactly the single word READY. Do not include analysis or explanation."
     request = {
         "model": model_id,
         "messages": [{"role": "user", "content": prompt}],
@@ -174,6 +194,7 @@ def main() -> int:
                 model_id,
                 context_length=args.context_length,
                 threads=threads,
+                reasoning_budget=0,
                 concurrent_predictions=1,
                 batch_size=512,
                 ubatch_size=128,
@@ -250,6 +271,7 @@ def main() -> int:
                 model_id,
                 context_length=args.context_length,
                 threads=threads,
+                reasoning_budget=0,
                 concurrent_predictions=1,
                 batch_size=512,
                 ubatch_size=128,
