@@ -87,3 +87,12 @@ The current app's pinned llama.cpp baseline is the bundled upstream b13382 CPU r
 
 
 The first production-manager acceptance run (commit `b695fa6`) built and packaged Workspace successfully but failed during streaming because the validator received no final-text event. The installer upload/release was correctly blocked. The validator fix is committed on `main` as `e722a78`: it disables llama.cpp reasoning for the smoke-test baseline, raises the output limit from 24 to 96, accepts terminal-message output where supplied, and includes event/usage details in future failure messages. The corrected Windows acceptance run is pending; the comparison is not yet cleared for laptop testing.
+
+
+## Local Windows source-build stability — 29 December 2026
+
+A local Windows 10 source build reached the Tauri package build script, successfully ran the Windows resource compiler, then that generated Rust build helper exited with `0xC0000005` (`STATUS_ACCESS_VIOLATION`). This is a process crash, not a Rust compiler diagnostic; the short excerpt alone does not identify the exact faulty instruction.
+
+The release launcher defined a `-Jobs` limit but did not pass it through to Cargo for the Tauri app build. Cargo therefore selected its own logical-CPU parallelism, which can differ substantially between a hosted Windows runner and a laptop. The launcher now caps Tauri/Cargo compilation at two jobs by default. When the transcript contains the specific access-violation code, it automatically cleans release artifacts and retries once with a single Cargo job. Other build errors still fail immediately and are not masked.
+
+Windows CI validates the script PowerShell syntax and guards the new job-limit/retry behavior. The hosted Windows installer workflow still performs a fresh full build and the production-manager inference acceptance. A hosted build cannot reproduce every local Windows 10 environment; if the access violation persists after the serial retry, inspect the full `build-windows-release.log` and Windows Application Error event for the faulting module/offset before changing dependency versions.

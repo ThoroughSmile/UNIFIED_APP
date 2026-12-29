@@ -362,7 +362,48 @@ Invoke-Checked "npm" @("install", "--no-audit", "--no-fund") $FrontendDirectory
 
 Write-Host ""
 Write-Host "Step 4/4: Build the updated AI Workspace Windows installer." -ForegroundColor Yellow
-Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
+
+# Bound Cargo parallelism on local Windows builds; use a clean serial retry only
+# when a generated Rust build helper exits with STATUS_ACCESS_VIOLATION.
+$OriginalCargoBuildJobs = $env:CARGO_BUILD_JOBS
+$CargoBuildJobs = [Math]::Max(1, [Math]::Min(2, $Jobs))
+$env:CARGO_BUILD_JOBS = $CargoBuildJobs.ToString()
+Write-Host "Cargo build parallelism: $CargoBuildJobs job(s)." -ForegroundColor Cyan
+
+try {
+    try {
+        Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
+    }
+    catch {
+        $initialBuildError = $_
+        $accessViolation = $false
+        if (Test-Path -LiteralPath $BuildLogPath -PathType Leaf) {
+            $accessViolation = [bool](Select-String -LiteralPath $BuildLogPath -Pattern '(?i)(0xC0000005|STATUS_ACCESS_VIOLATION)' -Quiet)
+        }
+        if (-not $accessViolation) {
+            throw $initialBuildError
+        }
+
+        Write-Warning "A Cargo/Tauri build helper exited with STATUS_ACCESS_VIOLATION. Cleaning release artifacts and retrying once with one Cargo job."
+        Invoke-Checked "cargo" @(
+            "clean",
+            "--release",
+            "--manifest-path", (Join-Path $FrontendDirectory "src-tauri\Cargo.toml")
+        ) $FrontendDirectory
+
+        $env:CARGO_BUILD_JOBS = "1"
+        Write-Host "Retrying the Tauri release build with Cargo build parallelism: 1 job." -ForegroundColor Yellow
+        Invoke-Checked "npm" @("run", "desktop:build") $FrontendDirectory
+    }
+}
+finally {
+    if ($null -eq $OriginalCargoBuildJobs) {
+        Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_BUILD_JOBS = $OriginalCargoBuildJobs
+    }
+}
 
 $NsisDirectory = Join-Path $AppRoot "frontend\src-tauri\target\release\bundle\nsis"
 $Installer = Get-ChildItem -LiteralPath $NsisDirectory -Filter "*.exe" -File -ErrorAction SilentlyContinue |

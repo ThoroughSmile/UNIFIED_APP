@@ -74,3 +74,9 @@ jobs:
           if ($appSource -notmatch 'Custom inference engine' -or $appSource -notmatch 'extensions: \["zip"\]') {
             throw "The UI must provide a custom inference ZIP file picker."
           }
+          if ($script -notmatch '\$env:CARGO_BUILD_JOBS = \$CargoBuildJobs\.ToString\(\)') {
+            throw "The local Windows release build must cap Cargo parallelism."
+          }
+          if ($script -notmatch 'STATUS_ACCESS_VIOLATION' -or $script -notmatch 'Cargo build parallelism: 1 job') {
+            throw "The local Windows release build must include the clean serial retry for Rust build-helper access violations."
+          }
