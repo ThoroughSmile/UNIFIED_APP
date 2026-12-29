@@ -64,6 +64,8 @@ jobs:
                 $publishedManifest.version -eq "0.1.0-preview.12" -and
                 $publishedManifest.protocol -eq "workspace_runtime_v1" -and
                 $publishedManifest.files.'bin/vcomp140.dll' -and
+                $publishedManifest.files.'bin/vcruntime140.dll' -and
+                $publishedManifest.files.'bin/msvcp140.dll' -and
                 $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -eq 1077
               ) {
                 $ready = $true
