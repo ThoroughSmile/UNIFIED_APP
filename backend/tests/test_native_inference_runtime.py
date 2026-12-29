@@ -143,6 +143,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             for name, payload in members:
                 archive.writestr("NEW_1-main/" + name, payload)
             archive.writestr("NEW_1-main/README.md", b"Repository source snapshot")
+            archive.writestr("NEW_1-main/.gitmodules", b"[submodule]")
             archive.writestr("NEW_1-main/src/placeholder.cpp", b"source file")
 
         self.manager.install_package(github_archive)

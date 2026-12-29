@@ -488,13 +488,27 @@ class NativeInferenceRuntimeManager:
                 and all(len(PurePosixPath(relative).parts) > 1 for _item, relative in file_entries)
             ):
                 root_prefix = next(iter(file_roots))
-                normalized_entries = [
-                    (item, relative[len(root_prefix) + 1:] if relative.startswith(root_prefix + "/") else relative)
-                    for item, relative in normalized_entries
-                    if not (item.is_dir() and relative == root_prefix)
-                ]
-                if any(not relative for _item, relative in normalized_entries):
-                    raise NativeInferenceRuntimeError("The source archive has an invalid top-level directory layout.")
+                root_suffix = root_prefix.rsplit("-", 1)[-1].casefold()
+                github_ref_root = (
+                    root_suffix in {"main", "master"}
+                    or re.fullmatch(r"[0-9a-f]{7,40}", root_suffix) is not None
+                )
+                source_markers = {
+                    relative[len(root_prefix) + 1:]
+                    for _item, relative in file_entries
+                    if relative.startswith(root_prefix + "/")
+                }
+                has_repository_marker = bool(
+                    source_markers.intersection({".gitmodules", ".gitattributes", "README.md", "CMakeLists.txt"})
+                )
+                if github_ref_root and has_repository_marker:
+                    normalized_entries = [
+                        (item, relative[len(root_prefix) + 1:] if relative.startswith(root_prefix + "/") else relative)
+                        for item, relative in normalized_entries
+                        if not (item.is_dir() and relative == root_prefix)
+                    ]
+                    if any(not relative for _item, relative in normalized_entries):
+                        raise NativeInferenceRuntimeError("The source archive has an invalid top-level directory layout.")
 
             normalized_files: dict[str, zipfile.ZipInfo] = {}
             for item, relative in normalized_entries:
