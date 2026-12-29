@@ -129,3 +129,5 @@ The acceptance gate is advanced to NEW_1 \`0.1.0-preview.13\`. The existing Wind
 
 **Verification status:** source changes and regression tests are prepared; do not treat preview.13 as install-ready until both backend test suites and the Windows real-model installer acceptance complete successfully. The previous preview.12 package must not be reused because Workspace keeps an installed version directory immutable when the same engine/version is imported again.
 
+The model-selection flow now calls the side-effect-free `POST /api/models/validate` route before unloading a previously loaded model. The route uses the selected provider's real model-store resolution and compatibility rules; for NEW_1 it checks the declared GGUF profile without downloading the native checkpoint or starting a process. Thus an incompatible target is rejected before Workspace gives up the working model. The Windows real-model acceptance invokes this HTTP route with the pinned 0.8B GGUF before it starts generation. Both full backend CI matrices passed after correcting a test's expected diagnostic phrase; the end-to-end Windows release acceptance is still the remaining gate.
+

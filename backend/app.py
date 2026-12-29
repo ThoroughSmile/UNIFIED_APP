@@ -1149,6 +1149,51 @@ async def cancel_model_load() -> dict:
     return {"success": True, **llama_runtime_manager.cancel_startup()}
 
 
+@app.post("/api/models/validate")
+async def validate_model(request: ModelLoadRequest) -> dict:
+    """Preflight a model selection before the UI unloads its currently active model."""
+    selected_provider = native_inference_runtime_manager.selected_provider
+    runtime = (
+        native_inference_runtime_manager.status()
+        if selected_provider == "native_inference"
+        else llama_runtime_manager.status()
+    )
+    if not runtime.get("installed"):
+        detail = (
+            "Choose a custom inference engine package file in Settings > Advanced before loading a model."
+            if selected_provider == "native_inference"
+            else "Install llama.cpp before loading a model."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+
+    try:
+        if selected_provider == "native_inference":
+            result = await asyncio.to_thread(
+                native_inference_runtime_manager.validate_model,
+                request.model,
+                context_length=request.context_length or 4096,
+            )
+        else:
+            context_length = request.context_length or 8192
+            if not 256 <= context_length <= 1_048_576:
+                raise LlamaRuntimeError("Context length must be between 256 and 1,048,576 tokens.")
+            if request.ubatch_size > request.batch_size:
+                raise LlamaRuntimeError("Micro-batch size must be between 32 and the batch size.")
+            if llama_runtime_manager.binary_path is None:
+                raise LlamaRuntimeError("The llama.cpp runtime is not installed. Set it up before loading a model.")
+            await asyncio.to_thread(llama_runtime_manager.resolve_model, request.model)
+            result = {
+                "model_id": request.model,
+                "compatible": True,
+                "engine_id": "llama.cpp",
+                "engine_name": "llama.cpp",
+                "model_profile": None,
+            }
+    except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"success": True, "validation": result}
+
+
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
     selected_provider = native_inference_runtime_manager.selected_provider

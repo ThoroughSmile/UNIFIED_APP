@@ -1311,6 +1311,28 @@ export default function App() {
   }
 
   async function loadModelWithSwap(modelId, settings) {
+    const loadRequest = {
+      model: modelId,
+      context_length: settings.contextLength
+        ? Math.min(Number(settings.contextLength), connection.runtime?.max_context_length || Number(settings.contextLength))
+        : undefined,
+      reasoning_budget: connection.runtime_provider === "native_inference"
+        ? -1
+        : Number(settings.reasoningBudget ?? -1),
+      ...(connection.runtime_provider !== "native_inference" ? {
+        concurrent_predictions: Number(settings.concurrentPredictions || 1),
+        batch_size: Number(settings.batchSize || 512),
+        ubatch_size: Number(settings.ubatchSize || 128),
+      } : {}),
+    };
+
+    // Do not unload the working model until the selected model has passed the
+    // active provider's side-effect-free compatibility checks.
+    await apiJson("/api/models/validate", {
+      method: "POST",
+      body: JSON.stringify(loadRequest),
+    });
+
     const activeModel = loadedModels.find((item) => item.id !== modelId);
     if (activeModel) {
       const activeInstanceId = activeModel.loaded_instances?.[0]?.id;
@@ -1322,26 +1344,12 @@ export default function App() {
         body: JSON.stringify({ instance_id: activeInstanceId }),
       });
     }
-    const request = apiJson("/api/models/load", {
-      method: "POST",
-      body: JSON.stringify({
-        model: modelId,
-        context_length: settings.contextLength
-          ? Math.min(Number(settings.contextLength), connection.runtime?.max_context_length || Number(settings.contextLength))
-          : undefined,
-        reasoning_budget: connection.runtime_provider === "native_inference"
-          ? -1
-          : Number(settings.reasoningBudget ?? -1),
-        ...(connection.runtime_provider !== "native_inference" ? {
-          concurrent_predictions: Number(settings.concurrentPredictions || 1),
-          batch_size: Number(settings.batchSize || 512),
-          ubatch_size: Number(settings.ubatchSize || 128),
-        } : {}),
-      }),
-    });
     setModelLoading(true);
     try {
-      return await request;
+      return await apiJson("/api/models/load", {
+        method: "POST",
+        body: JSON.stringify(loadRequest),
+      });
     } finally {
       setModelLoading(false);
     }

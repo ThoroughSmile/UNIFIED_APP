@@ -1110,6 +1110,36 @@ class NativeInferenceRuntimeManager:
             return "No custom inference runtime log is available."
         return "\n".join(lines[-maximum_lines:])[-8_000:] or "The custom inference server did not write diagnostic output."
 
+    def validate_model(self, model_id: str, *, context_length: int = 4096) -> dict[str, Any]:
+        """Check whether the selected package can load a model without downloading assets or launching a process."""
+        with self._lock:
+            manifest = self._manifest()
+            if manifest is None:
+                raise NativeInferenceRuntimeError("Choose a valid custom inference package before loading a model.")
+            if context_length < 256 or context_length > int(manifest["max_context"]):
+                raise NativeInferenceRuntimeError(
+                    f"This engine supports context lengths from 256 to {int(manifest['max_context']):,} tokens."
+                )
+            try:
+                model_path = self.model_store.resolve_model(model_id)
+            except Exception as error:
+                raise NativeInferenceRuntimeError(str(error)) from error
+            formats = {item.casefold().lstrip(".") for item in manifest["model_formats"]}
+            if model_path.suffix.casefold().lstrip(".") not in formats:
+                raise NativeInferenceRuntimeError(
+                    f"This engine accepts {', '.join(sorted(formats))} model files; the selected file is {model_path.suffix}."
+                )
+            model_profile = manifest.get("model_profile")
+            if model_profile is not None:
+                _validate_gguf_model_profile(model_path, model_profile)
+            return {
+                "model_id": model_id,
+                "compatible": True,
+                "engine_id": manifest["engine_id"],
+                "engine_name": manifest["name"],
+                "model_profile": model_profile.get("name") if model_profile else None,
+            }
+
     def start_model(self, model_id: str, *, context_length: int = 4096, reasoning_budget: int = -1,
                     concurrent_predictions: int = 1, batch_size: int = 512, ubatch_size: int = 128) -> dict[str, Any]:
         with self._lock:

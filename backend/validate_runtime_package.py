@@ -114,6 +114,8 @@ def install_and_select_through_workspace_api(
     native: NativeInferenceRuntimeManager,
     llama: LlamaCppRuntimeManager,
     archive: Path,
+    model_id: str,
+    context_length: int,
 ) -> dict[str, Any]:
     """Exercise the real FastAPI route and desktop CORS origin used by Tauri."""
     previous_native = workspace_api.native_inference_runtime_manager
@@ -177,6 +179,29 @@ def install_and_select_through_workspace_api(
             )
         if native.selected_provider != "native_inference":
             raise RuntimeError("The Workspace HTTP API did not persist the NEW_1 provider selection.")
+
+        validation = client.post(
+            "/api/models/validate",
+            headers={"Origin": origin},
+            json={"model": model_id, "context_length": context_length},
+        )
+        if validation.status_code != 200:
+            raise RuntimeError(
+                "Workspace's model compatibility preflight failed for the pinned real 0.8B model: "
+                f"HTTP {validation.status_code}; body={validation.text[:2000]!r}"
+            )
+        validation_body = validation.json()
+        validation_result = validation_body.get("validation") if isinstance(validation_body, dict) else None
+        if (
+            not isinstance(validation_result, dict)
+            or validation_result.get("compatible") is not True
+            or validation_result.get("model_profile") != "Qwen3.5 0.8B"
+        ):
+            raise RuntimeError(
+                "Workspace returned an invalid model compatibility preflight result: "
+                f"{validation_body!r}"
+            )
+        print("PASS: Workspace HTTP model preflight accepted the pinned real Qwen3.5 0.8B GGUF.")
         return installed
     finally:
         client.close()
@@ -294,7 +319,9 @@ def main() -> int:
             if llama.status().get("running"):
                 raise RuntimeError("Bundled llama.cpp did not unload cleanly.")
 
-            installed = install_and_select_through_workspace_api(native, llama, archive)
+            installed = install_and_select_through_workspace_api(
+                native, llama, archive, model_id, args.context_length
+            )
             print(
                 "PASS: the real Workspace HTTP import route accepted the published NEW_1 ZIP "
                 "from the Tauri desktop origin, passed CORS preflight, and selected the provider."

@@ -384,6 +384,14 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
                 r"expected embedding length 1024, but the selected GGUF declares 2560",
             ),
         ):
+            self.manager.validate_model("qwen35-4b.gguf")
+        self.manager.process_factory.assert_not_called()
+        ensure_assets.assert_not_called()
+
+        with self.assertRaisesRegex(
+            NativeInferenceRuntimeError,
+            r"expected embedding length 1024, but the selected GGUF declares 2560",
+        ):
             self.manager.start_model("qwen35-4b.gguf")
         self.manager.process_factory.assert_not_called()
         ensure_assets.assert_not_called()
@@ -397,6 +405,9 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             feed_forward_length=3584,
         )
         self._install_qwen35_profile()
+        validation = self.manager.validate_model("qwen35-08b.gguf", context_length=8192)
+        self.assertTrue(validation["compatible"])
+        self.assertEqual(validation["model_profile"], "Qwen3.5 0.8B")
         process = FakeProcess()
         self.manager.process_factory = Mock(return_value=process)
         with (
