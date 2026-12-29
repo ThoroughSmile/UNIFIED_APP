@@ -50,17 +50,17 @@ jobs:
         run: |
           python -m pip install -r .\backend\requirements.txt
 
-      - name: Download and verify the published NEW_1 runtime ZIP
+      - name: Download and verify the NEW_1 main source ZIP
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
-          $uri = "https://github.com/ThoroughSmile/NEW_1/releases/download/new1-workspace-runtime-v0.1.0-preview.11/inference-runtime-windows-x64-0.1.0-preview.11.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
+          $uri = "https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip"
           Invoke-WebRequest -Uri $uri -OutFile $archive
-          $expectedHash = "38a27db6249ff8763315276ba981616bc3780416e02942a075b62e635c36a3fe"
-          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualHash -ne $expectedHash) {
-            throw "The published NEW_1 ZIP failed its pinned SHA-256 check."
-          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $manifestEntry = $zip.Entries | Where-Object { $_.FullName -match '^NEW_1-[^/]+/workspace-runtime\.json
 
       - name: Build, test and package Workspace
         shell: pwsh
@@ -96,7 +96,7 @@ jobs:
             throw "The Qwen3.5 Q4_K_M comparison model failed its pinned SHA-256 check."
           }
 
-          $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
           $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
           & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 96
           if ($LASTEXITCODE -ne 0) {
@@ -131,8 +131,104 @@ jobs:
             - The custom engine path uses the engine-neutral workspace_runtime_v1 API; OpenAI-compatible bridges remain optional.
             - No user-entered server addresses, ports, tokens, or PowerShell preparation steps are required.
 
-            The separately published NEW_1 package is available from:
-            https://github.com/ThoroughSmile/NEW_1/releases/tag/new1-workspace-runtime-v0.1.0-preview.11
+            The selectable NEW_1 engine files are embedded in the NEW_1 repository Code → Download ZIP from main.
+            https://github.com/ThoroughSmile/NEW_1/releases/tag/
+
+            Model weights are not bundled.
+          files: |
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
+            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt
+ } | Select-Object -First 1
+            if (-not $manifestEntry) { throw "The GitHub Code ZIP is missing the root Workspace runtime manifest." }
+            $reader = [IO.StreamReader]::new($manifestEntry.Open())
+            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json }
+            finally { $reader.Dispose() }
+            if ($manifest.engine_id -ne "new1" -or $manifest.protocol -ne "workspace_runtime_v1" -or $manifest.platform -ne "windows-x64") {
+              throw "The GitHub Code ZIP contains an invalid NEW_1 engine manifest."
+            }
+            $prefix = $manifestEntry.FullName.Substring(0, $manifestEntry.FullName.LastIndexOf("/") + 1)
+            foreach ($property in $manifest.files.PSObject.Properties) {
+              $expectedPath = $prefix + $property.Name
+              $entry = $zip.GetEntry($expectedPath)
+              if (-not $entry -or $entry.Length -ne $property.Value.size) {
+                throw "The GitHub Code ZIP is missing manifest-declared engine file $($property.Name)."
+              }
+            }
+          }
+          finally { $zip.Dispose() }
+
+      - name: Build, test and package Workspace
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP "workspace-release"
+          & .\build-windows-release.ps1 -OutputDirectory $output
+          if ($LASTEXITCODE -ne 0) { throw "The Workspace release build or validation failed." }
+
+          $installer = Join-Path $output "Local-AI-Workspace-Setup.exe"
+          $instructions = Join-Path $output "HOW-TO-USE.txt"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "The Workspace NSIS installer was not produced."
+          }
+          if ((Get-Item -LiteralPath $installer).Length -lt 1MB) {
+            throw "The Workspace installer is unexpectedly small."
+          }
+          if (-not (Test-Path -LiteralPath $instructions -PathType Leaf)) {
+            throw "The installer usage instructions were not produced."
+          }
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$installer.sha256" -Value "$hash  Local-AI-Workspace-Setup.exe" -Encoding ASCII
+          Write-Host "Workspace installer SHA-256: $hash"
+
+      - name: Run the on-machine comparison acceptance through Workspace runtime managers
+        shell: pwsh
+        run: |
+          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          $modelUri = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          Invoke-WebRequest -Uri $modelUri -OutFile $model
+          $expectedModelHash = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+          $actualModelHash = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualModelHash -ne $expectedModelHash) {
+            throw "The Qwen3.5 Q4_K_M comparison model failed its pinned SHA-256 check."
+          }
+
+          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
+          $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
+          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 96
+          if ($LASTEXITCODE -ne 0) {
+            throw "The installed Workspace runtime managers could not complete the matched llama.cpp / NEW_1 comparison acceptance."
+          }
+
+      - name: Upload Workspace installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Local-AI-Workspace-Setup-Windows-x64
+          path: |
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
+            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
+            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Workspace prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: workspace-inference-picker-v1.0.0-preview.1
+          name: Local AI Workspace 1.0.0-preview.1 — Custom Inference File Picker
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          body: |
+            Updated Windows x64 Workspace build.
+
+            - llama.cpp CPU remains the default inference engine.
+            - Custom inference engines are selected by choosing a ZIP package in Settings > Advanced.
+            - Engine package installation and runtime process management are handled by Workspace.
+            - The custom engine path uses the engine-neutral workspace_runtime_v1 API; OpenAI-compatible bridges remain optional.
+            - No user-entered server addresses, ports, tokens, or PowerShell preparation steps are required.
+
+            The selectable NEW_1 engine files are embedded in the NEW_1 repository Code → Download ZIP from main.
+            https://github.com/ThoroughSmile/NEW_1/releases/tag/
 
             Model weights are not bundled.
           files: |
