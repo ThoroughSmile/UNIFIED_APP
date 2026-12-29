@@ -103,7 +103,9 @@ def _gguf_read_string(source: Any, file_size: int, *, decode: bool = True) -> st
         raise NativeInferenceRuntimeError("The GGUF metadata contains a string that is not valid UTF-8.") from error
 
 
-def _gguf_skip_value(source: Any, value_type: int, file_size: int) -> Any:
+def _gguf_skip_value(
+    source: Any, value_type: int, file_size: int, *, capture_array: bool = False
+) -> Any:
     if value_type == 8:  # STRING
         return _gguf_read_string(source, file_size)
     scalar_format = _GGUF_SCALAR_FORMATS.get(value_type)
@@ -121,17 +123,24 @@ def _gguf_skip_value(source: Any, value_type: int, file_size: int) -> Any:
     if element_type == 8:  # STRING arrays have individually-sized entries.
         for _ in range(count):
             _gguf_read_string(source, file_size, decode=False)
-        return None
+        return count if capture_array else None
     element_format = _GGUF_SCALAR_FORMATS.get(element_type)
     if element_format is None:
         raise NativeInferenceRuntimeError(
             f"The GGUF metadata array uses unsupported element type {element_type}."
         )
-    byte_count = count * struct.calcsize(element_format)
+    element_size = struct.calcsize(element_format)
+    byte_count = count * element_size
     if source.tell() + byte_count > file_size:
         raise NativeInferenceRuntimeError("The GGUF metadata array extends beyond the model file.")
-    source.seek(byte_count, os.SEEK_CUR)
-    return None
+    if not capture_array:
+        source.seek(byte_count, os.SEEK_CUR)
+        return None
+    payload = _gguf_read_exact(source, byte_count, file_size)
+    return [
+        struct.unpack_from(element_format, payload, offset)[0]
+        for offset in range(0, byte_count, element_size)
+    ]
 
 
 def _read_gguf_metadata(path: Path, wanted_keys: set[str]) -> dict[str, Any]:
@@ -159,7 +168,7 @@ def _read_gguf_metadata(path: Path, wanted_keys: set[str]) -> dict[str, Any]:
                 if not isinstance(key, str) or not key:
                     raise NativeInferenceRuntimeError("The GGUF metadata contains an empty key.")
                 value_type = struct.unpack("<I", _gguf_read_exact(source, 4, file_size))[0]
-                value = _gguf_skip_value(source, value_type, file_size)
+                value = _gguf_skip_value(source, value_type, file_size, capture_array=key in wanted_keys)
                 if key in wanted_keys:
                     if key in values:
                         raise NativeInferenceRuntimeError(f"The GGUF metadata contains duplicate key '{key}'.")
@@ -172,67 +181,110 @@ def _read_gguf_metadata(path: Path, wanted_keys: set[str]) -> dict[str, Any]:
 
 
 def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> None:
+    """Return only when the full native Q4 loader contract matches the GGUF metadata."""
     architecture = profile["architecture"]
     prefix = architecture + "."
-    wanted = {
-        "general.architecture",
-        prefix + "embedding_length",
-        prefix + "block_count",
-        prefix + "nextn_predict_layers",
-        prefix + "feed_forward_length",
+    suffixes = {
+        "embedding_length", "block_count", "nextn_predict_layers", "feed_forward_length",
+        "context_length", "attention.head_count", "attention.head_count_kv",
+        "attention.key_length", "attention.value_length", "rope.dimension_count",
+        "rope.dimension_sections", "rope.freq_base", "attention.layer_norm_rms_epsilon",
+        "ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank",
+        "ssm.group_count", "attention.recurrent_layers", "full_attention_interval",
+    }
+    wanted = {"general.architecture", "tokenizer.ggml.tokens"} | {
+        prefix + suffix for suffix in suffixes
     }
     metadata = _read_gguf_metadata(model_path, wanted)
     actual_architecture = metadata.get("general.architecture")
     if actual_architecture != architecture:
         raise NativeInferenceRuntimeError(
-            f"This custom engine supports {profile['name']} GGUF models with architecture "
-            f"'{architecture}' only; the selected model declares "
-            f"'{actual_architecture if actual_architecture is not None else 'no architecture'}'. "
-            "Use a compatible model or switch to the bundled llama.cpp runtime."
+            f"This native engine profile requires GGUF architecture '{architecture}'; "
+            f"the selected model declares '{actual_architecture if actual_architecture is not None else 'no architecture'}'."
         )
 
-    required = (prefix + "embedding_length", prefix + "block_count", prefix + "feed_forward_length")
-    missing = [key for key in required if key not in metadata]
-    if missing:
+    def unsigned(suffix: str, default: int | None = None) -> int:
+        key = prefix + suffix
+        value = metadata.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise NativeInferenceRuntimeError(f"The GGUF metadata field '{key}' is missing or is not an unsigned integer.")
+        return value
+
+    def equal(suffix: str, expected: int) -> None:
+        actual = unsigned(suffix)
+        if actual != expected:
+            raise NativeInferenceRuntimeError(
+                f"Native Q4 profile mismatch for {suffix}: expected {expected}, got {actual}."
+            )
+
+    tokenizer_count = metadata.get("tokenizer.ggml.tokens")
+    if isinstance(tokenizer_count, bool) or not isinstance(tokenizer_count, int):
+        raise NativeInferenceRuntimeError("The GGUF is missing a string-array tokenizer vocabulary.")
+    if tokenizer_count != 248320:
         raise NativeInferenceRuntimeError(
-            "The selected GGUF is missing required model metadata: " + ", ".join(missing) + "."
-        )
-    for key in required:
-        value = metadata[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise NativeInferenceRuntimeError(f"The selected GGUF has an invalid integer metadata value for '{key}'.")
-
-    expected_embedding = profile["embedding_length"]
-    actual_embedding = metadata[prefix + "embedding_length"]
-    if actual_embedding != expected_embedding:
-        raise NativeInferenceRuntimeError(
-            f"This custom engine supports {profile['name']} only: expected embedding length "
-            f"{expected_embedding}, but the selected GGUF declares {actual_embedding}. "
-            "Use the bundled llama.cpp runtime for this model."
+            f"Native Q4 profile mismatch for tokenizer vocabulary size: expected 248320, got {tokenizer_count}."
         )
 
-    optional_layers = metadata.get(prefix + "nextn_predict_layers", 0)
-    if isinstance(optional_layers, bool) or not isinstance(optional_layers, int):
-        optional_layers = -1
-    total_blocks = metadata[prefix + "block_count"]
+    equal("context_length", 262144)
+    equal("embedding_length", profile["embedding_length"])
+    equal("feed_forward_length", profile["feed_forward_length"])
+    total_blocks = unsigned("block_count")
+    optional_layers = unsigned("nextn_predict_layers", 0)
+    if total_blocks <= 0 or optional_layers >= total_blocks:
+        raise NativeInferenceRuntimeError("The GGUF declares an invalid decoder or NextN/MTP layer count.")
     trunk_blocks = total_blocks - optional_layers
     if (
-        optional_layers < 0
-        or optional_layers > profile["max_optional_nextn_layers"]
+        optional_layers > profile["max_optional_nextn_layers"]
         or trunk_blocks != profile["decoder_blocks"]
     ):
         raise NativeInferenceRuntimeError(
-            f"This custom engine supports {profile['name']} with {profile['decoder_blocks']} decoder blocks "
-            f"and at most {profile['max_optional_nextn_layers']} optional NextN/MTP layer(s); "
-            f"the selected GGUF declares {total_blocks} total block(s) and {optional_layers} optional layer(s)."
+            f"Native Q4 profile requires {profile['decoder_blocks']} decoder blocks and at most "
+            f"{profile['max_optional_nextn_layers']} optional NextN/MTP layer(s); the GGUF declares "
+            f"{total_blocks} total block(s) and {optional_layers} optional layer(s)."
         )
 
-    expected_ffn = profile["feed_forward_length"]
-    actual_ffn = metadata[prefix + "feed_forward_length"]
-    if actual_ffn != expected_ffn:
+    for suffix, expected in (
+        ("attention.head_count", 8), ("attention.head_count_kv", 2),
+        ("attention.key_length", 256), ("attention.value_length", 256),
+        ("rope.dimension_count", 64), ("ssm.conv_kernel", 4),
+        ("ssm.inner_size", 2048), ("ssm.state_size", 128),
+        ("ssm.time_step_rank", 16), ("ssm.group_count", 16),
+    ):
+        equal(suffix, expected)
+
+    if metadata.get(prefix + "rope.dimension_sections") != [11, 11, 10, 0]:
+        raise NativeInferenceRuntimeError("Native Q4 profile requires RoPE dimension sections [11, 11, 10, 0].")
+    rope_base = metadata.get(prefix + "rope.freq_base")
+    if isinstance(rope_base, bool) or not isinstance(rope_base, (int, float)) or abs(float(rope_base) - 1.0e7) > 1.0:
+        raise NativeInferenceRuntimeError("The GGUF RoPE frequency base does not match the native Q4 profile.")
+    rms_epsilon = metadata.get(prefix + "attention.layer_norm_rms_epsilon")
+    if isinstance(rms_epsilon, bool) or not isinstance(rms_epsilon, (int, float)) or abs(float(rms_epsilon) - 1.0e-6) > 1.0e-12:
+        raise NativeInferenceRuntimeError("The GGUF RMSNorm epsilon does not match the native Q4 profile.")
+
+    recurrent = metadata.get(prefix + "attention.recurrent_layers")
+    if recurrent is not None:
+        if not isinstance(recurrent, list) or len(recurrent) not in {total_blocks, trunk_blocks}:
+            raise NativeInferenceRuntimeError("The GGUF recurrent-layer map length does not match its decoder blocks.")
+        trunk_schedule = recurrent[:trunk_blocks]
+        if len(recurrent) > trunk_blocks and any(recurrent[trunk_blocks:]):
+            raise NativeInferenceRuntimeError("Native Q4 requires optional NextN/MTP layers to use full attention.")
+    else:
+        interval = unsigned("full_attention_interval", 4)
+        if interval == 0:
+            raise NativeInferenceRuntimeError("The GGUF full-attention interval must be greater than zero.")
+        trunk_schedule = [((layer + 1) % interval) != 0 for layer in range(trunk_blocks)]
+
+    expected_schedule = [(layer % 4) != 3 for layer in range(profile["decoder_blocks"])]
+    if trunk_schedule != expected_schedule:
         raise NativeInferenceRuntimeError(
-            f"This custom engine supports {profile['name']} only: expected feed-forward length "
-            f"{expected_ffn}, but the selected GGUF declares {actual_ffn}."
+            "The GGUF hybrid attention schedule does not match the native Q4 3-recurrent/1-full-attention layout."
+        )
+
+    actual_sha256 = _sha256(model_path)
+    if actual_sha256 != profile["model_sha256"]:
+        raise NativeInferenceRuntimeError(
+            "The GGUF metadata resembles the native Q4 profile, but its tensor/quantization payload is not "
+            "the pinned, acceptance-tested model file; using the general llama.cpp fallback."
         )
 
 
@@ -429,6 +481,7 @@ class NativeInferenceRuntimeManager:
             profile_name = model_profile.get("name")
             profile_architecture = model_profile.get("architecture")
             profile_format = model_profile.get("format")
+            profile_model_sha256 = model_profile.get("model_sha256")
             integer_profile_fields = (
                 "embedding_length", "decoder_blocks", "feed_forward_length", "max_optional_nextn_layers"
             )
@@ -439,6 +492,8 @@ class NativeInferenceRuntimeManager:
                 or profile_format not in model_formats
                 or not isinstance(profile_architecture, str)
                 or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", profile_architecture)
+                or not isinstance(profile_model_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", profile_model_sha256)
                 or any(
                     isinstance(model_profile.get(field), bool)
                     or not isinstance(model_profile.get(field), int)
@@ -448,6 +503,21 @@ class NativeInferenceRuntimeManager:
                 or isinstance(model_profile.get("max_optional_nextn_layers"), bool)
                 or not isinstance(model_profile.get("max_optional_nextn_layers"), int)
                 or not 0 <= model_profile["max_optional_nextn_layers"] <= 16
+            ):
+                return None
+
+        fallback_arguments = document.get("fallback_arguments")
+        fallback_engine = document.get("fallback_engine")
+        if fallback_arguments is not None:
+            if (
+                not isinstance(fallback_arguments, list)
+                or not fallback_arguments
+                or len(fallback_arguments) > 512
+                or any(not isinstance(value, str) or len(value) > 4096 for value in fallback_arguments)
+                or not isinstance(fallback_engine, str)
+                or not fallback_engine.strip()
+                or len(fallback_engine) > 120
+                or "--llama-server" not in fallback_arguments
             ):
                 return None
 
@@ -518,6 +588,20 @@ class NativeInferenceRuntimeManager:
                 return None
         if executable_name not in files:
             return None
+        if fallback_arguments is not None:
+            fallback_binary = None
+            for index, value in enumerate(fallback_arguments[:-1]):
+                if value == "--llama-server":
+                    candidate = fallback_arguments[index + 1]
+                    if not candidate.startswith("{package}/"):
+                        return None
+                    try:
+                        fallback_binary = _safe_package_path(candidate[len("{package}/"):])
+                    except NativeInferenceRuntimeError:
+                        return None
+                    break
+            if fallback_binary is None or fallback_binary not in files:
+                return None
         executable = root / Path(*PurePosixPath(executable_name).parts)
         if not _is_executable_for_host(executable):
             return None
@@ -526,6 +610,9 @@ class NativeInferenceRuntimeManager:
         document["capabilities"] = capabilities
         if model_profile is not None:
             document["model_profile"] = model_profile
+        if fallback_arguments is not None:
+            document["fallback_engine"] = fallback_engine
+            document["fallback_arguments"] = fallback_arguments
         return document
 
 
@@ -1130,14 +1217,40 @@ class NativeInferenceRuntimeManager:
                     f"This engine accepts {', '.join(sorted(formats))} model files; the selected file is {model_path.suffix}."
                 )
             model_profile = manifest.get("model_profile")
+            execution_backend = "primary"
+            fallback_reason = None
             if model_profile is not None:
-                _validate_gguf_model_profile(model_path, model_profile)
+                metadata = _read_gguf_metadata(model_path, {"general.architecture"})
+                architecture = metadata.get("general.architecture")
+                if not isinstance(architecture, str) or not architecture:
+                    raise NativeInferenceRuntimeError(
+                        "The selected GGUF is missing a valid general.architecture field."
+                    )
+                try:
+                    _validate_gguf_model_profile(model_path, model_profile)
+                    if not any(asset.get("id") == "native_q4" for asset in manifest.get("assets", [])):
+                        raise NativeInferenceRuntimeError(
+                            "The native Q4 model profile is declared without its required native_q4 asset."
+                        )
+                    execution_backend = "native_q4"
+                except NativeInferenceRuntimeError as error:
+                    if not manifest.get("fallback_arguments"):
+                        raise NativeInferenceRuntimeError(
+                            f"The selected model does not match {model_profile['name']}, and this package "
+                            f"does not include a general GGUF fallback: {error}"
+                        ) from error
+                    execution_backend = "llama.cpp"
+                    fallback_reason = str(error)
+            elif manifest.get("fallback_arguments"):
+                execution_backend = "llama.cpp"
             return {
                 "model_id": model_id,
                 "compatible": True,
                 "engine_id": manifest["engine_id"],
                 "engine_name": manifest["name"],
                 "model_profile": model_profile.get("name") if model_profile else None,
+                "execution_backend": execution_backend,
+                "fallback_reason": fallback_reason,
             }
 
     def start_model(self, model_id: str, *, context_length: int = 4096, reasoning_budget: int = -1,
@@ -1160,9 +1273,7 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError(
                     f"This engine accepts {', '.join(sorted(formats))} model files; the selected file is {model_path.suffix}."
                 )
-            model_profile = manifest.get("model_profile")
-            if model_profile is not None:
-                _validate_gguf_model_profile(model_path, model_profile)
+            validation = self.validate_model(model_id, context_length=context_length)
             if self._is_process_running():
                 if self._model_id == model_id:
                     return {
@@ -1174,7 +1285,20 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError("Unload the currently loaded model before loading another model.")
 
             port = self._free_loopback_port()
-            assets = self._ensure_manifest_assets(manifest)
+            execution_backend = validation["execution_backend"]
+            if execution_backend == "native_q4":
+                assets = self._ensure_manifest_assets(manifest)
+                launch_spec = manifest["arguments"]
+            elif execution_backend == "llama.cpp":
+                assets = {}
+                launch_spec = manifest.get("fallback_arguments")
+                if not launch_spec:
+                    raise NativeInferenceRuntimeError(
+                        "This model requires the general llama.cpp route, but the package has no fallback command."
+                    )
+            else:
+                assets = self._ensure_manifest_assets(manifest)
+                launch_spec = manifest["arguments"]
             executable = (root / Path(*PurePosixPath(manifest["executable"]).parts)).resolve(strict=True)
             if not executable.is_file() or not executable.is_relative_to(root.resolve(strict=True)):
                 raise NativeInferenceRuntimeError("The custom engine executable path is invalid.")
@@ -1197,7 +1321,7 @@ class NativeInferenceRuntimeManager:
                 str(executable),
                 *[
                     self._replace_launch_tokens(item, replacements, assets)
-                    for item in manifest["arguments"]
+                    for item in launch_spec
                 ],
             ]
             api_mode = self._api_mode(manifest)
@@ -1238,6 +1362,9 @@ class NativeInferenceRuntimeManager:
                     "engine_id": manifest["engine_id"],
                     "engine_name": manifest["name"],
                     "runtime_protocol": api_mode,
+                    "execution_backend": execution_backend,
+                    "model_profile": validation.get("model_profile"),
+                    "fallback_reason": validation.get("fallback_reason"),
                 }
                 self._load_started_at = time.monotonic()
                 self._last_error = None

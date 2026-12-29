@@ -61,8 +61,12 @@ jobs:
               $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 20
               if (
                 $publishedManifest.engine_id -eq "new1" -and
-                $publishedManifest.version -eq "0.1.0-preview.13" -and
+                $publishedManifest.version -eq "0.1.0-preview.14" -and
                 $publishedManifest.protocol -eq "workspace_runtime_v1" -and
+                $publishedManifest.fallback_engine -eq "llama.cpp" -and
+                $publishedManifest.fallback_arguments -and
+                $publishedManifest.model_profile.model_sha256 -eq "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526" -and
+                $publishedManifest.files.'bin/llama-server.exe' -and
                 $publishedManifest.files.'bin/vcomp140.dll' -and
                 $publishedManifest.files.'bin/vcruntime140.dll' -and
                 $publishedManifest.files.'bin/msvcp140.dll' -and
@@ -78,7 +82,7 @@ jobs:
             Start-Sleep -Seconds 15
           }
           if (-not $ready) {
-            throw "NEW_1 did not publish its verified preview.12 engine manifest to main within the acceptance window."
+            throw "NEW_1 did not publish its verified preview.14 dual-route engine manifest to main within the acceptance window."
           }
 
           $uri = "https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip"
@@ -101,6 +105,12 @@ jobs:
 
             if ($manifest.engine_id -ne "new1" -or $manifest.protocol -ne "workspace_runtime_v1" -or $manifest.platform -ne "windows-x64") {
               throw "The GitHub Code ZIP contains an invalid NEW_1 engine manifest."
+            }
+            if ($manifest.fallback_engine -ne "llama.cpp" -or -not $manifest.fallback_arguments -or -not $manifest.files.'bin/llama-server.exe') {
+              throw "The GitHub Code ZIP is missing the verified general GGUF fallback server."
+            }
+            if ($manifest.model_profile.model_sha256 -ne "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526") {
+              throw "The GitHub Code ZIP does not pin the exact native Qwen3.5 0.8B model file."
             }
             $prefix = $manifestEntry.FullName.Substring(0, $manifestEntry.FullName.LastIndexOf("/") + 1)
             foreach ($property in $manifest.files.PSObject.Properties) {
@@ -148,9 +158,18 @@ jobs:
             throw "The Qwen3.5 Q4_K_M comparison model failed its pinned SHA-256 check."
           }
 
+          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
+          $fallbackModelUri = "https://huggingface.co/Canfield/Qwen3.5-4B-Q4_K_M-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+          Invoke-WebRequest -Uri $fallbackModelUri -OutFile $fallbackModel
+          $expectedFallbackModelHash = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
+          $actualFallbackModelHash = (Get-FileHash -LiteralPath $fallbackModel -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualFallbackModelHash -ne $expectedFallbackModelHash) {
+            throw "The Qwen3.5 4B fallback model failed its pinned SHA-256 check."
+          }
+
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
           $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
-          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 96
+          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 256
           if ($LASTEXITCODE -ne 0) {
             throw "The Workspace runtime managers could not import the NEW_1 main source ZIP and complete the matched llama.cpp / NEW_1 comparison."
           }
@@ -169,8 +188,8 @@ jobs:
       - name: Publish Workspace prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: workspace-inference-picker-v1.0.0-preview.1
-          name: Local AI Workspace 1.0.0-preview.1 — Custom Inference File Picker
+          tag_name: workspace-inference-picker-v1.0.0-preview.2
+          name: Local AI Workspace 1.0.0-preview.2 — Custom Inference File Picker
           prerelease: true
           make_latest: false
           generate_release_notes: false

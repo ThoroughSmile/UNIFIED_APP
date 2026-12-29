@@ -131,3 +131,17 @@ The acceptance gate is advanced to NEW_1 \`0.1.0-preview.13\`. The existing Wind
 
 The model-selection flow now calls the side-effect-free `POST /api/models/validate` route before unloading a previously loaded model. The route uses the selected provider's real model-store resolution and compatibility rules; for NEW_1 it checks the declared GGUF profile without downloading the native checkpoint or starting a process. Thus an incompatible target is rejected before Workspace gives up the working model. The Windows real-model acceptance invokes this HTTP route with the pinned 0.8B GGUF before it starts generation. Both full backend CI matrices passed after correcting a test's expected diagnostic phrase; the end-to-end Windows release acceptance is still the remaining gate.
 
+## NEW_1 dual-route GGUF compatibility and full-chain acceptance — 29 December 2026
+
+The integration audit found a structural limitation beyond the original 4B dimension mismatch: NEW_1's daemon always sent selected GGUF files through its Qwen3.5 0.8B-specific graph, even though its package declared GGUF generically. Workspace can store several model files, but that does not make a fixed-architecture native graph a general GGUF engine.
+
+The release architecture separates the two execution routes:
+- Exact, acceptance-tested Qwen3.5 0.8B Q4_K_M bytes (full Qwen35 metadata contract plus pinned GGUF SHA-256) use NEW_1's specialized native Q4 backend and pinned H128/Q4-G32-DOT4 weights.
+- Other valid GGUF models supported by the pinned upstream llama.cpp build use the package-contained `llama-server.exe` CPU route. They do not download or invoke the Qwen3.5-specific native weights.
+- Workspace validates the selected model and chosen route before unloading any already-active model. The selected route is checked again at actual load time.
+- The custom fallback advertises thinking-mode control only when the active bridge supports it, and forwards bounded `chat_template_kwargs` to the pinned upstream server.
+
+NEW_1 preview.14 is being built. The Workspace installer release tag advances to preview.2 so the old installer asset is not overwritten. The acceptance gate uses real, SHA-256-pinned 0.8B and 4B GGUF files through the actual Workspace HTTP import, provider selection, preflight, model-load, chat-stream and unload endpoints. It then switches back to the bundled default llama.cpp route and verifies another complete chat. This tests integration and working generation, not performance parity.
+
+**Verification status:** dual-route source changes and the strengthened release gate are staged for the next main commits. The current installer and NEW_1 preview.13 are not the dual-route build. Release remains blocked until NEW_1's Windows package workflow, Workspace CI on Windows and Ubuntu, and the new real-model end-to-end Windows acceptance all pass.
+

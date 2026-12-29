@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -26,6 +27,7 @@ from runtime_adapters import (
 
 
 EXPECTED_MODEL_SHA256 = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
+EXPECTED_FALLBACK_MODEL_SHA256 = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
 
 
 def sha256_file(path: Path) -> str:
@@ -110,29 +112,174 @@ def run_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return asyncio.run(collect_stream(adapter, payload))
 
 
+def exercise_workspace_model_api(
+    client: TestClient,
+    manager: Any,
+    model_id: str,
+    context_length: int,
+    max_output_tokens: int,
+    *,
+    expected_backend: str | None,
+    label: str,
+) -> dict[str, Any]:
+    """Load, chat-stream and unload through the same HTTP routes as the Workspace UI."""
+    headers = {"Origin": "http://tauri.localhost"}
+    load_options = {
+        "model": model_id,
+        "context_length": context_length,
+        "reasoning_budget": 0,
+        "concurrent_predictions": 1,
+        "batch_size": 512,
+        "ubatch_size": 128,
+    }
+    validation = client.post("/api/models/validate", headers=headers, json=load_options)
+    if validation.status_code != 200:
+        raise RuntimeError(
+            f"{label}: model preflight failed: HTTP {validation.status_code}; body={validation.text[:2000]!r}"
+        )
+    validation_body = validation.json()
+    validation_result = validation_body.get("validation") if isinstance(validation_body, dict) else None
+    if not isinstance(validation_result, dict) or validation_result.get("compatible") is not True:
+        raise RuntimeError(f"{label}: invalid model-preflight response: {validation_body!r}")
+    if expected_backend is not None and validation_result.get("execution_backend") != expected_backend:
+        raise RuntimeError(
+            f"{label}: route selected {validation_result.get('execution_backend')!r}, "
+            f"expected {expected_backend!r}."
+        )
+
+    started_load = time.perf_counter()
+    loaded = client.post("/api/models/load", headers=headers, json=load_options)
+    if loaded.status_code != 200:
+        raise RuntimeError(
+            f"{label}: model-load route failed: HTTP {loaded.status_code}; body={loaded.text[:3000]!r}"
+        )
+    load_body = loaded.json()
+    load_result = load_body.get("result") if isinstance(load_body, dict) else None
+    if not isinstance(load_result, dict) or load_result.get("model_id") != model_id:
+        raise RuntimeError(f"{label}: invalid model-load response: {load_body!r}")
+    load_elapsed = time.perf_counter() - started_load
+
+    status = manager.status()
+    if not status.get("running") or not status.get("ready") or status.get("active_model") != model_id:
+        raise RuntimeError(f"{label}: runtime manager is not ready after HTTP load: {status!r}")
+    actual_backend = status.get("load_config", {}).get("execution_backend")
+    if expected_backend is not None and actual_backend != expected_backend:
+        raise RuntimeError(
+            f"{label}: live runtime reports {actual_backend!r}, expected {expected_backend!r}."
+        )
+
+    started_chat = time.perf_counter()
+    response = client.post(
+        "/api/chat/stream",
+        headers=headers,
+        json={
+            "model": model_id,
+            "messages": [{
+                "role": "user",
+                "content": "Reply with exactly the single word READY. Do not include analysis or explanation.",
+            }],
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 1,
+            "repeat_penalty": 1.0,
+            "max_output_tokens": max_output_tokens,
+            "thinking_mode": "off",
+        },
+    )
+    chat_elapsed = time.perf_counter() - started_chat
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"{label}: chat-stream route failed: HTTP {response.status_code}; body={response.text[:3000]!r}"
+        )
+
+    response_parts: list[str] = []
+    errors: list[str] = []
+    metrics: dict[str, Any] = {}
+    event_types: list[str] = []
+    for line in response.iter_lines():
+        if not line.startswith("data:"):
+            continue
+        raw = line.partition(":")[2].strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"{label}: malformed Workspace SSE data: {raw[:500]!r}") from error
+        if not isinstance(event, dict):
+            continue
+        event_type = event.get("type")
+        event_types.append(str(event_type))
+        if event_type == "delta" and isinstance(event.get("content"), str):
+            response_parts.append(event["content"])
+        elif event_type == "error":
+            errors.append(str(event.get("message") or "Unknown stream error"))
+        elif event_type == "done" and event.get("error"):
+            errors.append(str(event["error"]))
+        elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
+            metrics = event["metrics"]
+
+    output = "".join(response_parts).strip()
+    if errors:
+        raise RuntimeError(f"{label}: chat stream reported errors: {errors!r}; events={event_types!r}")
+    if not output:
+        raise RuntimeError(
+            f"{label}: chat stream returned no text. Events={event_types!r}; metrics={metrics!r}"
+        )
+    if "READY" not in output.upper():
+        raise RuntimeError(
+            f"{label}: the model returned text but did not complete the simple READY instruction. "
+            f"Output={output[:1000]!r}; metrics={metrics!r}"
+        )
+
+    unloaded = client.post(
+        "/api/models/unload",
+        headers=headers,
+        json={"instance_id": model_id},
+    )
+    if unloaded.status_code != 200:
+        raise RuntimeError(
+            f"{label}: unload route failed: HTTP {unloaded.status_code}; body={unloaded.text[:2000]!r}"
+        )
+    if manager.status().get("running"):
+        raise RuntimeError(f"{label}: runtime manager still reports a process after HTTP unload.")
+
+    print(
+        f"PASS: {label}: load={load_result.get('load_time_seconds')}s, "
+        f"chat_elapsed={chat_elapsed:.3f}s, output={output!r}, metrics={metrics!r}",
+        flush=True,
+    )
+    return {
+        "load": load_result,
+        "load_elapsed_seconds": load_elapsed,
+        "chat_elapsed_seconds": chat_elapsed,
+        "text": output,
+        "metrics": metrics,
+    }
+
+
 def install_and_select_through_workspace_api(
     native: NativeInferenceRuntimeManager,
     llama: LlamaCppRuntimeManager,
     archive: Path,
-    model_id: str,
+    native_model_id: str,
+    fallback_model_id: str,
     context_length: int,
+    max_output_tokens: int,
 ) -> dict[str, Any]:
-    """Exercise the real FastAPI route and desktop CORS origin used by Tauri."""
+    """Import and exercise all Workspace model routes through the actual HTTP API."""
     previous_native = workspace_api.native_inference_runtime_manager
     previous_llama = workspace_api.llama_runtime_manager
     workspace_api.native_inference_runtime_manager = native
     workspace_api.llama_runtime_manager = llama
     origin = "http://tauri.localhost"
+    headers = {"Origin": origin}
     client = TestClient(
         workspace_api.app,
         base_url="http://127.0.0.1:8000",
         raise_server_exceptions=False,
     )
     try:
-        # Do not enter TestClient's context manager here: it runs the app's
-        # startup/shutdown hooks, and the normal shutdown hook stops runtimes.
-        # This validator is testing the API route against already-owned
-        # temporary runtime managers, not starting or stopping the whole app.
         preflight = client.options(
             "/api/runtime/native/install",
             headers={
@@ -143,66 +290,69 @@ def install_and_select_through_workspace_api(
         )
         if preflight.status_code != 200 or preflight.headers.get("access-control-allow-origin") != origin:
             raise RuntimeError(
-                "Workspace's desktop-origin CORS preflight failed: "
-                f"HTTP {preflight.status_code}; "
-                f"allow-origin={preflight.headers.get('access-control-allow-origin')!r}; "
-                f"body={preflight.text[:1000]!r}"
+                "Workspace desktop-origin CORS preflight failed: "
+                f"HTTP {preflight.status_code}; allow-origin={preflight.headers.get('access-control-allow-origin')!r}"
             )
 
         imported = client.post(
             "/api/runtime/native/install",
-            headers={"Origin": origin},
+            headers=headers,
             json={"path": str(archive)},
         )
         if imported.status_code != 200:
             raise RuntimeError(
-                "Workspace's custom-package HTTP import route failed: "
-                f"HTTP {imported.status_code}; body={imported.text[:2000]!r}; "
-                f"allow-origin={imported.headers.get('access-control-allow-origin')!r}"
+                "Workspace custom-package HTTP import failed: "
+                f"HTTP {imported.status_code}; body={imported.text[:3000]!r}"
             )
         payload = imported.json()
         installed = payload.get("runtime") if isinstance(payload, dict) else None
         if not isinstance(installed, dict) or not installed.get("installed"):
-            raise RuntimeError(f"Workspace's import API returned an invalid runtime result: {payload!r}")
+            raise RuntimeError(f"Workspace import returned an invalid runtime result: {payload!r}")
         if installed.get("engine_id") != "new1" or installed.get("runtime_protocol") != "workspace_runtime_v1":
-            raise RuntimeError(f"Workspace's import API installed an unexpected package: {installed!r}")
+            raise RuntimeError(f"Workspace imported an unexpected package: {installed!r}")
 
         selected = client.post(
             "/api/runtime/provider",
-            headers={"Origin": origin},
+            headers=headers,
             json={"provider": "native_inference"},
         )
-        if selected.status_code != 200:
+        if selected.status_code != 200 or native.selected_provider != "native_inference":
             raise RuntimeError(
-                "Workspace could not select NEW_1 through its HTTP API: "
+                f"Workspace could not select NEW_1: HTTP {selected.status_code}; body={selected.text[:2000]!r}"
+            )
+
+        native_result = exercise_workspace_model_api(
+            client, native, native_model_id, context_length, max_output_tokens,
+            expected_backend="native_q4",
+            label="NEW_1 native Qwen3.5 0.8B Q4",
+        )
+        fallback_result = exercise_workspace_model_api(
+            client, native, fallback_model_id, context_length, max_output_tokens,
+            expected_backend="llama.cpp",
+            label="NEW_1 general llama.cpp Qwen3.5 4B fallback",
+        )
+
+        selected = client.post(
+            "/api/runtime/provider",
+            headers=headers,
+            json={"provider": "llama_cpp"},
+        )
+        if selected.status_code != 200 or native.selected_provider != "llama_cpp":
+            raise RuntimeError(
+                f"Workspace could not restore bundled llama.cpp: "
                 f"HTTP {selected.status_code}; body={selected.text[:2000]!r}"
             )
-        if native.selected_provider != "native_inference":
-            raise RuntimeError("The Workspace HTTP API did not persist the NEW_1 provider selection.")
-
-        validation = client.post(
-            "/api/models/validate",
-            headers={"Origin": origin},
-            json={"model": model_id, "context_length": context_length},
+        default_result = exercise_workspace_model_api(
+            client, llama, native_model_id, context_length, max_output_tokens,
+            expected_backend=None,
+            label="Workspace default bundled llama.cpp",
         )
-        if validation.status_code != 200:
-            raise RuntimeError(
-                "Workspace's model compatibility preflight failed for the pinned real 0.8B model: "
-                f"HTTP {validation.status_code}; body={validation.text[:2000]!r}"
-            )
-        validation_body = validation.json()
-        validation_result = validation_body.get("validation") if isinstance(validation_body, dict) else None
-        if (
-            not isinstance(validation_result, dict)
-            or validation_result.get("compatible") is not True
-            or validation_result.get("model_profile") != "Qwen3.5 0.8B"
-        ):
-            raise RuntimeError(
-                "Workspace returned an invalid model compatibility preflight result: "
-                f"{validation_body!r}"
-            )
-        print("PASS: Workspace HTTP model preflight accepted the pinned real Qwen3.5 0.8B GGUF.")
-        return installed
+        return {
+            "installed": installed,
+            "native": native_result,
+            "fallback": fallback_result,
+            "default": default_result,
+        }
     finally:
         client.close()
         workspace_api.native_inference_runtime_manager = previous_native
@@ -234,18 +384,25 @@ def main() -> int:
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--bundled-runtime-dir", required=True, type=Path)
     parser.add_argument("--context-length", type=int, default=8192)
-    parser.add_argument("--max-output-tokens", type=int, default=96)
+    parser.add_argument("--max-output-tokens", type=int, default=256)
     parser.add_argument("--expected-model-sha256", default=EXPECTED_MODEL_SHA256)
+    parser.add_argument("--fallback-model-path", required=True, type=Path)
+    parser.add_argument("--fallback-expected-model-sha256", default=EXPECTED_FALLBACK_MODEL_SHA256)
     args = parser.parse_args()
 
     archive = args.archive.expanduser().resolve(strict=True)
     model_path = args.model_path.expanduser().resolve(strict=True)
+    fallback_model_path = args.fallback_model_path.expanduser().resolve(strict=True)
     bundled_runtime_dir = args.bundled_runtime_dir.expanduser().resolve(strict=True)
 
     if not archive.is_file() or archive.suffix.casefold() != ".zip":
         raise SystemExit("A NEW_1 Workspace runtime ZIP is required.")
     if not model_path.is_file() or model_path.suffix.casefold() != ".gguf":
         raise SystemExit("A complete Qwen3.5 GGUF model file is required.")
+    if not fallback_model_path.is_file() or fallback_model_path.suffix.casefold() != ".gguf":
+        raise SystemExit("A complete Qwen3.5 4B fallback GGUF model file is required.")
+    if fallback_model_path.parent != model_path.parent:
+        raise SystemExit("Both verified GGUF models must be in the same Workspace model directory.")
     if not bundled_runtime_dir.is_dir():
         raise SystemExit("The app's bundled llama.cpp runtime directory is missing.")
     if not 256 <= args.context_length <= 32768:
@@ -258,6 +415,11 @@ def main() -> int:
     with model_path.open("rb") as source:
         if source.read(4) != b"GGUF":
             raise SystemExit("The selected Qwen3.5 model is not a valid GGUF file.")
+    if sha256_file(fallback_model_path) != args.fallback_expected_model_sha256:
+        raise SystemExit("The selected Qwen3.5 4B fallback GGUF failed its pinned SHA-256 check.")
+    with fallback_model_path.open("rb") as source:
+        if source.read(4) != b"GGUF":
+            raise SystemExit("The selected Qwen3.5 4B fallback model is not a valid GGUF file.")
 
     physical_threads = psutil.cpu_count(logical=False)
     threads = max(1, int(physical_threads or 4))
@@ -282,10 +444,11 @@ def main() -> int:
         native = NativeInferenceRuntimeManager(data_dir, llama, startup_timeout=900.0)
 
         try:
-            selected_models = llama.set_models_directory(model_path.parent)
+            llama.set_models_directory(model_path.parent)
             resolved_model = llama.resolve_model(model_id)
-            if resolved_model != model_path:
-                raise RuntimeError("Workspace did not resolve the exact verified GGUF selected for comparison.")
+            resolved_fallback_model = llama.resolve_model(fallback_model_path.name)
+            if resolved_model != model_path or resolved_fallback_model != fallback_model_path:
+                raise RuntimeError("Workspace did not resolve both exact verified GGUFs from the shared model directory.")
 
             if llama.binary_path is None or llama.bundled_binary_path is None:
                 raise RuntimeError("The bundled llama.cpp CPU executable was not found by the production runtime manager.")
@@ -319,68 +482,36 @@ def main() -> int:
             if llama.status().get("running"):
                 raise RuntimeError("Bundled llama.cpp did not unload cleanly.")
 
-            installed = install_and_select_through_workspace_api(
-                native, llama, archive, model_id, args.context_length
-            )
-            print(
-                "PASS: the real Workspace HTTP import route accepted the published NEW_1 ZIP "
-                "from the Tauri desktop origin, passed CORS preflight, and selected the provider."
-            )
-            native_load = native.start_model(
+            api_results = install_and_select_through_workspace_api(
+                native,
+                llama,
+                archive,
                 model_id,
-                context_length=args.context_length,
-                concurrent_predictions=1,
-                batch_size=512,
-                ubatch_size=128,
-            )
-            native_status = native.status()
-            if not native_status.get("ready"):
-                raise RuntimeError(f"NEW_1 did not become ready: {native_status}")
-            native_threads = int(native_status.get("load_config", {}).get("threads", threads))
-            if native_threads != threads:
-                raise RuntimeError(
-                    f"The two providers did not use the same physical-core thread count: "
-                    f"llama.cpp={threads}, NEW_1={native_threads}."
-                )
-
-            native_adapter = WorkspaceRuntimeAdapter(
-                native.base_url,
-                timeout=180.0,
-            )
-            capabilities = asyncio.run(native_adapter.discover_capabilities())
-            if not capabilities.chat_stream or "chat" not in capabilities.tasks:
-                raise RuntimeError(f"NEW_1 did not advertise streamed chat support: {capabilities.as_dict()}")
-            native_result = run_stream(native_adapter, request)
-            print_result(
-                "NEW1_NATIVE_Q4_CPU",
-                float(native_load["load_time_seconds"]),
-                native_result,
-                native_threads,
+                fallback_model_path.name,
                 args.context_length,
+                args.max_output_tokens,
             )
-            native.stop()
-            if native.status().get("running"):
-                raise RuntimeError("NEW_1 did not unload cleanly.")
-
-            native.select_provider("llama_cpp")
-            if native.selected_provider != "llama_cpp":
-                raise RuntimeError("Workspace could not switch back to its llama.cpp CPU baseline.")
-            recovery_load = llama.start_model(
-                model_id,
-                context_length=args.context_length,
-                threads=threads,
-                reasoning_budget=0,
-                concurrent_predictions=1,
-                batch_size=512,
-                ubatch_size=128,
-            )
-            if not llama.status().get("ready"):
-                raise RuntimeError("llama.cpp did not become ready after switching back from NEW_1.")
-            llama.stop()
+            native_result = api_results["native"]
             print(
-                "PASS: production Workspace managers imported NEW_1, ran both providers with the same GGUF, "
-                "context, CPU threads and streamed request, unloaded both, then switched back to bundled llama.cpp. "
-                f"Recovery load={float(recovery_load['load_time_seconds']):.3f}s."
+                "PASS: Workspace's actual HTTP importer, provider selector, model validator, model loader, "
+                "chat-stream route, unload route, general 4B llama.cpp fallback, and default llama.cpp route "
+                "all completed with real GGUF files."
+            )
+            print(
+                "NEW1_NATIVE_Q4_CPU_VIA_WORKSPACE_API: "
+                f"load_seconds={native_result['load'].get('load_time_seconds')}; "
+                f"chat_seconds={native_result['chat_elapsed_seconds']:.3f}; "
+                f"response={native_result['text']!r}; metrics={native_result['metrics']!r}"
+            )
+            print(
+                "NEW1_GENERAL_GGUF_FALLBACK: "
+                f"response={api_results['fallback']['text']!r}; "
+                f"load={api_results['fallback']['load'].get('load_time_seconds')}s"
+            )
+            print(
+                "WORKSPACE_DEFAULT_LLAMA_CPP: "
+                f"response={api_results['default']['text']!r}; "
+                f"load={api_results['default']['load'].get('load_time_seconds')}s"
             )
         finally:
             native.shutdown()
