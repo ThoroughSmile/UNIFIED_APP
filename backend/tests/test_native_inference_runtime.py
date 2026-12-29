@@ -184,6 +184,13 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         }
         if model_profile is not None:
             manifest["model_profile"] = model_profile
+            manifest["assets"] = [{
+                "id": "native_q4",
+                "kind": "huggingface_snapshot",
+                "repository": "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4",
+                "revision": "cf942cf357deac8ae012b5936edf9c25e007c0ee",
+                "files": ["model.q35h"],
+            }]
         if fallback_arguments is not None:
             manifest["fallback_engine"] = "llama.cpp"
             manifest["fallback_arguments"] = fallback_arguments
