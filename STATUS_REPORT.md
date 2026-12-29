@@ -78,3 +78,16 @@ Published package: [NEW_1 Workspace Runtime v0.1.0-preview.11](https://github.co
 The reported NEW_1 and IK import failures exposed a gap between runtime API compatibility and package-format compatibility. Workspace has adapters for `workspace_runtime_v1` and `openai_compatible` packages (and the separate LM Studio native adapter), but the custom ZIP importer still requires a Workspace package manifest before either custom runtime protocol can be selected. This means protocol compatibility alone does not currently make an arbitrary third-party ZIP importable; that integration is tracked separately from runtime API support.
 
 The ZIP importer also imposed fixed 1 GiB per-file and 4 GiB aggregate extraction/manifest limits. Those package-size ceilings are being replaced with a disk-space preflight and streaming extraction budget. Hash verification, declared-size checks, ZIP path validation, duplicate-path rejection, symlink rejection, and the file-count safeguard remain in place. Pinned external asset-download defaults remain independently bounded and are not used as limits on a user-selected engine ZIP.
+
+
+## Consolidated inference-package compatibility — 28 December 2026
+
+The fixed package-size ceilings have been removed. ZIP extraction now uses available disk space and streaming size accounting while retaining path, duplicate-entry, symlink, file-count, size-integrity and SHA-256 protections.
+
+Workspace now auto-wraps a plain Windows or Linux llama.cpp / IK llama.cpp server ZIP when it contains exactly one recognised server executable and no Workspace manifest. It generates an internal `openai_compatible` manifest using documented server options for model path, loopback host, port, context, threads and model alias. The normal manifest verification and SHA-256 inventory checks still run after that descriptor is generated. Ambiguous archives with multiple server executables are rejected rather than guessed. GPU backend support is labelled from companion runtime-library names; the server's own default offload policy is not overridden.
+
+The importer tests cover raw IK server archives, companion DLLs, OpenAI-compatible protocol selection, detected Vulkan runtime libraries and ambiguous executables. The Windows installer workflow additionally downloads the exact published NEW_1 v0.1.0-preview.11 runtime ZIP, verifies its pinned SHA-256, and imports it through the production Workspace package manager before building the installer.
+
+IK server argument compatibility was checked against the IK llama.cpp parameter reference: `--model`, `--host`, `--port`, `--ctx-size`, `--threads` and `--alias` are documented server parameters. See [IK llama.cpp parameters](https://github.com/ikawrakow/ik_llama.cpp/blob/main/docs/parameters.md).
+
+**Release gate:** do not ask the user to reinstall until Windows package-import acceptance, full backend tests, frontend build, and the consolidated Windows installer all succeed. The NEW_1 import acceptance validates package installation; its first model load still downloads the manifest-pinned native-Q4 model asset and must be exercised separately before declaring full inference operation complete.

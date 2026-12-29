@@ -45,6 +45,22 @@ jobs:
         shell: pwsh
         run: choco install nsis -y --no-progress
 
+      - name: Verify the published NEW_1 ZIP imports on Windows
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "inference-runtime-windows-x64-0.1.0-preview.11.zip"
+          $uri = "https://github.com/ThoroughSmile/NEW_1/releases/download/new1-workspace-runtime-v0.1.0-preview.11/inference-runtime-windows-x64-0.1.0-preview.11.zip"
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $expectedHash = "38a27db6249ff8763315276ba981616bc3780416e02942a075b62e635c36a3fe"
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "The published NEW_1 ZIP failed its pinned SHA-256 check."
+          }
+          & python .\backend\validate_runtime_package.py --archive $archive --expected-engine new1 --expected-api workspace_runtime_v1
+          if ($LASTEXITCODE -ne 0) {
+            throw "Workspace could not import the actual published NEW_1 runtime ZIP."
+          }
+
       - name: Build, test and package Workspace
         shell: pwsh
         run: |
