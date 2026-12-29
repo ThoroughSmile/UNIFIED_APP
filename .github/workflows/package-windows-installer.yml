@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: workspace-windows-installer
+  cancel-in-progress: true
+
 jobs:
   package-windows-x64:
     name: Build and publish Workspace installer
