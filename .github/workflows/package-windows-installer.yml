@@ -54,6 +54,30 @@ jobs:
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-main.zip"
+          $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/main/workspace-runtime.json"
+          $ready = $false
+          for ($attempt = 0; $attempt -lt 90; $attempt++) {
+            try {
+              $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 20
+              if (
+                $publishedManifest.engine_id -eq "new1" -and
+                $publishedManifest.version -eq "0.1.0-preview.12" -and
+                $publishedManifest.protocol -eq "workspace_runtime_v1" -and
+                $publishedManifest.files.'bin/vcomp140.dll'
+              ) {
+                $ready = $true
+                break
+              }
+            }
+            catch {
+              # NEW_1's Windows build has not committed its verified binaries yet.
+            }
+            Start-Sleep -Seconds 15
+          }
+          if (-not $ready) {
+            throw "NEW_1 did not publish its verified preview.12 engine manifest to main within the acceptance window."
+          }
+
           $uri = "https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip"
           Invoke-WebRequest -Uri $uri -OutFile $archive
 
