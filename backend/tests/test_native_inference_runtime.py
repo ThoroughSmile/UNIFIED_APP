@@ -137,6 +137,84 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.install_package(self.package)
         self.assertEqual(self.manager.status()["api_mode"], "openai_compatible")
 
+    def test_imports_plain_ik_llama_server_zip_without_workspace_manifest(self):
+        server_name = f"ik-llama-server{self.extension}"
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        package = self.root / "ik-llama-server.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(f"bin/{server_name}", signature + b"IK llama server binary")
+            archive.writestr("bin/ggml.dll" if os.name == "nt" else "bin/libggml.so", b"companion runtime")
+            archive.writestr(
+                "bin/ggml-vulkan.dll" if os.name == "nt" else "bin/libggml-vulkan.so",
+                b"Vulkan backend marker",
+            )
+
+        self.manager.install_package(package)
+        status = self.manager.status()
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["engine_id"], "ik-llama-server")
+        self.assertEqual(status["api_mode"], "openai_compatible")
+        self.assertEqual(status["backend"], "vulkan")
+
+        manifest = self.manager._manifest()
+        self.assertIsNotNone(manifest)
+        self.assertEqual(manifest["executable"], f"bin/{server_name}")
+        self.assertEqual(
+            manifest["arguments"],
+            [
+                "--model", "{model_path}",
+                "--host", "{host}",
+                "--port", "{port}",
+                "--ctx-size", "{context_length}",
+                "--threads", "{threads}",
+                "--alias", "{model_id}",
+            ],
+        )
+        self.assertGreaterEqual(len(manifest["files"]), 3)
+
+    def test_plain_llama_server_zip_rejects_ambiguous_executables(self):
+        server_name = f"llama-server{self.extension}"
+        ik_server_name = f"ik-llama-server{self.extension}"
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        package = self.root / "ambiguous-llama-server.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(f"bin/{server_name}", signature + b"one server")
+            archive.writestr(f"alternate/{ik_server_name}", signature + b"another server")
+
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "more than one llama-server"):
+            self.manager.install_package(package)
+        self.assertFalse(self.manager.installed)
+
+
+    def test_imports_plain_llama_server_zip_without_workspace_manifest(self):
+        server_name = f"llama-server{self.extension}"
+        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
+        package = self.root / "llama-server.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(f"bin/{server_name}", signature + b"llama.cpp server binary")
+            archive.writestr("bin/ggml.dll" if os.name == "nt" else "bin/libggml.so", b"companion runtime")
+
+        self.manager.install_package(package)
+        status = self.manager.status()
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["engine_id"], "llama-server")
+        self.assertEqual(status["api_mode"], "openai_compatible")
+        self.assertEqual(status["backend"], "cpu")
+        self.assertEqual(self.manager._manifest()["executable"], f"bin/{server_name}")
+
+    def test_archive_without_workspace_manifest_or_supported_server_is_rejected_cleanly(self):
+        package = self.root / "unsupported-engine.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("README.txt", b"source archive only")
+            archive.writestr(
+                f"bin/unrelated-engine{self.extension}",
+                b"MZ unrelated executable" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46)) + b"unrelated executable",
+            )
+
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not a valid Workspace inference package"):
+            self.manager.install_package(package)
+        self.assertFalse(self.manager.installed)
+
     def test_package_size_uses_available_disk_space_not_a_fixed_one_gib_limit(self):
         gib = 1024 ** 3
         budget = _package_extraction_budget(4 * gib)

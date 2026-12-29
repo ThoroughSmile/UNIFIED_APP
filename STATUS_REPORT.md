@@ -107,3 +107,12 @@ The importer route now converts unexpected exceptions into an HTTP 500 JSON resp
 The Windows end-to-end acceptance now installs the published NEW_1 ZIP through the actual FastAPI route, checks CORS preflight from the Tauri origin (`http://tauri.localhost`), selects NEW_1 through the provider API, and then proceeds with real model load/inference, unload and fallback. Backend unit tests separately cover the Tauri preflight and CORS-visible error response. The UI also names the import stage that failed, rather than treating picker, package-install, provider-selection and status-refresh failures as one undifferentiated operation.
 
 This is the relevant acceptance gate for the reported `Failed to fetch` issue; direct runtime-manager tests alone are no longer sufficient.
+
+
+## Raw llama.cpp / IK ZIP import regression — 29 December 2026
+
+A later integration change removed `_synthesize_llama_server_manifest` and the raw-server ZIP tests but left the fallback call in `NativeInferenceRuntimeManager.install_package()`. Any selected ZIP without a root-level `workspace-runtime.json` therefore raised an `AttributeError` before package classification. The earlier NEW_1 acceptance did not catch this because that archive supplies its own Workspace manifest and bypasses the fallback.
+
+The compatibility helper has been restored. It converts a plain llama.cpp or IK llama.cpp server ZIP containing exactly one recognised server executable into a verified internal `openai_compatible` manifest. Ambiguous server archives are rejected explicitly; archives without a supported manifest or recognised server executable are rejected as invalid packages rather than failing with an implementation exception. Regression tests cover plain llama.cpp, plain IK llama.cpp, ambiguous server executables, and unsupported ZIPs.
+
+**Verification status:** source and regression tests are committed; Windows/Ubuntu backend CI and the refreshed Windows installer acceptance must pass before treating this correction as released.
