@@ -91,3 +91,6 @@ The importer tests cover raw IK server archives, companion DLLs, OpenAI-compatib
 IK server argument compatibility was checked against the IK llama.cpp parameter reference: `--model`, `--host`, `--port`, `--ctx-size`, `--threads` and `--alias` are documented server parameters. See [IK llama.cpp parameters](https://github.com/ikawrakow/ik_llama.cpp/blob/main/docs/parameters.md).
 
 **Release gate:** do not ask the user to reinstall until Windows package-import acceptance, full backend tests, frontend build, and the consolidated Windows installer all succeed. The NEW_1 import acceptance validates package installation; its first model load still downloads the manifest-pinned native-Q4 model asset and must be exercised separately before declaring full inference operation complete.
+
+
+**CI check correction:** The first Windows run of the real NEW_1 ZIP acceptance step stopped before invoking the importer because that standalone workflow step had not installed Workspace's Python dependencies (`httpx` was missing). The general Windows/Linux suites passed. The installer workflow now installs `backend/requirements.txt` before executing the real-archive import check. This was a CI harness setup failure, not a rejection by the package validator.
