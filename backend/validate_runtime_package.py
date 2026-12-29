@@ -121,60 +121,65 @@ def install_and_select_through_workspace_api(
     workspace_api.native_inference_runtime_manager = native
     workspace_api.llama_runtime_manager = llama
     origin = "http://tauri.localhost"
+    client = TestClient(
+        workspace_api.app,
+        base_url="http://127.0.0.1:8000",
+        raise_server_exceptions=False,
+    )
     try:
-        with TestClient(
-            workspace_api.app,
-            base_url="http://127.0.0.1:8000",
-            raise_server_exceptions=False,
-        ) as client:
-            preflight = client.options(
-                "/api/runtime/native/install",
-                headers={
-                    "Origin": origin,
-                    "Access-Control-Request-Method": "POST",
-                    "Access-Control-Request-Headers": "content-type",
-                },
+        # Do not enter TestClient's context manager here: it runs the app's
+        # startup/shutdown hooks, and the normal shutdown hook stops runtimes.
+        # This validator is testing the API route against already-owned
+        # temporary runtime managers, not starting or stopping the whole app.
+        preflight = client.options(
+            "/api/runtime/native/install",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        if preflight.status_code != 200 or preflight.headers.get("access-control-allow-origin") != origin:
+            raise RuntimeError(
+                "Workspace's desktop-origin CORS preflight failed: "
+                f"HTTP {preflight.status_code}; "
+                f"allow-origin={preflight.headers.get('access-control-allow-origin')!r}; "
+                f"body={preflight.text[:1000]!r}"
             )
-            if preflight.status_code != 200 or preflight.headers.get("access-control-allow-origin") != origin:
-                raise RuntimeError(
-                    "Workspace's desktop-origin CORS preflight failed: "
-                    f"HTTP {preflight.status_code}; "
-                    f"allow-origin={preflight.headers.get('access-control-allow-origin')!r}; "
-                    f"body={preflight.text[:1000]!r}"
-                )
 
-            imported = client.post(
-                "/api/runtime/native/install",
-                headers={"Origin": origin},
-                json={"path": str(archive)},
+        imported = client.post(
+            "/api/runtime/native/install",
+            headers={"Origin": origin},
+            json={"path": str(archive)},
+        )
+        if imported.status_code != 200:
+            raise RuntimeError(
+                "Workspace's custom-package HTTP import route failed: "
+                f"HTTP {imported.status_code}; body={imported.text[:2000]!r}; "
+                f"allow-origin={imported.headers.get('access-control-allow-origin')!r}"
             )
-            if imported.status_code != 200:
-                raise RuntimeError(
-                    "Workspace's custom-package HTTP import route failed: "
-                    f"HTTP {imported.status_code}; body={imported.text[:2000]!r}; "
-                    f"allow-origin={imported.headers.get('access-control-allow-origin')!r}"
-                )
-            payload = imported.json()
-            installed = payload.get("runtime") if isinstance(payload, dict) else None
-            if not isinstance(installed, dict) or not installed.get("installed"):
-                raise RuntimeError(f"Workspace's import API returned an invalid runtime result: {payload!r}")
-            if installed.get("engine_id") != "new1" or installed.get("runtime_protocol") != "workspace_runtime_v1":
-                raise RuntimeError(f"Workspace's import API installed an unexpected package: {installed!r}")
+        payload = imported.json()
+        installed = payload.get("runtime") if isinstance(payload, dict) else None
+        if not isinstance(installed, dict) or not installed.get("installed"):
+            raise RuntimeError(f"Workspace's import API returned an invalid runtime result: {payload!r}")
+        if installed.get("engine_id") != "new1" or installed.get("runtime_protocol") != "workspace_runtime_v1":
+            raise RuntimeError(f"Workspace's import API installed an unexpected package: {installed!r}")
 
-            selected = client.post(
-                "/api/runtime/provider",
-                headers={"Origin": origin},
-                json={"provider": "native_inference"},
+        selected = client.post(
+            "/api/runtime/provider",
+            headers={"Origin": origin},
+            json={"provider": "native_inference"},
+        )
+        if selected.status_code != 200:
+            raise RuntimeError(
+                "Workspace could not select NEW_1 through its HTTP API: "
+                f"HTTP {selected.status_code}; body={selected.text[:2000]!r}"
             )
-            if selected.status_code != 200:
-                raise RuntimeError(
-                    "Workspace could not select NEW_1 through its HTTP API: "
-                    f"HTTP {selected.status_code}; body={selected.text[:2000]!r}"
-                )
-            if native.selected_provider != "native_inference":
-                raise RuntimeError("The Workspace HTTP API did not persist the NEW_1 provider selection.")
-            return installed
+        if native.selected_provider != "native_inference":
+            raise RuntimeError("The Workspace HTTP API did not persist the NEW_1 provider selection.")
+        return installed
     finally:
+        client.close()
         workspace_api.native_inference_runtime_manager = previous_native
         workspace_api.llama_runtime_manager = previous_llama
 
