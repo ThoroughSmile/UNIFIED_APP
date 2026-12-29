@@ -29,9 +29,9 @@ import psutil
 MAX_NATIVE_CONTEXT_TOKENS = 1_048_576
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_PACKAGE_FILES = 4096
-MAX_PACKAGE_FILE_BYTES = 1024 * 1024 * 1024
-MAX_PACKAGE_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
-MAX_RUNTIME_BINARY_BYTES = 1024 * 1024 * 1024
+MAX_ASSET_FILE_BYTES = 1024 * 1024 * 1024
+MAX_ASSET_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+PACKAGE_FREE_SPACE_RESERVE_BYTES = 256 * 1024 * 1024
 SUPPORTED_PROTOCOLS = {"workspace_runtime_v1", "openai_compatible"}
 
 
@@ -53,6 +53,24 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _package_extraction_budget(free_bytes: int) -> int:
+    """Allow packages up to available disk space, retaining a small free-space reserve."""
+    reserve = min(PACKAGE_FREE_SPACE_RESERVE_BYTES, max(0, free_bytes // 20))
+    return max(0, free_bytes - reserve)
+
+
+def _validate_package_extraction_size(total_uncompressed_bytes: int, free_bytes: int) -> int:
+    budget = _package_extraction_budget(free_bytes)
+    if total_uncompressed_bytes > budget:
+        required_gib = total_uncompressed_bytes / (1024 ** 3)
+        available_gib = budget / (1024 ** 3)
+        raise NativeInferenceRuntimeError(
+            f"The selected inference package needs {required_gib:.2f} GiB of extracted space, "
+            f"but only {available_gib:.2f} GiB is available in the Workspace runtime location."
+        )
+    return budget
 
 
 def _is_executable_for_host(path: Path) -> bool:
@@ -262,7 +280,6 @@ class NativeInferenceRuntimeManager:
         files = document.get("files")
         if not isinstance(files, dict) or not files or len(files) > MAX_PACKAGE_FILES:
             return None
-        total = 0
         root_resolved = root.resolve(strict=True)
         for relative, entry in files.items():
             try:
@@ -277,13 +294,9 @@ class NativeInferenceRuntimeManager:
                 isinstance(size, bool)
                 or not isinstance(size, int)
                 or size <= 0
-                or size > MAX_RUNTIME_BINARY_BYTES
                 or not isinstance(digest, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", digest)
             ):
-                return None
-            total += size
-            if total > MAX_PACKAGE_TOTAL_BYTES:
                 return None
             candidate = root / Path(*PurePosixPath(relative).parts)
             try:
@@ -355,15 +368,18 @@ class NativeInferenceRuntimeManager:
                     raise
                 if item.is_dir():
                     continue
-                if item.file_size <= 0 or item.file_size > MAX_PACKAGE_FILE_BYTES:
-                    raise NativeInferenceRuntimeError("The selected inference package contains an oversized file.")
+                if item.file_size <= 0:
+                    raise NativeInferenceRuntimeError("The selected inference package contains an empty or invalid file.")
                 total_uncompressed += item.file_size
-                if total_uncompressed > MAX_PACKAGE_TOTAL_BYTES:
-                    raise NativeInferenceRuntimeError("The selected inference package exceeds the allowed extracted size.")
+            extraction_budget = _validate_package_extraction_size(
+                total_uncompressed,
+                shutil.disk_usage(self.runtime_directory).free,
+            )
             self.runtime_directory.mkdir(parents=True, exist_ok=True)
             staging = Path(tempfile.mkdtemp(prefix=".import-", dir=self.runtime_directory))
             try:
                 seen: set[str] = set()
+                extracted_total = 0
                 for item in entries:
                     if item.is_dir():
                         continue
@@ -383,8 +399,13 @@ class NativeInferenceRuntimeManager:
                             if not chunk:
                                 break
                             written += len(chunk)
-                            if written > item.file_size or written > MAX_PACKAGE_FILE_BYTES:
+                            extracted_total += len(chunk)
+                            if written > item.file_size:
                                 raise NativeInferenceRuntimeError("A package file expanded beyond its declared size.")
+                            if extracted_total > extraction_budget:
+                                raise NativeInferenceRuntimeError(
+                                    "The package expanded beyond the available disk-space budget during extraction."
+                                )
                             destination.write(chunk)
                     if written != item.file_size:
                         raise NativeInferenceRuntimeError("An inference package file was truncated during extraction.")
@@ -462,8 +483,8 @@ class NativeInferenceRuntimeManager:
                     if any(checksums.get(name) != digest for name, digest in required_hashes.items()):
                         return False
                     total = 0
-                    max_file = int(asset.get("max_file_bytes", MAX_PACKAGE_FILE_BYTES))
-                    max_total = int(asset.get("max_total_bytes", MAX_PACKAGE_TOTAL_BYTES))
+                    max_file = int(asset.get("max_file_bytes", MAX_ASSET_FILE_BYTES))
+                    max_total = int(asset.get("max_total_bytes", MAX_ASSET_TOTAL_BYTES))
                     for filename, digest in checksums.items():
                         file_path = folder / filename
                         if file_path.is_symlink() or not file_path.is_file():
@@ -505,8 +526,8 @@ class NativeInferenceRuntimeManager:
                         raise NativeInferenceRuntimeError(f"The {asset_id} checksum file does not match the package declaration.")
                     if any(checksums.get(name) != digest for name, digest in required_hashes.items()):
                         raise NativeInferenceRuntimeError(f"The {asset_id} checksum doesn't match a pinned required file.")
-                    max_file = int(asset.get("max_file_bytes", MAX_PACKAGE_FILE_BYTES))
-                    max_total = int(asset.get("max_total_bytes", MAX_PACKAGE_TOTAL_BYTES))
+                    max_file = int(asset.get("max_file_bytes", MAX_ASSET_FILE_BYTES))
+                    max_total = int(asset.get("max_total_bytes", MAX_ASSET_TOTAL_BYTES))
                     total_downloaded = 0
                     for filename in asset["files"]:
                         digest = hashlib.sha256()

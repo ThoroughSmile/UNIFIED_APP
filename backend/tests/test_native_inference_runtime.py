@@ -15,7 +15,12 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from native_inference_runtime import NativeInferenceRuntimeError, NativeInferenceRuntimeManager
+from native_inference_runtime import (
+    NativeInferenceRuntimeError,
+    NativeInferenceRuntimeManager,
+    _package_extraction_budget,
+    _validate_package_extraction_size,
+)
 
 
 class ModelStoreFixture:
@@ -126,6 +131,19 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(status["runtime_version"], "2.3.1")
         self.assertEqual(status["api_mode"], "workspace_runtime_v1")
         self.assertEqual(status["max_context_length"], 65536)
+
+    def test_openai_compatible_package_protocol_is_accepted(self):
+        self._write_package(protocol="openai_compatible")
+        self.manager.install_package(self.package)
+        self.assertEqual(self.manager.status()["api_mode"], "openai_compatible")
+
+    def test_package_size_uses_available_disk_space_not_a_fixed_one_gib_limit(self):
+        gib = 1024 ** 3
+        budget = _package_extraction_budget(4 * gib)
+        self.assertGreater(budget, 2 * gib)
+        self.assertEqual(_validate_package_extraction_size(2 * gib, 4 * gib), budget)
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "extracted space"):
+            _validate_package_extraction_size(4 * gib, 4 * gib)
 
     def test_package_hash_mismatch_is_rejected(self):
         self._write_package(tamper_after_manifest=True)
