@@ -158,16 +158,25 @@ jobs:
             throw "The built Workspace installer failed its silent installation test with exit code $($install.ExitCode)."
           }
 
-          $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "Local AI Workspace.exe" -File -Recurse |
+          # Tauri uses the Cargo binary target name by default (frontend/src-tauri/Cargo.toml).
+          $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "local-ai-workspace.exe" -File -Recurse |
             Select-Object -First 1
           $sidecar = Get-ChildItem -LiteralPath $installRoot -Filter "workspace-backend*.exe" -File -Recurse |
             Select-Object -First 1
           $llamaServer = Get-ChildItem -LiteralPath $installRoot -Filter "llama-server.exe" -File -Recurse |
             Select-Object -First 1
 
-          if (-not $appExecutable) { throw "The installed package is missing the Local AI Workspace desktop executable." }
-          if (-not $sidecar -or $sidecar.Length -lt 1MB) { throw "The installed package is missing its compiled Workspace backend sidecar." }
-          if (-not $llamaServer -or $llamaServer.Length -lt 1MB) { throw "The installed package is missing its bundled llama.cpp server." }
+          if (-not $appExecutable) {
+            $installedExecutables = @(Get-ChildItem -LiteralPath $installRoot -Filter "*.exe" -File -Recurse -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.FullName })
+            throw "The installed package is missing Tauri's local-ai-workspace.exe binary. Executables found under '$installRoot': $($installedExecutables -join '; ')"
+          }
+          if (-not $sidecar -or $sidecar.Length -lt 1MB) {
+            throw "The installed package is missing its compiled Workspace backend sidecar. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
+          }
+          if (-not $llamaServer -or $llamaServer.Length -lt 1MB) {
+            throw "The installed package is missing its bundled llama.cpp server. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
+          }
 
           $savedLocalAppData = $env:LOCALAPPDATA
           $savedLlamaDirectory = $env:WORKSPACE_BUNDLED_LLAMA_DIR
