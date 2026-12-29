@@ -121,6 +121,7 @@ def exercise_workspace_model_api(
     *,
     expected_backend: str | None,
     label: str,
+    chat_repetitions: int = 1,
 ) -> dict[str, Any]:
     """Load, chat-stream and unload through the same HTTP routes as the Workspace UI."""
     headers = {"Origin": "http://tauri.localhost"}
@@ -168,68 +169,109 @@ def exercise_workspace_model_api(
             f"{label}: live runtime reports {actual_backend!r}, expected {expected_backend!r}."
         )
 
-    started_chat = time.perf_counter()
-    response = client.post(
-        "/api/chat/stream",
-        headers=headers,
-        json={
-            "model": model_id,
-            "messages": [{
-                "role": "user",
-                "content": "Reply with exactly the single word READY. Do not include analysis or explanation.",
-            }],
-            "temperature": 0.0,
-            "top_p": 1.0,
-            "top_k": 1,
-            "repeat_penalty": 1.0,
-            "max_output_tokens": max_output_tokens,
-            "thinking_mode": "off",
-        },
-    )
-    chat_elapsed = time.perf_counter() - started_chat
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"{label}: chat-stream route failed: HTTP {response.status_code}; body={response.text[:3000]!r}"
-        )
+    if not 1 <= chat_repetitions <= 8:
+        raise ValueError("chat_repetitions must be between 1 and 8.")
 
-    response_parts: list[str] = []
-    errors: list[str] = []
+    outputs: list[str] = []
+    chat_elapsed = 0.0
     metrics: dict[str, Any] = {}
-    event_types: list[str] = []
-    for line in response.iter_lines():
-        if not line.startswith("data:"):
-            continue
-        raw = line.partition(":")[2].strip()
-        if not raw:
-            continue
-        try:
-            event = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise RuntimeError(f"{label}: malformed Workspace SSE data: {raw[:500]!r}") from error
-        if not isinstance(event, dict):
-            continue
-        event_type = event.get("type")
-        event_types.append(str(event_type))
-        if event_type == "delta" and isinstance(event.get("content"), str):
-            response_parts.append(event["content"])
-        elif event_type == "error":
-            errors.append(str(event.get("message") or "Unknown stream error"))
-        elif event_type == "done" and event.get("error"):
-            errors.append(str(event["error"]))
-        elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
-            metrics = event["metrics"]
-
-    output = "".join(response_parts).strip()
-    if errors:
-        raise RuntimeError(f"{label}: chat stream reported errors: {errors!r}; events={event_types!r}")
-    if not output:
-        raise RuntimeError(
-            f"{label}: chat stream returned no text. Events={event_types!r}; metrics={metrics!r}"
+    for repetition in range(1, chat_repetitions + 1):
+        started_chat = time.perf_counter()
+        response = client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={
+                "model": model_id,
+                "messages": [{
+                    "role": "user",
+                    "content": "Reply with exactly the single word READY. Do not include analysis or explanation.",
+                }],
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 1,
+                "repeat_penalty": 1.0,
+                "max_output_tokens": max_output_tokens,
+                "thinking_mode": "off",
+            },
         )
-    if "READY" not in output.upper():
-        raise RuntimeError(
-            f"{label}: the model returned text but did not complete the simple READY instruction. "
-            f"Output={output[:1000]!r}; metrics={metrics!r}"
+        repetition_elapsed = time.perf_counter() - started_chat
+        chat_elapsed += repetition_elapsed
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{label}: chat-stream repetition {repetition}/{chat_repetitions} failed: "
+                f"HTTP {response.status_code}; body={response.text[:3000]!r}"
+            )
+
+        response_parts: list[str] = []
+        errors: list[str] = []
+        repetition_metrics: dict[str, Any] = {}
+        event_types: list[str] = []
+        for line in response.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            raw = line.partition(":")[2].strip()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise RuntimeError(
+                    f"{label}: malformed Workspace SSE data on repetition {repetition}: {raw[:500]!r}"
+                ) from error
+            if not isinstance(event, dict):
+                continue
+            event_type = event.get("type")
+            event_types.append(str(event_type))
+            if event_type == "delta" and isinstance(event.get("content"), str):
+                response_parts.append(event["content"])
+            elif event_type == "error":
+                errors.append(str(event.get("message") or "Unknown stream error"))
+            elif event_type == "done" and event.get("error"):
+                errors.append(str(event["error"]))
+            elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
+                repetition_metrics = event["metrics"]
+
+        output = "".join(response_parts).strip()
+        if errors:
+            raise RuntimeError(
+                f"{label}: repetition {repetition}/{chat_repetitions} reported errors: "
+                f"{errors!r}; events={event_types!r}"
+            )
+        if "done" not in event_types:
+            raise RuntimeError(
+                f"{label}: repetition {repetition}/{chat_repetitions} ended without a terminal SSE event; "
+                f"events={event_types!r}"
+            )
+        if not output:
+            raise RuntimeError(
+                f"{label}: repetition {repetition}/{chat_repetitions} returned no text. "
+                f"Events={event_types!r}; metrics={repetition_metrics!r}"
+            )
+        if "READY" not in output.upper():
+            raise RuntimeError(
+                f"{label}: repetition {repetition}/{chat_repetitions} did not complete the READY instruction. "
+                f"Output={output[:1000]!r}; metrics={repetition_metrics!r}"
+            )
+
+        active = manager.status()
+        if not active.get("running") or not active.get("ready") or active.get("active_model") != model_id:
+            raise RuntimeError(
+                f"{label}: runtime became unhealthy after chat repetition {repetition}/{chat_repetitions}: "
+                f"{active!r}"
+            )
+        active_backend = active.get("load_config", {}).get("execution_backend")
+        if expected_backend is not None and active_backend != expected_backend:
+            raise RuntimeError(
+                f"{label}: execution backend changed during inference: "
+                f"{active_backend!r}, expected {expected_backend!r}."
+            )
+
+        outputs.append(output)
+        metrics = repetition_metrics
+        print(
+            f"PASS: {label} chat {repetition}/{chat_repetitions}: "
+            f"elapsed={repetition_elapsed:.3f}s, output={output!r}, metrics={repetition_metrics!r}",
+            flush=True,
         )
 
     unloaded = client.post(
@@ -246,14 +288,17 @@ def exercise_workspace_model_api(
 
     print(
         f"PASS: {label}: load={load_result.get('load_time_seconds')}s, "
-        f"chat_elapsed={chat_elapsed:.3f}s, output={output!r}, metrics={metrics!r}",
+        f"chat_runs={len(outputs)}, total_chat_elapsed={chat_elapsed:.3f}s, "
+        f"last_output={outputs[-1]!r}",
         flush=True,
     )
     return {
         "load": load_result,
         "load_elapsed_seconds": load_elapsed,
         "chat_elapsed_seconds": chat_elapsed,
-        "text": output,
+        "chat_runs": len(outputs),
+        "outputs": outputs,
+        "text": outputs[-1],
         "metrics": metrics,
     }
 
@@ -325,11 +370,13 @@ def install_and_select_through_workspace_api(
             client, native, native_model_id, context_length, max_output_tokens,
             expected_backend="native_q4",
             label="NEW_1 native Qwen3.5 0.8B Q4",
+            chat_repetitions=4,
         )
         fallback_result = exercise_workspace_model_api(
             client, native, fallback_model_id, context_length, max_output_tokens,
             expected_backend="llama.cpp",
             label="NEW_1 general llama.cpp Qwen3.5 4B fallback",
+            chat_repetitions=2,
         )
 
         selected = client.post(
@@ -346,6 +393,7 @@ def install_and_select_through_workspace_api(
             client, llama, native_model_id, context_length, max_output_tokens,
             expected_backend=None,
             label="Workspace default bundled llama.cpp",
+            chat_repetitions=2,
         )
         return {
             "installed": installed,
