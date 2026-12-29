@@ -463,18 +463,75 @@ class NativeInferenceRuntimeManager:
             entries = archive.infolist()
             if not entries or len(entries) > MAX_PACKAGE_FILES + 64:
                 raise NativeInferenceRuntimeError("The selected inference package contains an invalid number of files.")
-            total_uncompressed = 0
+
+            # GitHub's Code > Download ZIP archive wraps the repository in one
+            # directory (for example NEW_1-main/). Normalize that one unambiguous
+            # prefix so a repository snapshot can carry an importable package.
+            normalized_entries: list[tuple[zipfile.ZipInfo, str]] = []
             for item in entries:
                 if item.flag_bits & 0x1:
                     raise NativeInferenceRuntimeError("Encrypted inference packages are not supported.")
                 mode = (item.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise NativeInferenceRuntimeError("Inference packages cannot contain symbolic links.")
-                try:
-                    self._zip_member_path(item.filename)
-                except NativeInferenceRuntimeError:
-                    raise
+                normalized_entries.append((item, self._zip_member_path(item.filename)))
+
+            file_entries = [(item, relative) for item, relative in normalized_entries if not item.is_dir()]
+            file_roots = {
+                PurePosixPath(relative).parts[0]
+                for _item, relative in file_entries
+                if PurePosixPath(relative).parts
+            }
+            if (
+                len(file_roots) == 1
+                and file_entries
+                and all(len(PurePosixPath(relative).parts) > 1 for _item, relative in file_entries)
+            ):
+                root_prefix = next(iter(file_roots))
+                normalized_entries = [
+                    (item, relative[len(root_prefix) + 1:] if relative.startswith(root_prefix + "/") else relative)
+                    for item, relative in normalized_entries
+                    if not (item.is_dir() and relative == root_prefix)
+                ]
+                if any(not relative for _item, relative in normalized_entries):
+                    raise NativeInferenceRuntimeError("The source archive has an invalid top-level directory layout.")
+
+            normalized_files: dict[str, zipfile.ZipInfo] = {}
+            for item, relative in normalized_entries:
                 if item.is_dir():
+                    continue
+                if relative in normalized_files:
+                    raise NativeInferenceRuntimeError("The selected inference package contains duplicate paths.")
+                normalized_files[relative] = item
+
+            # A repository ZIP can contain source, docs and tests in addition to
+            # the engine. The manifest is the installation boundary: extract
+            # only itself and the payload files it explicitly hashes.
+            selected_paths: set[str] | None = None
+            manifest_item = normalized_files.get("workspace-runtime.json")
+            if manifest_item is not None:
+                if manifest_item.file_size <= 0 or manifest_item.file_size > MAX_MANIFEST_BYTES:
+                    raise NativeInferenceRuntimeError("The Workspace runtime manifest has an invalid size.")
+                selected_paths = {"workspace-runtime.json"}
+                try:
+                    with archive.open(manifest_item, "r") as manifest_stream:
+                        manifest_document = json.loads(manifest_stream.read(MAX_MANIFEST_BYTES + 1).decode("utf-8"))
+                except (OSError, UnicodeError, ValueError, TypeError, zipfile.BadZipFile, RuntimeError) as error:
+                    raise NativeInferenceRuntimeError(f"The Workspace runtime manifest is unreadable: {error}") from error
+                declared_files = manifest_document.get("files") if isinstance(manifest_document, dict) else None
+                if isinstance(declared_files, dict):
+                    for declared_path in declared_files:
+                        selected_paths.add(_safe_package_path(declared_path))
+                    missing_files = sorted(selected_paths.difference(normalized_files))
+                    if missing_files:
+                        raise NativeInferenceRuntimeError(
+                            "The selected ZIP is missing manifest-declared engine files: "
+                            + ", ".join(missing_files[:8])
+                        )
+
+            total_uncompressed = 0
+            for relative, item in normalized_files.items():
+                if selected_paths is not None and relative not in selected_paths:
                     continue
                 if item.file_size <= 0:
                     raise NativeInferenceRuntimeError("The selected inference package contains an empty or invalid file.")
@@ -488,10 +545,9 @@ class NativeInferenceRuntimeManager:
             try:
                 seen: set[str] = set()
                 extracted_total = 0
-                for item in entries:
-                    if item.is_dir():
+                for item, relative in normalized_entries:
+                    if item.is_dir() or (selected_paths is not None and relative not in selected_paths):
                         continue
-                    relative = self._zip_member_path(item.filename)
                     if relative in seen:
                         raise NativeInferenceRuntimeError("The selected inference package contains duplicate paths.")
                     seen.add(relative)

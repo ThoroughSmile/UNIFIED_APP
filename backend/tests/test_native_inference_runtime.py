@@ -132,6 +132,29 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(status["api_mode"], "workspace_runtime_v1")
         self.assertEqual(status["max_context_length"], 65536)
 
+    def test_imports_github_source_zip_with_single_top_level_folder(self):
+        manifest = self._write_package()
+        with zipfile.ZipFile(self.package, "r") as source:
+            members = [(item.filename, source.read(item)) for item in source.infolist()]
+
+        github_archive = self.root / "NEW_1-main.zip"
+        with zipfile.ZipFile(github_archive, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("NEW_1-main/", b"")
+            for name, payload in members:
+                archive.writestr("NEW_1-main/" + name, payload)
+            archive.writestr("NEW_1-main/README.md", b"Repository source snapshot")
+            archive.writestr("NEW_1-main/src/placeholder.cpp", b"source file")
+
+        self.manager.install_package(github_archive)
+        status = self.manager.status()
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["engine_id"], manifest["engine_id"])
+        installed_root = self.manager._current_directory()
+        self.assertIsNotNone(installed_root)
+        self.assertTrue((installed_root / "bin" / f"engine-host{self.extension}").is_file())
+        self.assertFalse((installed_root / "README.md").exists())
+        self.assertFalse((installed_root / "src").exists())
+
     def test_openai_compatible_package_protocol_is_accepted(self):
         self._write_package(protocol="openai_compatible")
         self.manager.install_package(self.package)
