@@ -419,7 +419,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         )
         self._install_qwen35_profile()
         self.manager.process_factory = Mock()
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "architecture 'llama'"):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "declares 'llama'"):
             self.manager.start_model("unrelated.gguf")
         self.manager.process_factory.assert_not_called()
 
