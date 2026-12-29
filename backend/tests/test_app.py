@@ -1740,11 +1740,41 @@ class NativeInferenceRuntimeApiTests(unittest.TestCase):
         ) as install:
             response = self.client.post(
                 "/api/runtime/native/install",
+                headers={"Origin": "http://tauri.localhost"},
                 json={"path": "C:/packages/custom-engine.zip"},
             )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://tauri.localhost")
         self.assertEqual(response.json()["runtime"]["runtime_version"], "0.1.0-test")
         install.assert_called_once_with("C:/packages/custom-engine.zip")
+
+    def test_custom_zip_import_supports_tauri_json_cors_preflight(self):
+        response = self.client.options(
+            "/api/runtime/native/install",
+            headers={
+                "Origin": "http://tauri.localhost",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://tauri.localhost")
+        self.assertIn("POST", response.headers.get("access-control-allow-methods", ""))
+
+    def test_unexpected_custom_package_import_errors_return_cors_visible_json(self):
+        with patch.object(
+            workspace_module.native_inference_runtime_manager,
+            "install_package",
+            side_effect=RuntimeError("simulated package extraction failure"),
+        ):
+            response = self.client.post(
+                "/api/runtime/native/install",
+                headers={"Origin": "http://tauri.localhost"},
+                json={"path": "C:/packages/custom-engine.zip"},
+            )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "http://tauri.localhost")
+        self.assertIn("simulated package extraction failure", response.json()["detail"])
 
     def test_native_runtime_can_be_selected_only_when_both_runtimes_are_stopped(self):
         stopped = {"running": False, "installed": True}

@@ -96,3 +96,14 @@ A local Windows 10 source build reached the Tauri package build script, successf
 The release launcher defined a `-Jobs` limit but did not pass it through to Cargo for the Tauri app build. Cargo therefore selected its own logical-CPU parallelism, which can differ substantially between a hosted Windows runner and a laptop. The launcher now caps Tauri/Cargo compilation at two jobs by default. When the transcript contains the specific access-violation code, it automatically cleans release artifacts and retries once with a single Cargo job. Other build errors still fail immediately and are not masked.
 
 Windows CI validates the script PowerShell syntax and guards the new job-limit/retry behavior. The hosted Windows installer workflow still performs a fresh full build and the production-manager inference acceptance. A hosted build cannot reproduce every local Windows 10 environment; if the access violation persists after the serial retry, inspect the full `build-windows-release.log` and Windows Application Error event for the faulting module/offset before changing dependency versions.
+
+
+## Custom inference ZIP import: real desktop API acceptance — 29 December 2026
+
+The prior release gate imported NEW_1 by calling the production runtime manager directly. That validated ZIP extraction, manifest/hash checks and installation, but it did not exercise the API route invoked by the Tauri file-picker UI. The frontend operation consists of a POST to `/api/runtime/native/install`, a second POST selecting `native_inference`, and a status refresh.
+
+The importer route now converts unexpected exceptions into an HTTP 500 JSON response and prints the full traceback to the backend log. This prevents an internal exception from being converted by the outer server-error middleware into a response without CORS headers, which Chromium can report only as `Failed to fetch`. Expected package validation errors remain HTTP 422.
+
+The Windows end-to-end acceptance now installs the published NEW_1 ZIP through the actual FastAPI route, checks CORS preflight from the Tauri origin (`http://tauri.localhost`), selects NEW_1 through the provider API, and then proceeds with real model load/inference, unload and fallback. Backend unit tests separately cover the Tauri preflight and CORS-visible error response. The UI also names the import stage that failed, rather than treating picker, package-install, provider-selection and status-refresh failures as one undifferentiated operation.
+
+This is the relevant acceptance gate for the reported `Failed to fetch` issue; direct runtime-manager tests alone are no longer sufficient.

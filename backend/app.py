@@ -965,6 +965,14 @@ async def install_native_runtime(request: NativeRuntimeInstallRequest) -> dict:
         return {"success": True, "runtime": status}
     except NativeInferenceRuntimeError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        # Keep unexpected importer failures inside FastAPI's normal JSON/CORS
+        # response path. An unhandled exception is converted by the outer
+        # server-error middleware, which can omit CORS headers and appear to
+        # the Tauri WebView as the unhelpful browser error "Failed to fetch".
+        traceback.print_exc()
+        detail = f"Unexpected {type(error).__name__} while installing the custom inference package: {error}"
+        raise HTTPException(status_code=500, detail=detail) from error
 
 
 @app.post("/api/runtime/provider")

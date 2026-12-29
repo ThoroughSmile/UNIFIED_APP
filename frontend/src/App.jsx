@@ -1110,6 +1110,7 @@ export default function App() {
 
   async function importNativeRuntimePackage() {
     if (nativeRuntimeBusy || connection.runtime?.running || providerBusy) return;
+    let stage = "opening the package picker";
     try {
       const selected = await open({
         multiple: false,
@@ -1119,14 +1120,17 @@ export default function App() {
       if (typeof selected !== "string" || !selected) return;
       setNativeRuntimeBusy(true);
       setStatusMessage("Verifying and installing the custom inference engine…");
+      stage = "sending the selected ZIP to the local Workspace backend";
       const result = await apiJson("/api/runtime/native/install", {
         method: "POST",
         body: JSON.stringify({ path: selected }),
       });
+      stage = "selecting the installed custom inference engine";
       await apiJson("/api/runtime/provider", {
         method: "POST",
         body: JSON.stringify({ provider: "native_inference" }),
       });
+      stage = "refreshing Workspace runtime status";
       await refreshConnection();
       setStatusMessage(
         (result.runtime?.engine_name || "Custom inference engine")
@@ -1134,7 +1138,9 @@ export default function App() {
         + " installed and selected.",
       );
     } catch (error) {
-      setStatusMessage("Could not install the custom inference engine: " + error.message);
+      setStatusMessage(
+        "Could not install the custom inference engine while " + stage + ": " + error.message,
+      );
     } finally {
       setNativeRuntimeBusy(false);
     }

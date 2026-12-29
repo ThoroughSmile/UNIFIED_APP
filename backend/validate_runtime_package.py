@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from fastapi.testclient import TestClient
+
+import app as workspace_api
 
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
@@ -105,6 +108,75 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
 
 def run_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return asyncio.run(collect_stream(adapter, payload))
+
+
+def install_and_select_through_workspace_api(
+    native: NativeInferenceRuntimeManager,
+    llama: LlamaCppRuntimeManager,
+    archive: Path,
+) -> dict[str, Any]:
+    """Exercise the real FastAPI route and desktop CORS origin used by Tauri."""
+    previous_native = workspace_api.native_inference_runtime_manager
+    previous_llama = workspace_api.llama_runtime_manager
+    workspace_api.native_inference_runtime_manager = native
+    workspace_api.llama_runtime_manager = llama
+    origin = "http://tauri.localhost"
+    try:
+        with TestClient(
+            workspace_api.app,
+            base_url="http://127.0.0.1:8000",
+            raise_server_exceptions=False,
+        ) as client:
+            preflight = client.options(
+                "/api/runtime/native/install",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type",
+                },
+            )
+            if preflight.status_code != 200 or preflight.headers.get("access-control-allow-origin") != origin:
+                raise RuntimeError(
+                    "Workspace's desktop-origin CORS preflight failed: "
+                    f"HTTP {preflight.status_code}; "
+                    f"allow-origin={preflight.headers.get('access-control-allow-origin')!r}; "
+                    f"body={preflight.text[:1000]!r}"
+                )
+
+            imported = client.post(
+                "/api/runtime/native/install",
+                headers={"Origin": origin},
+                json={"path": str(archive)},
+            )
+            if imported.status_code != 200:
+                raise RuntimeError(
+                    "Workspace's custom-package HTTP import route failed: "
+                    f"HTTP {imported.status_code}; body={imported.text[:2000]!r}; "
+                    f"allow-origin={imported.headers.get('access-control-allow-origin')!r}"
+                )
+            payload = imported.json()
+            installed = payload.get("runtime") if isinstance(payload, dict) else None
+            if not isinstance(installed, dict) or not installed.get("installed"):
+                raise RuntimeError(f"Workspace's import API returned an invalid runtime result: {payload!r}")
+            if installed.get("engine_id") != "new1" or installed.get("runtime_protocol") != "workspace_runtime_v1":
+                raise RuntimeError(f"Workspace's import API installed an unexpected package: {installed!r}")
+
+            selected = client.post(
+                "/api/runtime/provider",
+                headers={"Origin": origin},
+                json={"provider": "native_inference"},
+            )
+            if selected.status_code != 200:
+                raise RuntimeError(
+                    "Workspace could not select NEW_1 through its HTTP API: "
+                    f"HTTP {selected.status_code}; body={selected.text[:2000]!r}"
+                )
+            if native.selected_provider != "native_inference":
+                raise RuntimeError("The Workspace HTTP API did not persist the NEW_1 provider selection.")
+            return installed
+    finally:
+        workspace_api.native_inference_runtime_manager = previous_native
+        workspace_api.llama_runtime_manager = previous_llama
 
 
 def print_result(label: str, load_seconds: float, result: dict[str, Any], threads: int, context: int) -> None:
@@ -217,17 +289,11 @@ def main() -> int:
             if llama.status().get("running"):
                 raise RuntimeError("Bundled llama.cpp did not unload cleanly.")
 
-            installed = native.install_package(archive)
-            if (
-                not installed.get("installed")
-                or installed.get("engine_id") != "new1"
-                or installed.get("runtime_protocol") != "workspace_runtime_v1"
-            ):
-                raise RuntimeError(f"The published NEW_1 runtime was not installed as expected: {installed}")
-
-            native.select_provider("native_inference")
-            if native.selected_provider != "native_inference":
-                raise RuntimeError("Workspace did not select NEW_1 after installing its runtime package.")
+            installed = install_and_select_through_workspace_api(native, llama, archive)
+            print(
+                "PASS: the real Workspace HTTP import route accepted the published NEW_1 ZIP "
+                "from the Tauri desktop origin, passed CORS preflight, and selected the provider."
+            )
             native_load = native.start_model(
                 model_id,
                 context_length=args.context_length,
