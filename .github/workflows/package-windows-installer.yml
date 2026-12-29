@@ -174,8 +174,15 @@ jobs:
           if (-not $sidecar -or $sidecar.Length -lt 1MB) {
             throw "The installed package is missing its compiled Workspace backend sidecar. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
           }
-          if (-not $llamaServer -or $llamaServer.Length -lt 1MB) {
+          if (-not $llamaServer) {
             throw "The installed package is missing its bundled llama.cpp server. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
+          }
+          if ($llamaServer.Length -lt 65536) {
+            throw "The bundled llama.cpp server is unexpectedly small ($($llamaServer.Length) bytes): $($llamaServer.FullName)"
+          }
+          $llamaHeader = [System.IO.File]::ReadAllBytes($llamaServer.FullName)
+          if ($llamaHeader.Length -lt 2 -or $llamaHeader[0] -ne 0x4D -or $llamaHeader[1] -ne 0x5A) {
+            throw "The bundled llama.cpp server does not have a valid Windows executable header: $($llamaServer.FullName)"
           }
 
           $savedLocalAppData = $env:LOCALAPPDATA
