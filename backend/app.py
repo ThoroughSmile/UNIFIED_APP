@@ -2767,6 +2767,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "visible_output_tokens": visible_output_tokens,
             "prompt_processing_ms": round(prompt_ms, 1) if prompt_ms is not None else None,
             "prompt_processing_estimated": prompt_processing_estimated,
+            "timing_precision": usage.get("timing_precision"),
             "prompt_tokens_per_second": prompt_tokens_per_second,
             "time_to_first_token_ms": time_to_first_ms,
             "generation_duration_ms": generation_ms,

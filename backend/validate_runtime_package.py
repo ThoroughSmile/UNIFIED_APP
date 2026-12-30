@@ -372,7 +372,8 @@ def exercise_workspace_model_api(
                 )
             if sampled_metrics.get("timing_precision") != "engine_measured":
                 raise RuntimeError(
-                    f"{label}: {case_name} did not report engine-measured timings: {sampled_metrics!r}"
+                    f"{label}: {case_name} did not report engine-measured timings: "
+                    f"output={sampled_output!r}; metrics={sampled_metrics!r}"
                 )
             if sampled_metrics.get("prompt_processing_estimated") is not False:
                 raise RuntimeError(
