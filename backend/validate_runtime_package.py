@@ -151,8 +151,8 @@ def exercise_workspace_model_api(
         "context_length": context_length,
         "reasoning_budget": 0,
         "concurrent_predictions": 1,
-        "batch_size": 512,
-        "ubatch_size": 128,
+        "batch_size": 256,
+        "ubatch_size": 64,
     }
     validation = client.post("/api/models/validate", headers=headers, json=load_options)
     if validation.status_code != 200:

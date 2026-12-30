@@ -2308,7 +2308,7 @@ export default function App() {
                       <button className="button secondary" type="button" onClick={renameSelectedModel} disabled={modelBusy}>
                         {currentModel.is_renamed ? "Rename" : "Set display name"}
                       </button>
-                      {modelLoading && connection.runtime_provider !== "native_inference" ? (
+                      {modelLoading ? (
                         <button className="button stop-button" type="button" onClick={cancelModelLoad}>
                           Stop loading
                         </button>

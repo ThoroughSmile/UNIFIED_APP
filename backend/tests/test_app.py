@@ -1089,6 +1089,47 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], "qwen-test.gguf")
         self.assertEqual(start.call_args.kwargs["context_length"], 4096)
 
+    def test_custom_runtime_load_cancel_route_signals_native_manager(self):
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "native_inference"),
+            patch.object(
+                workspace_module.native_inference_runtime_manager,
+                "cancel_load",
+                return_value={"cancelling": True, "message": "Stopping custom model load."},
+            ) as cancel,
+        ):
+            response = self.client.post("/api/models/load/cancel")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["cancelling"])
+        cancel.assert_called_once_with()
+
+    def test_load_progress_route_dispatches_to_both_runtime_providers(self):
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "native_inference"),
+            patch.object(
+                workspace_module.native_inference_runtime_manager,
+                "load_progress",
+                return_value={"active": True, "stage": "downloading", "message": "Downloading weights"},
+            ) as native_progress,
+        ):
+            native_response = self.client.get("/api/runtime/load-progress")
+        self.assertEqual(native_response.status_code, 200, native_response.text)
+        self.assertEqual(native_response.json()["stage"], "downloading")
+        native_progress.assert_called_once_with()
+
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
+            patch.object(
+                workspace_module.llama_runtime_manager,
+                "load_progress",
+                return_value={"active": True, "stage": "starting_engine", "message": "Loading GGUF"},
+            ) as llama_progress,
+        ):
+            llama_response = self.client.get("/api/runtime/load-progress")
+        self.assertEqual(llama_response.status_code, 200, llama_response.text)
+        self.assertEqual(llama_response.json()["stage"], "starting_engine")
+        llama_progress.assert_called_once_with()
+
     def test_model_unload_stops_only_the_active_workspace_managed_model(self):
         runtime = {
             "provider": "llama.cpp", "runtime_version": "b13382",

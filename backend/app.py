@@ -1142,10 +1142,7 @@ async def hardware_gpus() -> dict:
 @app.post("/api/models/load/cancel")
 async def cancel_model_load() -> dict:
     if native_inference_runtime_manager.selected_provider == "native_inference":
-        raise HTTPException(
-            status_code=409,
-            detail="The selected inference provider does not expose a Workspace-managed model-load cancellation control.",
-        )
+        return {"success": True, **native_inference_runtime_manager.cancel_load()}
     return {"success": True, **llama_runtime_manager.cancel_startup()}
 
 
@@ -1196,10 +1193,10 @@ async def validate_model(request: ModelLoadRequest) -> dict:
 
 @app.get("/api/runtime/load-progress")
 def runtime_load_progress() -> dict:
-    """Read custom-engine download/startup progress without taking its model lock."""
+    """Read model download/startup progress without taking either runtime lock."""
     if native_inference_runtime_manager.selected_provider == "native_inference":
         return native_inference_runtime_manager.load_progress()
-    return {"active": False, "stage": "idle", "message": "No custom engine load is in progress."}
+    return llama_runtime_manager.load_progress()
 
 
 @app.post("/api/models/load")

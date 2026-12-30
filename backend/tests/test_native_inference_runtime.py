@@ -357,6 +357,21 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             max_total_bytes=2048,
         ))
 
+    def test_native_load_progress_and_cancel_are_independent_of_runtime_lock(self):
+        import threading
+
+        self.manager._load_cancel_event = threading.Event()
+        self.manager._set_load_progress(active=True, stage="downloading", message="Downloading weights…")
+        progress = self.manager.load_progress()
+        self.assertTrue(progress["active"])
+        self.assertEqual(progress["stage"], "downloading")
+        result = self.manager.cancel_load()
+        self.assertTrue(result["cancelling"])
+        self.assertTrue(self.manager._load_cancel_event.is_set())
+
+    def test_native_cancel_reports_no_active_load(self):
+        self.assertFalse(self.manager.cancel_load()["cancelling"])
+
     def test_archive_without_workspace_manifest_or_supported_server_is_rejected_cleanly(self):
         package = self.root / "unsupported-engine.zip"
         with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:

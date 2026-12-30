@@ -505,6 +505,7 @@ class NativeInferenceRuntimeManager:
         self._load_started_at: float | None = None
         self._last_model_load_time_ms: float | None = None
         self._last_error: str | None = None
+        self._load_cancel_event: threading.Event | None = None
 
         for directory in (self.runtime_directory, self.versions_directory, self.logs_directory):
             directory.mkdir(parents=True, exist_ok=True)
@@ -1232,6 +1233,19 @@ class NativeInferenceRuntimeManager:
             result.setdefault("elapsed_seconds", 0.0)
         return result
 
+    def _publish_load_progress(self, **changes: Any) -> None:
+        self._set_load_progress(**changes)
+        event = self._load_cancel_event
+        if event is not None and event.is_set():
+            raise NativeInferenceRuntimeError("Model loading was cancelled.")
+
+    def cancel_load(self) -> dict[str, Any]:
+        event = self._load_cancel_event
+        if event is None:
+            return {"cancelling": False, "message": "No custom model load is currently starting."}
+        event.set()
+        return {"cancelling": True, "message": "Stopping the custom model load."}
+
     def _free_loopback_port(self) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", 0))
@@ -1466,18 +1480,23 @@ class NativeInferenceRuntimeManager:
                 )
             validation = self.validate_model(model_id, context_length=context_length)
             if self._is_process_running():
-                if self._model_id == model_id:
-                    return {
-                        "model_id": model_id,
-                        "load_time_seconds": 0.0,
-                        "load_config": dict(self._load_config),
-                        "already_loaded": True,
-                    }
-                raise NativeInferenceRuntimeError("Unload the currently loaded model before loading another model.")
+                if self._probe_health():
+                    if self._model_id == model_id:
+                        return {
+                            "model_id": model_id,
+                            "load_time_seconds": 0.0,
+                            "load_config": dict(self._load_config),
+                            "already_loaded": True,
+                        }
+                    raise NativeInferenceRuntimeError("Unload the currently loaded model before loading another model.")
+                self._last_error = "The custom inference server is running but no longer healthy; restarting it."
+                self._stop_owned_process()
 
             load_started = time.monotonic()
             self._load_started_at = load_started
-            self._set_load_progress(
+            load_cancel_event = threading.Event()
+            self._load_cancel_event = load_cancel_event
+            self._publish_load_progress(
                 active=True,
                 stage="preparing_assets",
                 message="Preparing model assets and inference engine…",
@@ -1487,7 +1506,7 @@ class NativeInferenceRuntimeManager:
             execution_backend = validation["execution_backend"]
             try:
                 if execution_backend == "native_q4":
-                    assets = self._ensure_manifest_assets(manifest, progress_callback=self._set_load_progress)
+                    assets = self._ensure_manifest_assets(manifest, progress_callback=self._publish_load_progress)
                     launch_spec = manifest["arguments"]
                 elif execution_backend == "llama.cpp":
                     assets = {}
@@ -1504,7 +1523,13 @@ class NativeInferenceRuntimeManager:
                 self._last_model_load_time_ms = round(elapsed * 1000, 1)
                 self._set_load_progress(active=False, stage="failed", message=str(error), load_time_seconds=round(elapsed, 3))
                 self._load_started_at = None
+                self._load_cancel_event = None
                 raise
+            if load_cancel_event.is_set():
+                self._set_load_progress(active=False, stage="cancelled", message="Model loading was cancelled.")
+                self._load_started_at = None
+                self._load_cancel_event = None
+                raise NativeInferenceRuntimeError("Model loading was cancelled.")
             executable = (root / Path(*PurePosixPath(manifest["executable"]).parts)).resolve(strict=True)
             if not executable.is_file() or not executable.is_relative_to(root.resolve(strict=True)):
                 raise NativeInferenceRuntimeError("The custom engine executable path is invalid.")
@@ -1573,10 +1598,12 @@ class NativeInferenceRuntimeManager:
                     "fallback_reason": validation.get("fallback_reason"),
                 }
                 self._last_error = None
-                self._set_load_progress(active=True, stage="starting_engine", message="Starting inference server…")
+                self._publish_load_progress(active=True, stage="starting_engine", message="Starting inference server…")
                 self._write_process_record()
                 deadline = time.monotonic() + self.startup_timeout
                 while time.monotonic() < deadline:
+                    if load_cancel_event.is_set():
+                        raise NativeInferenceRuntimeError("Model loading was cancelled.")
                     if not self._is_process_running():
                         raise NativeInferenceRuntimeError(
                             "The custom inference server exited while loading the model. Recent log output: "
@@ -1587,6 +1614,7 @@ class NativeInferenceRuntimeManager:
                         self._last_model_load_time_ms = round(elapsed * 1000, 1)
                         self._set_load_progress(active=False, stage="ready", message="Model is ready.", load_time_seconds=round(elapsed, 3))
                         self._load_started_at = None
+                        self._load_cancel_event = None
                         return {
                             "model_id": model_id,
                             "load_time_seconds": round(elapsed, 3),
@@ -1604,6 +1632,7 @@ class NativeInferenceRuntimeManager:
                 self._last_model_load_time_ms = round(elapsed * 1000, 1)
                 self._set_load_progress(active=False, stage="failed", message=str(error), load_time_seconds=round(elapsed, 3))
                 self._load_started_at = None
+                self._load_cancel_event = None
                 self.stop()
                 if isinstance(error, NativeInferenceRuntimeError):
                     raise
@@ -1655,6 +1684,7 @@ class NativeInferenceRuntimeManager:
             self._process_arguments = []
             self._load_config = {}
             self._load_started_at = None
+            self._load_cancel_event = None
             self.process_state_path.unlink(missing_ok=True)
             if self._log_handle is not None:
                 try:

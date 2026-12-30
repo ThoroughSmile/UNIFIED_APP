@@ -303,6 +303,12 @@ class LlamaCppRuntimeManager:
         self.process_factory = process_factory
         self.sleep = sleep
         self._lock = threading.RLock()
+        self._load_progress_lock = threading.Lock()
+        self._load_progress_state: dict[str, Any] = {
+            "active": False,
+            "stage": "idle",
+            "message": "No model load is in progress.",
+        }
         self._process: Any = None
         self._process_is_psutil = False
         self._log_handle: Any = None
@@ -1113,6 +1119,24 @@ class LlamaCppRuntimeManager:
             arguments.extend(["--reasoning-budget", str(reasoning_budget)])
         return arguments
 
+    def _set_load_progress(self, **changes: Any) -> None:
+        with self._load_progress_lock:
+            if changes.get("active") is True and not self._load_progress_state.get("_started_at"):
+                self._load_progress_state["_started_at"] = time.monotonic()
+            self._load_progress_state.update(changes)
+            if changes.get("active") is False:
+                self._load_progress_state.pop("_started_at", None)
+
+    def load_progress(self) -> dict[str, Any]:
+        with self._load_progress_lock:
+            result = dict(self._load_progress_state)
+        started_at = result.pop("_started_at", None)
+        if result.get("active") and isinstance(started_at, (int, float)):
+            result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
+        else:
+            result.setdefault("elapsed_seconds", 0.0)
+        return result
+
     def start_model(
         self,
         model_id: str,
@@ -1173,6 +1197,12 @@ class LlamaCppRuntimeManager:
             )
             startup_cancel_event = threading.Event()
             self._startup_cancel_event = startup_cancel_event
+            self._set_load_progress(
+                active=True,
+                stage="starting_engine",
+                message="Starting llama.cpp CPU engine and loading model…",
+                model_id=model_id,
+            )
             try:
                 self._log_handle = log_path.open("w", encoding="utf-8", errors="replace")
                 self._log_handle.write(
@@ -1254,6 +1284,7 @@ class LlamaCppRuntimeManager:
                             raise LlamaRuntimeError("Model loading was cancelled.")
                         elapsed = time.monotonic() - (self._load_started_at or time.monotonic())
                         self._last_model_load_time_ms = round(elapsed * 1000, 1)
+                        self._set_load_progress(active=False, stage="ready", message="llama.cpp model is ready.", load_time_seconds=round(elapsed, 3))
                         return {
                             "model_id": model_id,
                             "load_time_seconds": round(elapsed, 3),
@@ -1279,6 +1310,16 @@ class LlamaCppRuntimeManager:
                 )
             except Exception as error:
                 self._last_error = str(error)
+                elapsed = (
+                    time.monotonic() - self._load_started_at
+                    if self._load_started_at is not None else 0.0
+                )
+                self._set_load_progress(
+                    active=False,
+                    stage="failed",
+                    message=str(error),
+                    load_time_seconds=round(max(0.0, elapsed), 3),
+                )
                 self._stop_owned_process()
                 if isinstance(error, LlamaRuntimeError):
                     raise
