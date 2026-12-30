@@ -2345,12 +2345,10 @@ export default function App() {
                       <input
                         type="number"
                         min="1"
-                        max={connection.runtime_provider === "native_inference" ? "4096" : "32768"}
+                        max="32768"
                         value={currentModelSettings.maxOutputTokens}
                         onChange={(event) => updateModelSettings({
-                          maxOutputTokens: connection.runtime_provider === "native_inference"
-                            ? String(Math.min(4096, Math.max(1, Number(event.target.value) || 1)))
-                            : event.target.value,
+                          maxOutputTokens: event.target.value,
                         })}
                       />
                     </label>
