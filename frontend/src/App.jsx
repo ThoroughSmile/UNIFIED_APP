@@ -1738,10 +1738,27 @@ export default function App() {
         const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
-        if (event.type === "delta") {
-          answer += event.content || "";
-          if (event.content && firstOutputAt === null) firstOutputAt = performance.now();
+        if (event.type === "delta" || event.type === "text_delta") {
+          const fragment = event.content || "";
+          answer += fragment;
+          if (fragment && firstOutputAt === null) firstOutputAt = performance.now();
           updateChatMessage(assistantMessage.id, { content: answer });
+        } else if (event.type === "replace") {
+          answer = typeof event.content === "string" ? event.content : "";
+          if (answer && firstOutputAt === null) firstOutputAt = performance.now();
+          updateChatMessage(assistantMessage.id, { content: answer });
+        } else if (event.type === "finished") {
+          const finalAnswer = typeof event.message === "string"
+            ? event.message
+            : (typeof event.output?.text === "string"
+              ? event.output.text
+              : (typeof event.choices?.[0]?.message?.content === "string"
+                ? event.choices[0].message.content : ""));
+          if (finalAnswer && finalAnswer !== answer) {
+            answer = finalAnswer;
+            if (firstOutputAt === null) firstOutputAt = performance.now();
+            updateChatMessage(assistantMessage.id, { content: answer });
+          }
         } else if (event.type === "reasoning") {
           thought += event.content || "";
           if (event.content && firstOutputAt === null) firstOutputAt = performance.now();

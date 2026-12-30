@@ -2606,14 +2606,27 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     yield make_event({"type": "error", "message": error_message})
                 elif event.kind == "finished":
                     aggregate_message = data.get("message")
-                    if isinstance(aggregate_message, str):
-                        response_text, missing = merge_stream_aggregate(
-                            response_text, aggregate_message
-                        )
-                        if missing:
+                    if isinstance(aggregate_message, str) and aggregate_message:
+                        if not response_text:
+                            response_text = aggregate_message
                             if first_generated_at is None:
                                 first_generated_at = perf_counter()
-                            yield make_event({"type": "delta", "content": missing})
+                            yield make_event({"type": "delta", "content": aggregate_message})
+                        elif aggregate_message.startswith(response_text):
+                            missing = aggregate_message[len(response_text):]
+                            response_text = aggregate_message
+                            if missing:
+                                if first_generated_at is None:
+                                    first_generated_at = perf_counter()
+                                yield make_event({"type": "delta", "content": missing})
+                        elif aggregate_message != response_text:
+                            # Trust the complete response over a conflicting
+                            # partial stream. Never save or display bad fragments
+                            # as the final assistant answer.
+                            response_text = aggregate_message
+                            if first_generated_at is None:
+                                first_generated_at = perf_counter()
+                            yield make_event({"type": "replace", "content": aggregate_message})
                     aggregate_reasoning = data.get("reasoning")
                     if isinstance(aggregate_reasoning, str):
                         reasoning_text, missing = merge_stream_aggregate(
@@ -2637,6 +2650,10 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             )
             print(error_message, flush=True)
             traceback.print_exc()
+            yield make_event({"type": "error", "message": error_message})
+
+        if not response_text.strip() and not error_message:
+            error_message = "The model completed inference but returned no visible answer text."
             yield make_event({"type": "error", "message": error_message})
 
         resource_metrics = finish_resource_tracking(resource_tracking)

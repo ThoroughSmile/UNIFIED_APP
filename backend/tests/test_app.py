@@ -246,6 +246,72 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(metrics["tokens_per_second"], 75.0)
         self.assertTrue(any(event.get("type") == "delta" for event in events))
 
+    def test_chat_stream_replaces_conflicting_partial_text_with_final_answer(self):
+        snapshot = {
+            "connected": True,
+            "api_mode": "workspace_runtime_v1",
+            "base_url": "http://127.0.0.1:9940",
+            "runtime_capabilities": {
+                "chat_tool_calling": False,
+                "chat_options": [
+                    "temperature", "top_p", "top_k", "max_output_tokens", "seed", "repeat_penalty",
+                ],
+            },
+        }
+        usage = {
+            "prompt_tokens": 14,
+            "completion_tokens": 4,
+            "total_tokens": 18,
+            "timing_precision": "engine_measured",
+        }
+
+        class FakeAdapter:
+            async def stream_chat(self, _payload, *, fallback_payload=None):
+                yield RuntimeEvent("text_delta", {
+                    "content": "PROMPT TOKENS=14\nGENERATION SPEED=22 tok/s",
+                })
+                yield RuntimeEvent("usage", usage)
+                yield RuntimeEvent("finished", {
+                    "message": "The answer is 42.",
+                    "usage": usage,
+                })
+
+        async def fake_snapshot():
+            return snapshot
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", fake_snapshot),
+            patch.object(
+                workspace_module,
+                "create_snapshot_runtime_adapter",
+                return_value=FakeAdapter(),
+            ),
+        ):
+            response = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "model": "models/qwen35-0.8b",
+                    "messages": [{"role": "user", "content": "What is the answer?"}],
+                    "temperature": 0.1,
+                    "max_output_tokens": 2048,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n")
+            if "data:" in block
+        ]
+        replacements = [event for event in events if event.get("type") == "replace"]
+        self.assertEqual(len(replacements), 1)
+        self.assertEqual(replacements[0]["content"], "The answer is 42.")
+        self.assertFalse(any(
+            event.get("type") == "delta"
+            and "PROMPT TOKENS" in event.get("content", "")
+            for event in events
+        ))
+
     def test_model_library_routes_separate_hide_restore_and_permanent_delete(self):
         hidden_model = {"id": "nested/model-Q4.gguf", "name": "Model Q4", "is_hidden": True}
         with (
