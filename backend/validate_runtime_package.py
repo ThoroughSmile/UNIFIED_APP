@@ -199,12 +199,14 @@ def exercise_workspace_model_api(
                     "role": "user",
                     "content": "Reply with exactly the single word READY. Do not include analysis or explanation.",
                 }],
-                "temperature": 0.0,
-                "top_p": 1.0,
-                "top_k": 1,
+                # Match Workspace's shipped DEFAULT_MODEL_SETTINGS. The native
+                # runtime supplies its advertised presence-penalty default when omitted.
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "top_k": 40,
                 "repeat_penalty": 1.0,
                 "max_output_tokens": max_output_tokens,
-                "thinking_mode": "off",
+                "thinking_mode": "auto",
             },
         )
         repetition_elapsed = time.perf_counter() - started_chat
@@ -288,9 +290,9 @@ def exercise_workspace_model_api(
         )
 
     if expected_backend == "native_q4":
-        # Deterministic READY is only a smoke check. Qualify the native engine
-        # with the literal greeting that previously returned no visible text,
-        # plus a longer free-running answer using Qwen's recommended preset.
+        # Repeated READY requests above use Workspace's shipped sampling defaults.
+        # Also qualify the literal greeting that previously returned no visible
+        # text and a longer free-running answer using Qwen's recommended preset.
         sampled_cases = (
             ("user_hello_temperature_0_1", "hello", 0.1, 0.95, 40, 3, 1),
             (

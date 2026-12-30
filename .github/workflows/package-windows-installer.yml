@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $new1Ref = "ed73fd848f35f007250a3366d95b9a13bbc25aa2"
+          $new1Ref = "3d47a5fae70a91f2b2b328038ef7fda4672f6f62"
           $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/$new1Ref/workspace-runtime.json"
           try {
             $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 30
