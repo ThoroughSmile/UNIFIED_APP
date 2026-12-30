@@ -1910,7 +1910,9 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
         )
         self.assertEqual(enabled["chat_template_kwargs"], {"enable_thinking": True})
         automatic = workspace_module.build_chat_request_body(
-            workspace_module.ChatRequest(model="fixture-model", messages=messages),
+            workspace_module.ChatRequest(
+                model="fixture-model", messages=messages, thinking_mode="auto"
+            ),
             messages,
         )
         self.assertNotIn("chat_template_kwargs", automatic)
