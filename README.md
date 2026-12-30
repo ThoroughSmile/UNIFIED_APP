@@ -4,7 +4,7 @@ AI Workspace is a local-first Windows desktop application for chatting with loca
 
 **[Download the UNIFIED_APP main-branch repository ZIP](https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip)**
 
-The repository ZIP is the intended application download. It includes the pinned Windows llama.cpp CPU runtime and the source, setup scripts, and manifests needed to build and run Workspace. There is no separate Workspace installer to download. Model weights are not included; import your own GGUF model after starting the app.
+The repository ZIP is the intended application download. It includes a prebuilt Windows x64 portable desktop in portable/, its backend sidecar, the pinned llama.cpp CPU runtime, and the full source tree. Extract the archive and double-click RUN-WORKSPACE.bat. No separate installer or development toolchain is required to run the included desktop. Model weights are not included; import your own GGUF model after starting the app.
 
 The default inference engine is the bundled llama.cpp CPU runtime. A custom engine is selected separately in **Settings → Advanced** by choosing the NEW_1 repository ZIP in the file manager. Workspace verifies and installs the package, downloads its pinned native-Q4 asset on first applicable model load, and manages its process. There are no user-entered server addresses, ports, command lines, or authentication tokens.
 
@@ -52,6 +52,16 @@ Workspace manages the local inference lifecycle:
 
 The bundled llama.cpp runtime is CPU-only. GPU detection and offload remain engine-specific and are not configured through the generic engine picker.
 
+## Run the downloaded repository ZIP
+
+1. Download Code → Download ZIP from the UNIFIED_APP main branch: https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip
+2. Extract the ZIP to a normal writable folder.
+3. Double-click RUN-WORKSPACE.bat in the extracted repository root. The script starts the prebuilt desktop executable from portable/; all bundled sidecar and inference runtime files are kept alongside it.
+4. Download Code → Download ZIP from NEW_1 main: https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip. In Workspace, open Settings → Advanced and select that ZIP as the custom inference engine.
+5. Import a GGUF model in Settings → Models, select the intended engine, and start a chat.
+
+The portable/ directory is built and committed to the repository by the Windows validation workflow. Its file inventory is recorded in portable/portable-manifest.json; setup and CI verify every file's size and SHA-256. The GitHub Actions installer is only a temporary test harness and is not the user download.
+
 ## Run from source on Windows
 
 Requirements:
@@ -67,11 +77,11 @@ Requirements:
 3. Run start.bat.
 4. Setup builds the local backend sidecar once. Subsequent runs open the Tauri desktop window directly.
 
-## Repository ZIP contents and setup
+## Developer setup from source
 
-The UNIFIED_APP Code → Download ZIP archive is the application project download. The pinned llama.cpp CPU runtime is committed inside the repository, not downloaded as a separate runtime package during normal setup. `setup.bat` verifies every bundled runtime file against `bundle-manifest.json`, installs Python and frontend dependencies, and builds the local backend sidecar. Then run `start.bat` to open the Tauri desktop application.
+This section is for contributors who want to rebuild the source. It is not required to run the prebuilt portable/ desktop. The pinned llama.cpp CPU runtime is committed inside the repository, and setup.bat verifies every bundled runtime file against bundle-manifest.json, installs Python and frontend dependencies, and builds the local backend sidecar. Then run start.bat to launch a Tauri development session.
 
-The setup/build process requires the development toolchain listed above. The CI workflow may create a temporary installer to test a clean desktop launch, but that installer is not the user-facing project deliverable. The NEW_1 repository Code ZIP is the separate custom inference package imported through Settings → Advanced.
+The source build requires the development toolchain listed above. The CI workflow may create a temporary installer to test the application, but that installer is not the user-facing project deliverable.
 
 ## Local data
 

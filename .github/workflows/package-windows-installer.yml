@@ -506,3 +506,191 @@ jobs:
           }
           Write-Host "PASS: packaged desktop and sidecar shut down after live model acceptance."
 
+      - name: Add the tested desktop as a portable repository payload
+        shell: pwsh
+        run: |
+          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
+          $portable = Join-Path $env:GITHUB_WORKSPACE "portable"
+          if (Test-Path -LiteralPath $portable) {
+            Remove-Item -LiteralPath $portable -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+
+          $copy = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\robocopy.exe") -ArgumentList @($installRoot, $portable, "/E", "/R:2", "/W:1", "/XF", "uninstall.exe", "uninstall.dat") -Wait -PassThru -NoNewWindow
+          if ($copy.ExitCode -ge 8) {
+            throw "Could not stage the tested desktop installation as a portable repository payload (robocopy exit $($copy.ExitCode))."
+          }
+
+          $app = Join-Path $portable "local-ai-workspace.exe"
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+            $files = @(Get-ChildItem -LiteralPath $portable -Filter "*.exe" -File -Recurse | ForEach-Object { $_.FullName })
+            throw "The staged portable directory is missing local-ai-workspace.exe at its root. Executables found: $($files -join '; ')"
+          }
+
+          $launcher = Join-Path $env:GITHUB_WORKSPACE "RUN-WORKSPACE.bat"
+          @'
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set "APP=%~dp0portable\local-ai-workspace.exe"
+          if not exist "%APP%" (
+              echo The portable Local AI Workspace application is missing.
+              echo Download the latest UNIFIED_APP Code ZIP from:
+              echo https://github.com/ThoroughSmile/UNIFIED_APP
+              pause
+              exit /b 1
+          )
+          start "" "%APP%"
+          exit /b 0
+          '@ | Set-Content -LiteralPath $launcher -Encoding ASCII
+
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            & python .\backend\verify_portable_distribution.py --write-manifest
+            if ($LASTEXITCODE -ne 0) {
+              throw "The staged portable desktop did not pass executable and payload inventory checks."
+            }
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- portable RUN-WORKSPACE.bat
+            git diff --cached --quiet
+            if ($LASTEXITCODE -ne 0) {
+              git commit -m "Include tested portable desktop in repository ZIP"
+              if ($LASTEXITCODE -ne 0) { throw "Could not commit the tested portable desktop payload." }
+              git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) { throw "Could not push the tested portable desktop payload to main." }
+            }
+            else {
+              Write-Host "Portable desktop payload was already present and unchanged."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Download and test the final UNIFIED_APP repository ZIP
+        shell: pwsh
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          $archive = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-final-main-Code.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-final-main-Code"
+          $uri = "https://github.com/ThoroughSmile/UNIFIED_APP/archive/$commit.zip"
+          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 180
+          if (Test-Path -LiteralPath $extract) {
+            Remove-Item -LiteralPath $extract -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $sourceRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
+          if (-not $sourceRoot) { throw "The final UNIFIED_APP Code ZIP did not contain a repository root." }
+
+          $required = @(
+            "RUN-WORKSPACE.bat",
+            "portable\local-ai-workspace.exe",
+            "portable\portable-manifest.json",
+            "portable\resources\llama.cpp\llama-server.exe",
+            "backend\verify_portable_distribution.py",
+            "backend\verify_bundled_runtime.py"
+          )
+          foreach ($relative in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot.FullName $relative) -PathType Leaf)) {
+              throw "Final UNIFIED_APP Code ZIP is missing required runnable file '$relative'."
+            }
+          }
+
+          Push-Location $sourceRoot.FullName
+          try {
+            & python .\backend\verify_bundled_runtime.py
+            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's repository-level llama.cpp runtime failed verification." }
+            & python .\backend\verify_portable_distribution.py
+            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's portable application payload failed verification." }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
+          $engineZip = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
+          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-final-zip-data"
+          New-Item -ItemType Directory -Force -Path $testLocalAppData | Out-Null
+          $savedLocalAppData = $env:LOCALAPPDATA
+          $appProcess = $null
+          try {
+            $env:LOCALAPPDATA = $testLocalAppData
+            $appPath = Join-Path $sourceRoot.FullName "portable\local-ai-workspace.exe"
+            $appProcess = Start-Process -FilePath $appPath -WorkingDirectory (Split-Path -Parent $appPath) -PassThru
+            $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
+            $backendReady = $false
+            for ($attempt = 0; $attempt -lt 90; $attempt++) {
+              if ($appProcess.HasExited) {
+                $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
+                throw "Portable desktop from the actual Code ZIP exited before backend readiness (exit $($appProcess.ExitCode)). $details"
+              }
+              if (Test-Path -LiteralPath $desktopLog) {
+                $log = Get-Content -Raw -LiteralPath $desktopLog
+                if ($log -match "Backend health check passed\.") {
+                  $backendReady = $true
+                  break
+                }
+                if ($log -match "Backend startup failed:") {
+                  throw "Portable desktop from the actual Code ZIP logged backend startup failure: $log"
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $backendReady) {
+              $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
+              throw "Portable desktop from the actual Code ZIP failed to start its backend. $details"
+            }
+
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 5
+            if ($health.status -ne "ok" -or $health.application -ne "Local AI Workspace API") {
+              throw "Portable desktop from the actual Code ZIP returned an invalid backend health response."
+            }
+            Write-Host "PASS: desktop launched directly from the final main Code ZIP and started its own backend."
+
+            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
+            if ($LASTEXITCODE -ne 0) {
+              throw "The actual final UNIFIED_APP Code ZIP failed NEW_1 import or real model load/chat/unload."
+            }
+            if ($appProcess.HasExited) {
+              throw "Portable desktop from the final Code ZIP exited during live model acceptance."
+            }
+            $finalLog = Get-Content -Raw -LiteralPath $desktopLog
+            if ($finalLog -match "Backend startup failed:") {
+              throw "Portable desktop from final Code ZIP logged a backend startup failure: $finalLog"
+            }
+          }
+          finally {
+            if ($appProcess -and -not $appProcess.HasExited) {
+              $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
+              $kill = Start-Process -FilePath $taskkill -ArgumentList @("/PID", [string]$appProcess.Id, "/T", "/F") -Wait -PassThru -NoNewWindow
+              if ($kill.ExitCode -ne 0 -and -not $appProcess.HasExited) {
+                throw "Could not stop portable desktop process tree from the final Code ZIP (taskkill exit $($kill.ExitCode))."
+              }
+              $appProcess.WaitForExit(15000) | Out-Null
+            }
+            $env:LOCALAPPDATA = $savedLocalAppData
+          }
+
+          $portStillOpen = $false
+          for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try {
+              $probe = [System.Net.Sockets.TcpClient]::new()
+              $probe.Connect("127.0.0.1", 8000)
+              $probe.Dispose()
+              $portStillOpen = $true
+              Start-Sleep -Milliseconds 250
+            }
+            catch {
+              $portStillOpen = $false
+              break
+            }
+          }
+          if ($portStillOpen) {
+            throw "Portable backend from the final Code ZIP remained active after its desktop closed."
+          }
+          Write-Host "PASS: desktop and backend from the final repository Code ZIP shut down cleanly."
+

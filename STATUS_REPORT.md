@@ -154,3 +154,10 @@ The intended user-facing downloads are the GitHub main-branch Code ZIPs from UNI
 The app repository previously ignored `frontend/src-tauri/resources/llama.cpp/`, so a fresh UNIFIED_APP Code ZIP omitted the pinned runtime used by the default CPU provider. This is being corrected by tracking the pinned Windows llama.cpp runtime in the repository, adding a SHA-256 inventory and executable-version check, and making setup/start validate the bundled payload.
 
 The Windows acceptance workflow now downloads the actual UNIFIED_APP Code ZIP after the runtime is committed, validates its required files and runtime manifest, builds the app from that extracted archive, then runs the installed-desktop/live-sidecar real-model acceptance tests. The generated installer is only a temporary CI test vehicle; it is not the user-facing download. The workflow result remains the release gate for this repository archive.
+
+
+## Portable application in repository Code ZIP — 30 December 2026
+
+The intended user-facing Workspace download is the GitHub UNIFIED_APP/main Code ZIP, not the temporary installer created by CI. The final archive is to contain the runnable Windows x64 Tauri desktop under portable/, its compiled Workspace backend sidecar, the pinned llama.cpp CPU runtime and dependencies, the complete source tree, verification manifests, and RUN-WORKSPACE.bat at the repository root.
+
+The Windows workflow stages the portable files from the tested fresh install, commits them to main, downloads the actual resulting Code ZIP, verifies every portable file against its SHA-256 manifest, launches the portable desktop from the extracted ZIP, imports NEW_1, and runs real-model load/chat/unload acceptance through the live sidecar. The temporary installer is only a CI assembly/test harness and is not the user download.
