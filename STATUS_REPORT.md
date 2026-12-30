@@ -161,3 +161,15 @@ The Windows acceptance workflow now downloads the actual UNIFIED_APP Code ZIP af
 The intended user-facing Workspace download is the GitHub UNIFIED_APP/main Code ZIP, not the temporary installer created by CI. The final archive is to contain the runnable Windows x64 Tauri desktop under portable/, its compiled Workspace backend sidecar, the pinned llama.cpp CPU runtime and dependencies, the complete source tree, verification manifests, and RUN-WORKSPACE.bat at the repository root.
 
 The Windows workflow stages the portable files from the tested fresh install, commits them to main, downloads the actual resulting Code ZIP, verifies every portable file against its SHA-256 manifest, launches the portable desktop from the extracted ZIP, imports NEW_1, and runs real-model load/chat/unload acceptance through the live sidecar. The temporary installer is only a CI assembly/test harness and is not the user download.
+
+
+## Windows local build test isolation regression — 29 December 2026
+
+A user's local release build stopped before frontend/Rust compilation because 6 of 351 backend tests inherited the user's real saved custom-provider selection from %LOCALAPPDATA%. The test module had isolated SQLite only; its globally constructed Workspace runtime managers still loaded the developer's live provider config. This caused llama.cpp-specific endpoint tests to run against the custom provider and fail with 409/provider mismatch assertions.
+
+Fix on main:
+- backend/tests/test_app.py points LOCALAPPDATA, XDG_DATA_HOME, and HOME at a per-run temporary app-data root before importing app.py, restores every environment value immediately after import, and asserts runtime managers remain inside that disposable root with the expected clean llama.cpp default.
+- build-windows-release.ps1 runs the complete backend suite with a separate temporary LOCALAPPDATA and restores/deletes only that temporary test profile afterward. The user's existing Workspace profile is not modified.
+- This is a test-harness isolation correction; it does not reset or change the user's selected inference provider in the actual installed app.
+
+Release gate: do not call the build successful until the complete Windows release workflow has passed the backend suite, frontend production build, Rust/Tauri compilation, clean install, NEW_1 native and fallback real-model tests, live desktop-sidecar model tests, portable archive SHA-256 verification, and final repository ZIP extraction/launch tests.

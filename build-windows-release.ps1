@@ -332,8 +332,25 @@ if (-not (Test-Path $VenvPython)) {
 Invoke-Checked $VenvPython @("-m", "pip", "install", "-r", (Join-Path $BackendDirectory "requirements-build.txt")) $AppRoot
 
 Write-Host ""
-Write-Host "Step 2/4: Run the complete Workspace backend test suite." -ForegroundColor Yellow
-Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
+Write-Host "Step 2/4: Run the complete Workspace backend test suite in an isolated app-data profile." -ForegroundColor Yellow
+# Tests must never inherit the developer's real saved runtime provider, installed
+# custom engine, managed-process state, models, or MCP configuration.
+$OriginalLocalAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA", "Process")
+$TestLocalAppData = Join-Path ([IO.Path]::GetTempPath()) ("Local-AI-Workspace-Release-Tests-" + [guid]::NewGuid().ToString("N"))
+try {
+    New-Item -ItemType Directory -Force -Path $TestLocalAppData | Out-Null
+    $env:LOCALAPPDATA = $TestLocalAppData
+    Invoke-Checked $VenvPython @("-m", "unittest", "discover", "-s", (Join-Path $BackendDirectory "tests"), "-v") $AppRoot
+}
+finally {
+    if ($null -eq $OriginalLocalAppData) {
+        Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:LOCALAPPDATA = $OriginalLocalAppData
+    }
+    Remove-Item -LiteralPath $TestLocalAppData -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($IncludeCustomEngine) {
 $ModelPath = Select-QwenModelPath

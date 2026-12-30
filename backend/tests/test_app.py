@@ -56,20 +56,64 @@ with sqlite3.connect(DATABASE_FILE) as connection:
 os.environ["WORKSPACE_DB_PATH"] = str(DATABASE_FILE)
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
-from fastapi.testclient import TestClient
-import app as workspace_module
-from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
-from mcp_discovery import MCPDiscoveryService
-from mcp_services import MCPConfigRepository, MCPConfigService
-from mcp_connections import MCPConnectionStatus
-from mcp_orchestration import MCPToolCatalog, MCPToolTarget
-from runtime_adapters import RuntimeEvent
+# The app's runtime managers load persistent provider selection, installed
+# engines, process state, models, MCP settings, and logs during module import.
+# Point every platform's app-data resolver at disposable test storage before
+# importing app.py. Never let an ordinary test run read or mutate the user's
+# real LocalAppData / XDG / home-based Workspace profile.
+TEST_APP_DATA_ROOT = Path(TEMP_DIR.name).resolve() / "application-data"
+_TEST_APP_DATA_ENVIRONMENT = {
+    "LOCALAPPDATA": str(TEST_APP_DATA_ROOT / "windows-local"),
+    "XDG_DATA_HOME": str(TEST_APP_DATA_ROOT / "xdg-data"),
+    "HOME": str(TEST_APP_DATA_ROOT / "home"),
+}
+_ORIGINAL_APP_DATA_ENVIRONMENT = {
+    key: os.environ.get(key) for key in _TEST_APP_DATA_ENVIRONMENT
+}
+for _key, _value in _TEST_APP_DATA_ENVIRONMENT.items():
+    Path(_value).mkdir(parents=True, exist_ok=True)
+    os.environ[_key] = _value
+
+try:
+    from fastapi.testclient import TestClient
+    import app as workspace_module
+    from app import app, finish_resource_tracking, merge_stream_aggregate, start_resource_tracking
+    from mcp_discovery import MCPDiscoveryService
+    from mcp_services import MCPConfigRepository, MCPConfigService
+    from mcp_connections import MCPConnectionStatus
+    from mcp_orchestration import MCPToolCatalog, MCPToolTarget
+    from runtime_adapters import RuntimeEvent
+finally:
+    for _key, _original_value in _ORIGINAL_APP_DATA_ENVIRONMENT.items():
+        if _original_value is None:
+            os.environ.pop(_key, None)
+        else:
+            os.environ[_key] = _original_value
 
 
 ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 class WorkspaceApiTests(unittest.TestCase):
+    def test_app_runtime_managers_use_disposable_data_and_preserve_host_environment(self):
+        test_root = Path(TEMP_DIR.name).resolve()
+        app_data = workspace_module.DEFAULT_DATA_DIR.resolve()
+        self.assertTrue(
+            app_data.is_relative_to(test_root),
+            f"Workspace runtime data escaped its disposable test directory: {app_data}",
+        )
+        self.assertEqual(
+            workspace_module.native_inference_runtime_manager.selected_provider,
+            "llama_cpp",
+            "The clean test profile must start with the bundled llama.cpp provider.",
+        )
+        for key, original_value in _ORIGINAL_APP_DATA_ENVIRONMENT.items():
+            self.assertEqual(
+                os.environ.get(key),
+                original_value,
+                f"The test import did not restore the caller's {key} environment value.",
+            )
+
     def test_desktop_shutdown_is_disabled_without_a_host_token(self):
         previous_token = workspace_module.DESKTOP_SHUTDOWN_TOKEN
         workspace_module.DESKTOP_SHUTDOWN_TOKEN = ""
