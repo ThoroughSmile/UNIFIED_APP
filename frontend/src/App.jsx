@@ -2533,6 +2533,7 @@ export default function App() {
               <textarea
                 ref={chatInputRef}
                 data-testid="chat-input"
+                disabled={!loadedModels.length || modelBusy || modelLoading || chatSending || chatAttachmentBusy}
                 value={chatDraft}
                 onChange={(event) => setChatDraft(event.target.value)}
                 onKeyDown={(event) => {

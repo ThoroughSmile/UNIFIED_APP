@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import time
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ class LiveRuntimeStatus:
         )
 
 
-def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, Any]:
+def exercise_rendered_desktop_chat(debug_url: str, model_id: str, client: httpx.Client) -> dict[str, Any]:
     """Drive the actual Tauri WebView2 through CDP and assert answer text renders in React."""
     try:
         from playwright.sync_api import sync_playwright
@@ -118,12 +119,60 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, A
             # Use the same visible model selector the user uses. This must load
             # the GGUF through the UI's real model-load workflow.
             model_select.select_option(value=model_id, timeout=30_000)
+
+            # The selection starts an asynchronous load. Require a visible
+            # loading stage; input enabled/disabled alone is not authoritative.
             page.wait_for_function(
-                "(modelId) => { const select = document.querySelector('#chat-model'); "
-                "const input = document.querySelector('[data-testid=\"chat-input\"]'); "
-                "return !!select && select.value === modelId && !!input && !input.disabled; }",
-                arg=model_id,
-                timeout=900_000,
+                """() => Array.from(document.querySelectorAll(
+                  '[data-testid="workspace-status-message"]'
+                )).some((node) => /preparing model|checking cached assets|downloading model assets/i
+                  .test(node.textContent || ""))""",
+                timeout=30_000,
+            )
+
+            # Confirm readiness independently from the running sidecar. The
+            # lifecycle endpoint is nonblocking during startup.
+            ready_deadline = time.monotonic() + 180.0
+            latest_status: dict[str, Any] = {}
+            while time.monotonic() < ready_deadline:
+                status_response = client.get(
+                    "/api/status",
+                    headers={"Origin": DESKTOP_ORIGIN},
+                )
+                if status_response.status_code == 200:
+                    payload = status_response.json()
+                    if isinstance(payload, dict):
+                        latest_status = payload
+                        runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+                        if (
+                            payload.get("runtime_provider") == "native_inference"
+                            and payload.get("connected") is True
+                            and runtime.get("ready") is True
+                            and runtime.get("active_model") == model_id
+                        ):
+                            break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError(
+                    "The native model selected through the Tauri UI did not become ready within "
+                    "180 seconds. "
+                    f"Latest sidecar status={latest_status!r}; UI status messages="
+                    f"{page.evaluate('window.__workspaceLoadStatusMessages || []')!r}."
+                )
+
+            # Wait for the React model-switch operation itself to complete.
+            page.wait_for_function(
+                """() => Array.from(document.querySelectorAll(
+                  '[data-testid="workspace-status-message"]'
+                )).some((node) => / loaded\./i.test(node.textContent || ""))""",
+                timeout=60_000,
+            )
+            page.wait_for_function(
+                """() => {
+                  const input = document.querySelector('[data-testid="chat-input"]');
+                  return !!input && !input.disabled;
+                }""",
+                timeout=30_000,
             )
 
             load_status_messages = page.evaluate(
@@ -161,6 +210,13 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, A
             )
             chat_input = page.locator('[data-testid="chat-input"]')
             chat_input.fill(prompt)
+            page.wait_for_function(
+                """() => {
+                  const send = document.querySelector('[data-testid="chat-send"]');
+                  return !!send && !send.disabled;
+                }""",
+                timeout=10_000,
+            )
             page.locator('[data-testid="chat-send"]').click()
 
             page.wait_for_function(
@@ -335,7 +391,7 @@ def run_acceptance(args: argparse.Namespace) -> None:
             )
         # First NEW_1 load must happen through the visible chat UI with a
         # fresh isolated desktop profile. This exercises cold asset download.
-        ui_result = exercise_rendered_desktop_chat(args.ui_debug_url, model_path.name)
+        ui_result = exercise_rendered_desktop_chat(args.ui_debug_url, model_path.name, client)
         cold_snapshot = require_ok(client.get("/api/status"), "Workspace status after cold native UI load")
         if cold_snapshot.get("runtime_provider") != "native_inference" or not cold_snapshot.get("connected"):
             raise RuntimeError(

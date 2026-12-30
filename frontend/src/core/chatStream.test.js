@@ -19,7 +19,8 @@ test("parses standard JSON events and named-event fallback", () => {
     type: "delta", content: "hi",
   });
   assert.deepEqual(parseSseFrame('event: heartbeat\ndata: {"stage":"prefill"}'), {
-    stage: "heartbeat",
+    stage: "prefill",
+    type: "heartbeat",
   });
   assert.equal(parseSseFrame(": keepalive"), null);
 });
