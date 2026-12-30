@@ -78,8 +78,8 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 raise SystemExit(f"The selected model is not a valid GGUF file: {path.name}")
     if not 256 <= args.context_length <= 32768:
         raise SystemExit("Context length must be between 256 and 32,768 tokens.")
-    if not 1 <= args.max_output_tokens <= 4096:
-        raise SystemExit("Maximum output tokens must be between 1 and 4,096.")
+    if not 1 <= args.max_output_tokens <= 32768:
+        raise SystemExit("Maximum output tokens must be between 1 and 32,768.")
 
     timeout = httpx.Timeout(connect=15.0, read=900.0, write=900.0, pool=30.0)
     with httpx.Client(

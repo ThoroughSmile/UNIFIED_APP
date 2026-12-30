@@ -312,7 +312,7 @@ def exercise_workspace_model_api(
                     "top_p": top_p,
                     "top_k": top_k,
                     "repeat_penalty": 1.0,
-                    "max_output_tokens": 2048,
+                    "max_output_tokens": max_output_tokens,
                     "thinking_mode": "off",
                 },
             )
@@ -404,7 +404,7 @@ def exercise_workspace_model_api(
             metrics = sampled_metrics
             print(
                 f"PASS: {label} {case_name}: temperature={temperature}, top_p={top_p}, "
-                f"top_k={top_k}, max_output_tokens=2048, elapsed={sampled_elapsed:.3f}s, "
+                f"top_k={top_k}, max_output_tokens={max_output_tokens}, elapsed={sampled_elapsed:.3f}s, 
                 f"output={sampled_output[:500]!r}, metrics={sampled_metrics!r}",
                 flush=True,
             )
@@ -490,6 +490,17 @@ def install_and_select_through_workspace_api(
             raise RuntimeError(f"Workspace import returned an invalid runtime result: {payload!r}")
         if installed.get("engine_id") != "new1" or installed.get("runtime_protocol") != "workspace_runtime_v1":
             raise RuntimeError(f"Workspace imported an unexpected package: {installed!r}")
+        native_status = native.status()
+        native_capabilities = native_status.get("capabilities", {})
+        native_chat_options = native_capabilities.get("chat_options", [])
+        missing_options = {
+            "max_output_tokens", "presence_penalty"
+        }.difference(native_chat_options if isinstance(native_chat_options, list) else [])
+        if missing_options:
+            raise RuntimeError(
+                "The imported NEW_1 package is missing advertised chat options: "
+                f"{sorted(missing_options)!r}; capabilities={native_capabilities!r}"
+            )
 
         selected = client.post(
             "/api/runtime/provider",
@@ -590,8 +601,8 @@ def main() -> int:
         raise SystemExit("The app's bundled llama.cpp runtime directory is missing.")
     if not 256 <= args.context_length <= 32768:
         raise SystemExit("Context length must be between 256 and 32768.")
-    if not 1 <= args.max_output_tokens <= 4096:
-        raise SystemExit("Maximum output tokens must be between 1 and 4096.")
+    if not 1 <= args.max_output_tokens <= 32768:
+        raise SystemExit("Maximum output tokens must be between 1 and 32,768.")
 
     if sha256_file(model_path) != args.expected_model_sha256:
         raise SystemExit("The selected Qwen3.5 GGUF failed its pinned SHA-256 check.")
