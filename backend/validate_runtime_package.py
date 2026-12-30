@@ -169,6 +169,19 @@ def exercise_workspace_model_api(
             f"{label}: live runtime reports {actual_backend!r}, expected {expected_backend!r}."
         )
 
+    def runtime_log_tail() -> str:
+        logs_directory = getattr(manager, "logs_directory", None)
+        if logs_directory is None:
+            return ""
+        safe_log_name = hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:16]
+        log_path = Path(logs_directory) / f"custom-inference-{safe_log_name}.log"
+        try:
+            if log_path.is_file():
+                return log_path.read_text(encoding="utf-8", errors="replace")[-6000:]
+        except OSError:
+            pass
+        return ""
+
     if not 1 <= chat_repetitions <= 8:
         raise ValueError("chat_repetitions must be between 1 and 8.")
 
@@ -273,6 +286,127 @@ def exercise_workspace_model_api(
             f"elapsed={repetition_elapsed:.3f}s, output={output!r}, metrics={repetition_metrics!r}",
             flush=True,
         )
+
+    if expected_backend == "native_q4":
+        # Deterministic READY is only a smoke check. Qualify the native engine
+        # with the literal greeting that previously returned no visible text,
+        # plus a longer free-running answer using Qwen's recommended preset.
+        sampled_cases = (
+            ("user_hello_temperature_0_1", "hello", 0.1, 0.95, 40, 3, 1),
+            (
+                "qwen_recommended_sampling",
+                "Give three useful suggestions for organizing a small software project. "
+                "Write one complete sentence for each suggestion.",
+                1.0, 1.0, 20, 50, 10,
+            ),
+        )
+        for case_name, sampled_prompt, temperature, top_p, top_k, min_chars, min_words in sampled_cases:
+            sampled_started = time.perf_counter()
+            sampled_response = client.post(
+                "/api/chat/stream",
+                headers=headers,
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": sampled_prompt}],
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "top_k": top_k,
+                    "repeat_penalty": 1.0,
+                    "max_output_tokens": 2048,
+                    "thinking_mode": "off",
+                },
+            )
+            sampled_elapsed = time.perf_counter() - sampled_started
+            chat_elapsed += sampled_elapsed
+            if sampled_response.status_code != 200:
+                raise RuntimeError(
+                    f"{label}: {case_name} chat failed: HTTP {sampled_response.status_code}; "
+                    f"body={sampled_response.text[:3000]!r}"
+                )
+
+            sampled_parts: list[str] = []
+            sampled_errors: list[str] = []
+            sampled_event_types: list[str] = []
+            sampled_metrics: dict[str, Any] = {}
+            for line in sampled_response.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line.partition(":")[2].strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError(
+                        f"{label}: malformed {case_name} Workspace SSE data: {raw[:500]!r}"
+                    ) from error
+                if not isinstance(event, dict):
+                    continue
+                event_type = event.get("type")
+                sampled_event_types.append(str(event_type))
+                if event_type == "delta" and isinstance(event.get("content"), str):
+                    sampled_parts.append(event["content"])
+                elif event_type == "error":
+                    sampled_errors.append(str(event.get("message") or "Unknown stream error"))
+                elif event_type == "done" and event.get("error"):
+                    sampled_errors.append(str(event["error"]))
+                elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
+                    sampled_metrics = event["metrics"]
+
+            sampled_output = "".join(sampled_parts).strip()
+            if sampled_errors:
+                raise RuntimeError(
+                    f"{label}: {case_name} reported errors: {sampled_errors!r}; "
+                    f"events={sampled_event_types!r}; runtime_log={runtime_log_tail()!r}"
+                )
+            if "done" not in sampled_event_types:
+                raise RuntimeError(
+                    f"{label}: {case_name} ended without a terminal event; "
+                    f"events={sampled_event_types!r}; runtime_log={runtime_log_tail()!r}"
+                )
+            if len(sampled_output) < min_chars or len(sampled_output.split()) < min_words:
+                raise RuntimeError(
+                    f"{label}: {case_name} returned empty or unusably short visible text: "
+                    f"{sampled_output!r}; metrics={sampled_metrics!r}; "
+                    f"runtime_log={runtime_log_tail()!r}"
+                )
+            if sampled_metrics.get("timing_precision") != "engine_measured":
+                raise RuntimeError(
+                    f"{label}: {case_name} did not report engine-measured timings: {sampled_metrics!r}"
+                )
+            if sampled_metrics.get("prompt_processing_estimated") is not False:
+                raise RuntimeError(
+                    f"{label}: {case_name} still reports estimated prompt timing: {sampled_metrics!r}"
+                )
+            for metric_name in (
+                "tokens_per_second",
+                "prompt_tokens_per_second",
+                "generation_duration_ms",
+            ):
+                metric_value = sampled_metrics.get(metric_name)
+                if not isinstance(metric_value, (int, float)) or metric_value <= 0:
+                    raise RuntimeError(
+                        f"{label}: {case_name} returned invalid {metric_name}: {sampled_metrics!r}"
+                    )
+
+            active = manager.status()
+            if not active.get("running") or not active.get("ready") or active.get("active_model") != model_id:
+                raise RuntimeError(
+                    f"{label}: native runtime became unhealthy after {case_name}: {active!r}"
+                )
+            if active.get("load_config", {}).get("execution_backend") != "native_q4":
+                raise RuntimeError(
+                    f"{label}: native Q4 route changed during {case_name}: {active!r}"
+                )
+
+            outputs.append(sampled_output)
+            metrics = sampled_metrics
+            print(
+                f"PASS: {label} {case_name}: temperature={temperature}, top_p={top_p}, "
+                f"top_k={top_k}, max_output_tokens=2048, elapsed={sampled_elapsed:.3f}s, "
+                f"output={sampled_output[:500]!r}, metrics={sampled_metrics!r}",
+                flush=True,
+            )
 
     unloaded = client.post(
         "/api/models/unload",
@@ -432,7 +566,7 @@ def main() -> int:
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--bundled-runtime-dir", required=True, type=Path)
     parser.add_argument("--context-length", type=int, default=8192)
-    parser.add_argument("--max-output-tokens", type=int, default=256)
+    parser.add_argument("--max-output-tokens", type=int, default=2048)
     parser.add_argument("--expected-model-sha256", default=EXPECTED_MODEL_SHA256)
     parser.add_argument("--fallback-model-path", required=True, type=Path)
     parser.add_argument("--fallback-expected-model-sha256", default=EXPECTED_FALLBACK_MODEL_SHA256)

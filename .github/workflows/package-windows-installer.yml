@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $new1Ref = "8b1e0501907a991f2cac8befecfacd9552f217db"
+          $new1Ref = "4359cf6053ebde66c1e8740362910a4813fc663a"
           $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/$new1Ref/workspace-runtime.json"
           try {
             $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 30
@@ -375,7 +375,7 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
           $sourceRoot = $env:WORKSPACE_SOURCE_ROOT
           $bundle = Join-Path $sourceRoot "frontend\src-tauri\resources\llama.cpp"
-          & python (Join-Path $sourceRoot "backend\validate_runtime_package.py") --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 256
+          & python (Join-Path $sourceRoot "backend\validate_runtime_package.py") --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 2048
           if ($LASTEXITCODE -ne 0) {
             throw "The Workspace runtime managers could not import the NEW_1 main source ZIP and complete the matched llama.cpp / NEW_1 comparison."
           }
@@ -453,7 +453,7 @@ jobs:
             }
             Write-Host "PASS: installed Tauri desktop launched its own packaged backend sidecar and completed the desktop-host health handshake."
 
-            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
+            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 2048
             if ($LASTEXITCODE -ne 0) {
               throw "Real model import, load, chat, or unload failed through the live backend launched by the installed desktop."
             }
@@ -651,7 +651,7 @@ jobs:
             }
             Write-Host "PASS: desktop launched directly from the final main Code ZIP and started its own backend."
 
-            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
+            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 2048
             if ($LASTEXITCODE -ne 0) {
               throw "The actual final UNIFIED_APP Code ZIP failed NEW_1 import or real model load/chat/unload."
             }

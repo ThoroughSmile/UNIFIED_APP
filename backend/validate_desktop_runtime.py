@@ -236,7 +236,7 @@ def main() -> int:
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--fallback-model-path", required=True, type=Path)
     parser.add_argument("--context-length", type=int, default=8192)
-    parser.add_argument("--max-output-tokens", type=int, default=256)
+    parser.add_argument("--max-output-tokens", type=int, default=2048)
     parser.add_argument("--expected-model-sha256", default=EXPECTED_MODEL_SHA256)
     parser.add_argument("--fallback-expected-model-sha256", default=EXPECTED_FALLBACK_MODEL_SHA256)
     args = parser.parse_args()
