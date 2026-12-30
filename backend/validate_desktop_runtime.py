@@ -160,13 +160,9 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str, client: httpx.
                     f"{page.evaluate('window.__workspaceLoadStatusMessages || []')!r}."
                 )
 
-            # Wait for the React model-switch operation itself to complete.
-            page.wait_for_function(
-                """() => Array.from(document.querySelectorAll(
-                  '[data-testid="workspace-status-message"]'
-                )).some((node) => / loaded\./i.test(node.textContent || ""))""",
-                timeout=60_000,
-            )
+            # The composer stays disabled through the complete React model
+            # switch, including the sidecar load, connection refresh and busy-state
+            # cleanup. The independent sidecar-ready check above must also pass.
             page.wait_for_function(
                 """() => {
                   const input = document.querySelector('[data-testid="chat-input"]');

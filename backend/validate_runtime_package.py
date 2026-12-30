@@ -19,6 +19,7 @@ import app as workspace_api
 
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
+from runtime_lifecycle import RuntimeLifecycleCoordinator
 from runtime_adapters import (
     OpenAICompatibleAdapter,
     RuntimeEvent,
@@ -499,8 +500,10 @@ def install_and_select_through_workspace_api(
     """Import and exercise all Workspace model routes through the actual HTTP API."""
     previous_native = workspace_api.native_inference_runtime_manager
     previous_llama = workspace_api.llama_runtime_manager
+    previous_coordinator = workspace_api.runtime_lifecycle_coordinator
     workspace_api.native_inference_runtime_manager = native
     workspace_api.llama_runtime_manager = llama
+    workspace_api.runtime_lifecycle_coordinator = RuntimeLifecycleCoordinator(native, llama)
     origin = "http://tauri.localhost"
     headers = {"Origin": origin}
     client = TestClient(
@@ -600,6 +603,7 @@ def install_and_select_through_workspace_api(
         client.close()
         workspace_api.native_inference_runtime_manager = previous_native
         workspace_api.llama_runtime_manager = previous_llama
+        workspace_api.runtime_lifecycle_coordinator = previous_coordinator
 
 
 def print_result(label: str, load_seconds: float, result: dict[str, Any], threads: int, context: int) -> None:
