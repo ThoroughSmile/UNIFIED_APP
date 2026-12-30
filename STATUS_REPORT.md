@@ -173,3 +173,18 @@ Fix on main:
 - This is a test-harness isolation correction; it does not reset or change the user's selected inference provider in the actual installed app.
 
 Release gate: do not call the build successful until the complete Windows release workflow has passed the backend suite, frontend production build, Rust/Tauri compilation, clean install, NEW_1 native and fallback real-model tests, live desktop-sidecar model tests, portable archive SHA-256 verification, and final repository ZIP extraction/launch tests.
+
+
+## 30 December 2026 — Core runtime and chat delivery rewrite
+
+**Directive:** preserve the existing Chat, conversation history, attachments, MCP tools and approvals, Memory, Settings, Model Lab, generic custom-engine importer, bundled llama.cpp runtime, and NEW_1 package protocol while replacing the unstable runtime/chat control paths.
+
+**Core changes in this rewrite:**
+- Add a single-flight runtime lifecycle coordinator. Duplicate model loads are rejected immediately; progress/lifecycle reads do not wait on an inference manager lock held by model startup; cancellation is routed to the selected provider.
+- Move SSE framing, event decoding, reasoning-vs-visible answer tracking, replacement events, tool-approval pauses, and the visible-output deadline into a standalone frontend controller.
+- Add deterministic frontend tests for fragmented UTF-8/SSE data, multiline frames, visible-vs-reasoning output, replacement events, and stalled streams.
+- Keep the rendered Tauri WebView2 acceptance gate, including cold model asset download visibility, real answer DOM mutation, warm reload, and final Code ZIP launch.
+
+**Known prior release failure:** the installed desktop/sidecar launched, but a previous rendered-chat test failed before accessing the WebView because Playwright was absent from the validator environment. Commit `7d48e2c` corrected that dependency setup; the later cold/warm UI test changes are retained.
+
+**Acceptance required before asking the user to try anything:** full backend suite on Windows and Linux, frontend controller tests, production frontend build, installed Tauri WebView2 cold-load/download/answer test, warm reload test, and final repository Code ZIP integrity and launch checks. A backend API response alone is not UI acceptance.

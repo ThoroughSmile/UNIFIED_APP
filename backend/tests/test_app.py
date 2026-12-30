@@ -1089,19 +1089,19 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], "qwen-test.gguf")
         self.assertEqual(start.call_args.kwargs["context_length"], 4096)
 
-    def test_custom_runtime_load_cancel_route_signals_native_manager(self):
+    def test_custom_runtime_load_cancel_route_uses_lifecycle_coordinator(self):
         with (
             patch.object(workspace_module.native_inference_runtime_manager, "_provider", "native_inference"),
             patch.object(
-                workspace_module.native_inference_runtime_manager,
-                "cancel_load",
+                workspace_module.runtime_lifecycle_coordinator,
+                "cancel",
                 return_value={"cancelling": True, "message": "Stopping custom model load."},
             ) as cancel,
         ):
             response = self.client.post("/api/models/load/cancel")
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["cancelling"])
-        cancel.assert_called_once_with()
+        cancel.assert_called_once_with("native_inference")
 
     def test_load_progress_route_dispatches_to_both_runtime_providers(self):
         with (

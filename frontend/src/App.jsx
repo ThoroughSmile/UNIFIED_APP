@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
+import { executeChatStream } from "./core/chatStream.js";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 const IS_DESKTOP_BUILD = import.meta.env.MODE === "desktop";
@@ -1737,14 +1738,6 @@ export default function App() {
     let firstOutputAt = null;
     let firstVisibleOutputAt = null;
     let visibleResponseTimedOut = false;
-    const responseWatchdog = window.setInterval(() => {
-      const toolIsActive = toolCalls.some((call) => call && call.status === "running");
-      if (!answer && !streamCompleted && !toolIsActive
-        && performance.now() - requestStartedAt >= 90_000) {
-        visibleResponseTimedOut = true;
-        controller.abort();
-      }
-    }, 1000);
 
     try {
       if (!targetConversationId) {
@@ -1769,11 +1762,9 @@ export default function App() {
         item && typeof item.content === "string"
         && (item.role !== "assistant" || item.content.trim().length > 0)
       ));
-      setChatActivity("Waiting for model output…");
-      const response = await fetch(apiUrl("/api/chat/stream"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const streamResult = await executeChatStream({
+        url: apiUrl("/api/chat/stream"),
+        payload: {
           model: chatModel,
           conversation_id: targetConversationId,
           messages: responseMessages.map(({ role, content: text }) => ({ role, content: text })),
@@ -1784,68 +1775,34 @@ export default function App() {
           top_k: Number(chatSettings.topK) || 0,
           min_p: Number(chatSettings.minP),
           repeat_penalty: Number(chatSettings.repeatPenalty),
-        }),
+        },
         signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(await response.text());
-      if (!response.body) throw new Error("The chat response did not include a readable stream.");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      async function processBlock(block) {
-        const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
-        if (!line) return;
-        const event = JSON.parse(line.slice(5).trim());
-        if (event.type === "heartbeat") {
-          const elapsedSeconds = Math.max(1, Math.floor((performance.now() - requestStartedAt) / 1000));
-          const stage = answer
-            ? "Generating visible answer"
-            : thought
-              ? "Model is reasoning; no visible answer yet"
-              : "Model is still processing; no visible answer yet";
-          setChatActivity(stage + " (" + elapsedSeconds + "s elapsed).");
-        } else if (event.type === "delta" || event.type === "text_delta") {
-          const fragment = event.content || "";
-          answer += fragment;
-          if (fragment && firstOutputAt === null) firstOutputAt = performance.now();
-          if (fragment && firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
-          if (fragment) setChatActivity("Generating visible answer…");
+        noVisibleAnswerTimeoutMs: 90_000,
+        onActivity: setChatActivity,
+        onAnswer: (nextAnswer) => {
+          answer = nextAnswer;
+          if (nextAnswer && firstOutputAt === null) firstOutputAt = performance.now();
+          if (nextAnswer && firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
           updateChatMessage(assistantMessage.id, { content: answer });
-        } else if (event.type === "replace") {
-          answer = typeof event.content === "string" ? event.content : "";
-          if (answer && firstOutputAt === null) firstOutputAt = performance.now();
-          if (answer && firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
-          if (answer) setChatActivity("Generating visible answer…");
-          updateChatMessage(assistantMessage.id, { content: answer });
-        } else if (event.type === "finished") {
-          const finalAnswer = typeof event.message === "string"
-            ? event.message
-            : (typeof event.output?.text === "string"
-              ? event.output.text
-              : (typeof event.choices?.[0]?.message?.content === "string"
-                ? event.choices[0].message.content : ""));
-          if (finalAnswer && finalAnswer !== answer) {
-            answer = finalAnswer;
-            if (firstOutputAt === null) firstOutputAt = performance.now();
-            if (firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
-            setChatActivity("Finishing answer…");
-            updateChatMessage(assistantMessage.id, { content: answer });
-          }
-        } else if (event.type === "reasoning") {
-          thought += event.content || "";
-          if (event.content && firstOutputAt === null) firstOutputAt = performance.now();
-          if (!answer && event.content) setChatActivity("Model is reasoning; no visible answer yet…");
+        },
+        onReasoning: (nextReasoning) => {
+          thought = nextReasoning;
+          if (thought && firstOutputAt === null) firstOutputAt = performance.now();
           updateChatMessage(assistantMessage.id, { reasoning: thought });
-        } else if (event.type === "tool_call") {
-          const call = event.call;
-          const existing = toolCalls.findIndex((item) => item.call_id === call.call_id);
-          if (existing >= 0) toolCalls = toolCalls.map((item, index) => index === existing ? call : item);
-          else toolCalls = [...toolCalls, call];
+        },
+        onToolCalls: (nextToolCalls) => {
+          toolCalls = nextToolCalls;
           updateChatMessage(assistantMessage.id, { tool_calls: toolCalls });
-        } else if (event.type === "tool_approval_required") {
-          const callArguments = JSON.stringify(event.arguments || {}, null, 2);
+        },
+        onMetrics: (nextMetrics) => {
+          metrics = { ...nextMetrics, tool_calls: toolCalls };
+          updateChatMessage(assistantMessage.id, { metrics });
+        },
+        onDone: () => { streamCompleted = true; },
+        onToolApproval: async (approvalEvent) => {
+          const callArguments = JSON.stringify(approvalEvent.arguments || {}, null, 2);
           const approvalMessage = (
-            "Allow " + (event.server || "MCP server") + " to run " + event.tool + "?\n\n"
+            "Allow " + (approvalEvent.server || "MCP server") + " to run " + approvalEvent.tool + "?\n\n"
               + callArguments.slice(0, 1800)
           );
           const approved = await confirmAction(approvalMessage, "MCP tool approval");
@@ -1854,35 +1811,25 @@ export default function App() {
           }
           await apiJson("/api/chat/tool-approval", {
             method: "POST",
-            body: JSON.stringify({ approval_id: event.approval_id, approved }),
+            body: JSON.stringify({ approval_id: approvalEvent.approval_id, approved }),
           });
-        } else if (event.type === "metrics") {
-          metrics = { ...event.metrics, tool_calls: toolCalls };
-          updateChatMessage(assistantMessage.id, { metrics });
-        } else if (event.type === "error") {
-          // Keep consuming the stream so metrics and the terminal done event
-          // are not discarded when the backend reports an explicit failure.
-          streamErrorMessage = event.message || "Model error.";
-        } else if (event.type === "done") {
-          streamCompleted = true;
-          if (event.error && !streamErrorMessage) streamErrorMessage = event.error;
-        }
-      }
-      while (true) {
-        const { value, done } = await reader.read();
-        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-        const blocks = buffer.split(/\r?\n\r?\n/);
-        buffer = blocks.pop() || "";
-        for (const block of blocks) await processBlock(block);
-        if (done) break;
-      }
-      if (buffer.trim()) await processBlock(buffer);
-      if (!streamCompleted) {
-        throw new Error("The chat stream closed before the server sent its completion event.");
-      }
-      if (streamErrorMessage) throw new Error(streamErrorMessage);
+        },
+      });
+      answer = streamResult.answer;
+      thought = streamResult.reasoning;
+      metrics = streamResult.metrics;
+      toolCalls = streamResult.toolCalls;
+      streamCompleted = streamResult.streamCompleted;
     } catch (error) {
-      const requestWasAborted = controller.signal.aborted || error?.name === "AbortError";
+      const requestWasAborted = controller.signal.aborted || error?.aborted || error?.name === "AbortError";
+      visibleResponseTimedOut = Boolean(error?.timedOut);
+      if (error?.partial) {
+        answer = error.partial.answer ?? answer;
+        thought = error.partial.reasoning ?? thought;
+        metrics = error.partial.metrics ?? metrics;
+        toolCalls = error.partial.toolCalls ?? toolCalls;
+        streamCompleted = Boolean(error.partial.streamCompleted);
+      }
       // If event parsing or UI handling failed while the HTTP stream was still
       // active, stop the request so its backend/MCP worker does not keep running
       // after the chat UI has abandoned the response.
@@ -1938,7 +1885,6 @@ export default function App() {
           : (error?.message || "The chat stream failed."));
       }
     } finally {
-      window.clearInterval(responseWatchdog);
       if (targetConversationId) {
         try {
           await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
@@ -2631,6 +2577,11 @@ export default function App() {
               )}
               {chatAttachmentBusy && <div className="chat-attachment-status">Reading documents…</div>}
               <div className="composer-bottom">
+                {modelLoading && statusMessage && (
+                  <p className="status-message" data-testid="workspace-status-message" role="status" aria-live="polite">
+                    {statusMessage}
+                  </p>
+                )}
                 <div className="chat-footer-controls">
                   <div className="chat-top-controls">
                     <div className="chat-model-select">

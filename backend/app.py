@@ -33,6 +33,7 @@ from runtime_adapters import (
 )
 from llama_runtime import LlamaCppRuntimeManager, LlamaRuntimeError
 from native_inference_runtime import NativeInferenceRuntimeManager, NativeInferenceRuntimeError
+from runtime_lifecycle import RuntimeBusyError, RuntimeLifecycleCoordinator
 from gpu_devices import detect_system_gpu_devices
 from mcp_directory import MCPDirectoryError, discover_mcp_server_directory
 
@@ -82,6 +83,9 @@ DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 DEFAULT_DATA_DIR = resolve_workspace_data_directory()
 llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
 native_inference_runtime_manager = NativeInferenceRuntimeManager(DEFAULT_DATA_DIR, llama_runtime_manager)
+runtime_lifecycle_coordinator = RuntimeLifecycleCoordinator(
+    native_inference_runtime_manager, llama_runtime_manager
+)
 LEGACY_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MCP_CONFIG_PATH = Path(
     os.getenv("WORKSPACE_MCP_CONFIG_PATH") or str(DEFAULT_DATA_DIR / "mcp_servers.json")
@@ -102,6 +106,14 @@ mcp_tool_orchestrator = MCPToolOrchestrator(
     mcp_discovery_service,
 )
 pending_mcp_approvals: dict[str, dict[str, Any]] = {}
+
+
+def ensure_model_load_idle(action: str) -> None:
+    if runtime_lifecycle_coordinator.is_loading():
+        raise HTTPException(
+            status_code=409,
+            detail=f"A model is currently loading. Cancel or wait for it before {action}.",
+        )
 
 DATABASE_PATH = Path(
     os.getenv("WORKSPACE_DB_PATH") or str(DEFAULT_DATA_DIR / "workspace.sqlite3")
@@ -569,8 +581,8 @@ def system_memory_snapshot() -> dict:
 async def get_runtime_snapshot() -> dict:
     """Return the selected provider, shared model inventory, and declared capabilities."""
     selected_provider = native_inference_runtime_manager.selected_provider
-    llama_status = llama_runtime_manager.status()
-    native_status = native_inference_runtime_manager.status()
+    llama_status = runtime_lifecycle_coordinator.status("llama_cpp")
+    native_status = runtime_lifecycle_coordinator.status("native_inference")
 
     if selected_provider == "native_inference":
         runtime = native_status
@@ -943,13 +955,12 @@ async def desktop_shutdown(
 
 @app.get("/api/runtime/lifecycle")
 async def runtime_lifecycle() -> dict:
-    if native_inference_runtime_manager.selected_provider == "native_inference":
-        return native_inference_runtime_manager.status()
-    return llama_runtime_manager.status()
+    return runtime_lifecycle_coordinator.status(native_inference_runtime_manager.selected_provider)
 
 
 @app.post("/api/runtime/install")
 async def install_runtime() -> dict:
+    ensure_model_load_idle("installing or changing the inference runtime")
     try:
         return await asyncio.to_thread(llama_runtime_manager.install_runtime)
     except LlamaRuntimeError as error:
@@ -958,6 +969,7 @@ async def install_runtime() -> dict:
 
 @app.post("/api/runtime/native/install")
 async def install_native_runtime(request: NativeRuntimeInstallRequest) -> dict:
+    ensure_model_load_idle("installing or changing the inference runtime")
     try:
         status = await asyncio.to_thread(
             native_inference_runtime_manager.install_package, request.path
@@ -977,17 +989,23 @@ async def install_native_runtime(request: NativeRuntimeInstallRequest) -> dict:
 
 @app.post("/api/runtime/provider")
 async def select_runtime_provider(request: RuntimeProviderRequest) -> dict:
+    ensure_model_load_idle("changing the selected inference runtime")
     if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
         raise HTTPException(status_code=409, detail="Unload the active model before changing inference runtimes.")
     try:
-        result = native_inference_runtime_manager.select_provider(request.provider)
+        result = await asyncio.to_thread(
+            runtime_lifecycle_coordinator.run_when_idle,
+            native_inference_runtime_manager.select_provider,
+            request.provider,
+        )
         return {"success": True, **result}
-    except NativeInferenceRuntimeError as error:
+    except (NativeInferenceRuntimeError, RuntimeBusyError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.post("/api/runtime/start")
 async def start_runtime() -> dict:
+    ensure_model_load_idle("starting another runtime")
     if native_inference_runtime_manager.selected_provider == "native_inference":
         status = native_inference_runtime_manager.status()
         if not status.get("installed"):
@@ -1001,6 +1019,7 @@ async def start_runtime() -> dict:
 
 @app.post("/api/runtime/stop")
 async def stop_runtime() -> dict:
+    ensure_model_load_idle("stopping the active runtime")
     try:
         if native_inference_runtime_manager.selected_provider == "native_inference":
             return await asyncio.to_thread(native_inference_runtime_manager.stop)
@@ -1021,6 +1040,7 @@ async def list_models() -> dict:
 
 @app.post("/api/models/directory")
 async def set_models_directory(request: ModelDirectoryRequest) -> dict:
+    ensure_model_load_idle("changing the model storage folder")
     if llama_runtime_manager.status().get("running") or native_inference_runtime_manager.status().get("running"):
         raise HTTPException(status_code=409, detail="Unload the active model before changing the model folder.")
     try:
@@ -1052,11 +1072,8 @@ async def list_hidden_models() -> dict:
 
 @app.post("/api/models/{model_id:path}/hide")
 async def hide_model(model_id: str) -> dict:
-    active_runtime = (
-        native_inference_runtime_manager.status()
-        if native_inference_runtime_manager.selected_provider == "native_inference"
-        else llama_runtime_manager.status()
-    )
+    ensure_model_load_idle("changing model visibility")
+    active_runtime = runtime_lifecycle_coordinator.status(native_inference_runtime_manager.selected_provider)
     if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
         raise HTTPException(status_code=409, detail="Unload this model before removing it from Workspace.")
     try:
@@ -1068,6 +1085,7 @@ async def hide_model(model_id: str) -> dict:
 
 @app.post("/api/models/{model_id:path}/restore")
 async def restore_model(model_id: str) -> dict:
+    ensure_model_load_idle("restoring a model")
     try:
         await asyncio.to_thread(llama_runtime_manager.restore_model, model_id)
         return {"success": True, "model_id": model_id}
@@ -1077,6 +1095,7 @@ async def restore_model(model_id: str) -> dict:
 
 @app.post("/api/models/rename")
 async def rename_model(request: ModelRenameRequest) -> dict:
+    ensure_model_load_idle("renaming a model")
     try:
         result = await asyncio.to_thread(llama_runtime_manager.rename_model, request.model, request.name)
         return {"success": True, "model": result}
@@ -1086,6 +1105,7 @@ async def rename_model(request: ModelRenameRequest) -> dict:
 
 @app.post("/api/models/import")
 async def import_model(file: UploadFile = File(...)) -> dict:
+    ensure_model_load_idle("importing another model")
     filename = file.filename or ""
     try:
         result = await asyncio.to_thread(llama_runtime_manager.import_model, file.file, filename)
@@ -1111,6 +1131,7 @@ async def extract_chat_attachment(file: UploadFile = File(...)) -> dict:
 
 @app.post("/api/models/download")
 async def download_model(request: ModelDownloadRequest) -> dict:
+    ensure_model_load_idle("downloading another model")
     try:
         result = await asyncio.to_thread(llama_runtime_manager.download_model, request.url)
         return {"success": True, "model": result}
@@ -1120,11 +1141,8 @@ async def download_model(request: ModelDownloadRequest) -> dict:
 
 @app.delete("/api/models/{model_id:path}")
 async def delete_model(model_id: str) -> dict:
-    active_runtime = (
-        native_inference_runtime_manager.status()
-        if native_inference_runtime_manager.selected_provider == "native_inference"
-        else llama_runtime_manager.status()
-    )
+    ensure_model_load_idle("deleting model files")
+    active_runtime = runtime_lifecycle_coordinator.status(native_inference_runtime_manager.selected_provider)
     if active_runtime.get("running") and active_runtime.get("active_model") == model_id:
         raise HTTPException(status_code=409, detail="Unload this model before permanently deleting its file.")
     try:
@@ -1141,20 +1159,15 @@ async def hardware_gpus() -> dict:
 
 @app.post("/api/models/load/cancel")
 async def cancel_model_load() -> dict:
-    if native_inference_runtime_manager.selected_provider == "native_inference":
-        return {"success": True, **native_inference_runtime_manager.cancel_load()}
-    return {"success": True, **llama_runtime_manager.cancel_startup()}
+    return {"success": True, **runtime_lifecycle_coordinator.cancel(native_inference_runtime_manager.selected_provider)}
 
 
 @app.post("/api/models/validate")
 async def validate_model(request: ModelLoadRequest) -> dict:
     """Preflight a model selection before the UI unloads its currently active model."""
     selected_provider = native_inference_runtime_manager.selected_provider
-    runtime = (
-        native_inference_runtime_manager.status()
-        if selected_provider == "native_inference"
-        else llama_runtime_manager.status()
-    )
+    ensure_model_load_idle("validating another model")
+    runtime = runtime_lifecycle_coordinator.status(selected_provider)
     if not runtime.get("installed"):
         detail = (
             "Choose a custom inference engine package file in Settings > Advanced before loading a model."
@@ -1193,51 +1206,25 @@ async def validate_model(request: ModelLoadRequest) -> dict:
 
 @app.get("/api/runtime/load-progress")
 def runtime_load_progress() -> dict:
-    """Read model download/startup progress without taking either runtime lock."""
-    if native_inference_runtime_manager.selected_provider == "native_inference":
-        return native_inference_runtime_manager.load_progress()
-    return llama_runtime_manager.load_progress()
+    """Read a lock-free model operation snapshot."""
+    return runtime_lifecycle_coordinator.progress(native_inference_runtime_manager.selected_provider)
 
 
 @app.post("/api/models/load")
 async def load_model(request: ModelLoadRequest) -> dict:
-    selected_provider = native_inference_runtime_manager.selected_provider
-    runtime = (
-        native_inference_runtime_manager.status()
-        if selected_provider == "native_inference"
-        else llama_runtime_manager.status()
-    )
-    if not runtime.get("installed"):
-        detail = (
-            "Choose a custom inference engine package file in Settings > Advanced before loading a model."
-            if selected_provider == "native_inference"
-            else "Install llama.cpp before loading a model."
-        )
-        raise HTTPException(status_code=409, detail=detail)
-
     memory_before = psutil.virtual_memory()
     try:
-        if selected_provider == "native_inference":
-            result = await asyncio.to_thread(
-                native_inference_runtime_manager.start_model,
-                request.model,
-                context_length=request.context_length or 4096,
-                reasoning_budget=request.reasoning_budget,
-                concurrent_predictions=request.concurrent_predictions,
-                batch_size=request.batch_size,
-                ubatch_size=request.ubatch_size,
-            )
-        else:
-            result = await asyncio.to_thread(
-                llama_runtime_manager.start_model,
-                request.model,
-                context_length=request.context_length or 8_192,
-                reasoning_budget=request.reasoning_budget,
-                concurrent_predictions=request.concurrent_predictions,
-                batch_size=request.batch_size,
-                ubatch_size=request.ubatch_size,
-            )
-    except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
+        result = await asyncio.to_thread(
+            runtime_lifecycle_coordinator.start_selected_model,
+            lambda: native_inference_runtime_manager.selected_provider,
+            request.model,
+            context_length=request.context_length or 4096,
+            reasoning_budget=request.reasoning_budget,
+            concurrent_predictions=request.concurrent_predictions,
+            batch_size=request.batch_size,
+            ubatch_size=request.ubatch_size,
+        )
+    except (LlamaRuntimeError, NativeInferenceRuntimeError, RuntimeBusyError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
     memory_after = psutil.virtual_memory()
@@ -1254,11 +1241,8 @@ async def load_model(request: ModelLoadRequest) -> dict:
 @app.post("/api/models/unload")
 async def unload_model(request: ModelUnloadRequest) -> dict:
     selected_provider = native_inference_runtime_manager.selected_provider
-    runtime = (
-        native_inference_runtime_manager.status()
-        if selected_provider == "native_inference"
-        else llama_runtime_manager.status()
-    )
+    ensure_model_load_idle("unloading the active model")
+    runtime = runtime_lifecycle_coordinator.status(selected_provider)
     active_model = runtime.get("active_model")
     if not runtime.get("running") or request.instance_id != active_model:
         raise HTTPException(status_code=409, detail="The requested model is not currently loaded by Workspace.")
@@ -2786,11 +2770,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 else None
             )
         )
-        runtime_status = (
-            native_inference_runtime_manager.status()
-            if native_inference_runtime_manager.selected_provider == "native_inference"
-            else llama_runtime_manager.status()
-        )
+        runtime_status = runtime_lifecycle_coordinator.status(native_inference_runtime_manager.selected_provider)
         integrations_available = len({
             target.server_id for target in mcp_tool_catalog.targets.values()
         })
