@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -28,6 +29,21 @@ from runtime_adapters import (
 
 EXPECTED_MODEL_SHA256 = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
 EXPECTED_FALLBACK_MODEL_SHA256 = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
+
+
+def _configure_console_encoding() -> None:
+    # GitHub's Windows PowerShell runner can inherit cp1252. Model output may
+    # contain emoji or other Unicode; printing it must not fail the acceptance.
+    for output_stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(output_stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
+_configure_console_encoding()
 
 
 def sha256_file(path: Path) -> str:
