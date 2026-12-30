@@ -1736,6 +1736,15 @@ export default function App() {
     const requestStartedAt = performance.now();
     let firstOutputAt = null;
     let firstVisibleOutputAt = null;
+    let visibleResponseTimedOut = false;
+    const responseWatchdog = window.setInterval(() => {
+      const toolIsActive = toolCalls.some((call) => call && call.status === "running");
+      if (!answer && !streamCompleted && !toolIsActive
+        && performance.now() - requestStartedAt >= 90_000) {
+        visibleResponseTimedOut = true;
+        controller.abort();
+      }
+    }, 1000);
 
     try {
       if (!targetConversationId) {
@@ -1923,8 +1932,13 @@ export default function App() {
         interrupted: !streamCompleted,
         metrics,
       });
-      if (!requestWasAborted) setChatError(error?.message || "The chat stream failed.");
+      if (!requestWasAborted || visibleResponseTimedOut) {
+        setChatError(visibleResponseTimedOut
+          ? "The model produced no visible answer within 90 seconds. The request was stopped; check model loading and the inference runtime."
+          : (error?.message || "The chat stream failed."));
+      }
     } finally {
+      window.clearInterval(responseWatchdog);
       if (targetConversationId) {
         try {
           await apiJson("/api/conversations/" + encodeURIComponent(targetConversationId) + "/messages", {
@@ -2518,7 +2532,11 @@ export default function App() {
                       ? splitChatMessageContent(item.content)
                       : { text: item.content, attachments: [] };
                     return (
-                    <article className={"message " + item.role} key={item.id}>
+                    <article
+                      className={"message " + item.role}
+                      data-testid={item.role === "assistant" ? "assistant-message" : "user-message"}
+                      key={item.id}
+                    >
                       <div className="avatar">{item.role === "user" ? "Y" : "◈"}</div>
                       <div className="message-body">
                         <div className="message-heading">
@@ -2565,9 +2583,10 @@ export default function App() {
               )}
             </section>
             {chatError && <div className="chat-error">{chatError}</div>}
-            <form className="chat-composer" onSubmit={sendChatMessage}>
+            <form className="chat-composer" data-testid="chat-composer" onSubmit={sendChatMessage}>
               <textarea
                 ref={chatInputRef}
+                data-testid="chat-input"
                 value={chatDraft}
                 onChange={(event) => setChatDraft(event.target.value)}
                 onKeyDown={(event) => {
@@ -2657,7 +2676,7 @@ export default function App() {
                   <button className="button secondary" type="button" onClick={pasteChatText} disabled={chatSending || !loadedModels.length}>Paste</button>
                   {chatSending
                     ? <button className="button stop-button" type="button" onClick={() => chatAbortRef.current?.abort()}>Stop</button>
-                    : <button className="button primary" type="submit" disabled={(!chatDraft.trim() && !chatAttachments.length) || !loadedModels.length || chatAttachmentBusy}>Send</button>}
+                    : <button className="button primary" data-testid="chat-send" type="submit" disabled={(!chatDraft.trim() && !chatAttachments.length) || !loadedModels.length || chatAttachmentBusy}>Send</button>}
                 </div>
               </div>
             </form>

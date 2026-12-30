@@ -422,6 +422,8 @@ jobs:
           $appProcess = $null
           try {
             $env:LOCALAPPDATA = $testLocalAppData
+            $savedWebViewArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
             $appProcess = Start-Process -FilePath $appExecutable.FullName -WorkingDirectory $installRoot -PassThru
             $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
             $backendReady = $false
@@ -458,9 +460,9 @@ jobs:
             }
             Write-Host "PASS: installed Tauri desktop launched its own packaged backend sidecar and completed the desktop-host health handshake."
 
-            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512
+            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512 --ui-debug-url "http://127.0.0.1:9222"
             if ($LASTEXITCODE -ne 0) {
-              throw "Real model import, load, chat, or unload failed through the live backend launched by the installed desktop."
+              throw "Real model import, load, chat, or rendered Tauri UI acceptance failed through the installed desktop."
             }
 
             if ($appProcess.HasExited) {
@@ -624,6 +626,8 @@ jobs:
           $appProcess = $null
           try {
             $env:LOCALAPPDATA = $testLocalAppData
+            $savedWebViewArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
             $appPath = Join-Path $sourceRoot.FullName "portable\local-ai-workspace.exe"
             $appProcess = Start-Process -FilePath $appPath -WorkingDirectory (Split-Path -Parent $appPath) -PassThru
             $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
@@ -656,9 +660,9 @@ jobs:
             }
             Write-Host "PASS: desktop launched directly from the final main Code ZIP and started its own backend."
 
-            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512
+            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512 --ui-debug-url "http://127.0.0.1:9222"
             if ($LASTEXITCODE -ne 0) {
-              throw "The actual final UNIFIED_APP Code ZIP failed NEW_1 import or real model load/chat/unload."
+              throw "The actual final UNIFIED_APP Code ZIP failed NEW_1 import, real model load/chat/unload, or rendered Tauri UI acceptance."
             }
             if ($appProcess.HasExited) {
               throw "Portable desktop from the final Code ZIP exited during live model acceptance."

@@ -52,6 +52,131 @@ class LiveRuntimeStatus:
         )
 
 
+def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, Any]:
+    """Drive the actual Tauri WebView2 through CDP and assert answer text renders in React."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as error:
+        raise RuntimeError(
+            "The rendered-chat acceptance requires the build-only Playwright dependency."
+        ) from error
+
+    prompt = "Reply with exactly this token and no other text: WORKSPACE_RENDERED_CHAT_OK"
+    page_errors: list[str] = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(debug_url, timeout=30_000)
+        try:
+            pages = [
+                page
+                for context in browser.contexts
+                for page in context.pages
+            ]
+            page = next(
+                (
+                    item for item in pages
+                    if item.url.startswith("http://tauri.localhost")
+                    or item.url.startswith("tauri://localhost")
+                ),
+                None,
+            )
+            if page is None:
+                raise RuntimeError(
+                    "The WebView2 debugging endpoint did not expose the Local AI Workspace Tauri window. "
+                    f"Observed pages={[item.url for item in pages]!r}."
+                )
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.reload(wait_until="domcontentloaded", timeout=45_000)
+            page.wait_for_selector('[data-testid="chat-composer"]', state="visible", timeout=60_000)
+            model_select = page.locator("#chat-model")
+            page.wait_for_function(
+                "(modelId) => { const select = document.querySelector('#chat-model'); "
+                "return !!select && Array.from(select.options).some((option) => option.value === modelId); }",
+                arg=model_id,
+                timeout=60_000,
+            )
+
+            # Use the same visible model selector the user uses. This must load
+            # the GGUF through the UI's real model-load workflow.
+            model_select.select_option(value=model_id, timeout=30_000)
+            page.wait_for_function(
+                "(modelId) => { const select = document.querySelector('#chat-model'); "
+                "const input = document.querySelector('[data-testid=\"chat-input\"]'); "
+                "return !!select && select.value === modelId && !!input && !input.disabled; }",
+                arg=model_id,
+                timeout=900_000,
+            )
+
+            assistant_messages = page.locator('[data-testid="assistant-message"]')
+            previous_count = assistant_messages.count()
+            page.evaluate(
+                """() => {
+                  const root = document.querySelector(".chat-area");
+                  if (!root) throw new Error("The rendered chat area is missing.");
+                  window.__workspaceAssistantMutations = 0;
+                  window.__workspaceAssistantObserver = new MutationObserver(() => {
+                    const nodes = document.querySelectorAll(
+                      '[data-testid="assistant-message"] .message-content'
+                    );
+                    if (Array.from(nodes).some((node) => node.textContent.trim().length > 0)) {
+                      window.__workspaceAssistantMutations += 1;
+                    }
+                  });
+                  window.__workspaceAssistantObserver.observe(root, {
+                    childList: true, subtree: true, characterData: true
+                  });
+                }"""
+            )
+            chat_input = page.locator('[data-testid="chat-input"]')
+            chat_input.fill(prompt)
+            page.locator('[data-testid="chat-send"]').click()
+
+            page.wait_for_function(
+                """(previousCount) => {
+                  const nodes = Array.from(document.querySelectorAll(
+                    '[data-testid="assistant-message"] .message-content'
+                  ));
+                  return nodes.length > previousCount
+                    && nodes[nodes.length - 1].textContent.trim().length > 0;
+                }""",
+                arg=previous_count,
+                timeout=90_000,
+            )
+            answers = page.locator('[data-testid="assistant-message"] .message-content')
+            answer = answers.last.inner_text().strip()
+            if "WORKSPACE_RENDERED_CHAT_OK" not in answer.upper():
+                raise RuntimeError(
+                    "The Tauri chat window rendered an answer, but it did not complete the unique UI test prompt. "
+                    f"Rendered answer={answer[:1200]!r}."
+                )
+            mutation_count = int(page.evaluate("window.__workspaceAssistantMutations || 0"))
+            if mutation_count < 1:
+                raise RuntimeError(
+                    "The assistant answer was not observed mutating in the rendered chat DOM."
+                )
+            if page_errors:
+                raise RuntimeError(
+                    "The Tauri WebView reported uncaught frontend errors during rendered chat: "
+                    + "; ".join(page_errors[:5])
+                )
+            page.evaluate(
+                "() => window.__workspaceAssistantObserver?.disconnect()"
+            )
+            print(
+                "PASS: actual Tauri WebView2 chat UI selected the model, submitted a prompt, "
+                f"and rendered assistant text ({mutation_count} observed DOM updates): {answer!r}",
+                flush=True,
+            )
+            return {
+                "model_id": model_id,
+                "answer": answer,
+                "assistant_dom_mutations": mutation_count,
+                "page_url": page.url,
+            }
+        finally:
+            # Disconnecting from CDP must not close the desktop application.
+            browser.close()
+
+
 def run_acceptance(args: argparse.Namespace) -> None:
     archive = args.archive.expanduser().resolve(strict=True)
     model_path = args.model_path.expanduser().resolve(strict=True)
@@ -212,11 +337,21 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 f"{final_snapshot!r}"
             )
 
+        if not args.ui_debug_url:
+            raise RuntimeError(
+                "Rendered chat UI acceptance was not enabled; the actual Tauri WebView2 cannot be skipped."
+            )
+        ui_result = exercise_rendered_desktop_chat(args.ui_debug_url, model_path.name)
+        ui_snapshot = require_ok(client.get("/api/status"), "Workspace status after rendered chat")
+        if ui_snapshot.get("runtime_provider") != "llama_cpp" or not ui_snapshot.get("connected"):
+            raise RuntimeError(
+                "The model selected through the Tauri chat UI did not remain loaded in the default runtime: "
+                f"{ui_snapshot!r}"
+            )
+
         print(
-            "PASS: installed Tauri desktop launched the packaged backend sidecar; the live sidecar "
-            "imported NEW_1, selected providers, discovered both real GGUFs, loaded/unloaded models, "
-            "and completed real chat streams on native Q4, NEW_1's general llama.cpp fallback, "
-            "and Workspace's bundled llama.cpp default.",
+            "PASS: installed Tauri desktop and packaged sidecar completed native Q4, NEW_1 fallback, "
+            "bundled llama.cpp, and an actual rendered chat submission inside the Tauri WebView2.",
             flush=True,
         )
         print(
@@ -224,7 +359,9 @@ def run_acceptance(args: argparse.Namespace) -> None:
             f"native_load={native_result['load'].get('load_time_seconds')}s; "
             f"fallback_load={fallback_result['load'].get('load_time_seconds')}s; "
             f"default_load={default_result['load'].get('load_time_seconds')}s; "
-            f"responses={[native_result['text'], fallback_result['text'], default_result['text']]!r}",
+            f"responses={[native_result['text'], fallback_result['text'], default_result['text']]!r}; "
+            f"rendered_ui_answer={ui_result['answer']!r}; "
+            f"ui_mutations={ui_result['assistant_dom_mutations']}",
             flush=True,
         )
 
@@ -234,6 +371,7 @@ def main() -> int:
         description="Verify model import, load, chat and unload over the actual packaged desktop sidecar."
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--ui-debug-url", default=None, help="WebView2 CDP endpoint used to test the actual Tauri chat window.")
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--fallback-model-path", required=True, type=Path)
