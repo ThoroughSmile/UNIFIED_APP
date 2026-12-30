@@ -7,7 +7,9 @@ from typing import Any
 
 import httpx
 
-from validate_runtime_package import exercise_workspace_model_api
+from validate_runtime_package import _configure_console_encoding, exercise_workspace_model_api
+
+_configure_console_encoding()
 
 
 EXPECTED_MODEL_SHA256 = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
