@@ -226,6 +226,16 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str, client: httpx.
                 arg=previous_count,
                 timeout=90_000,
             )
+            # The first DOM mutation is only the first streamed fragment.
+            # Wait until App.jsx has consumed the terminal event, saved the
+            # assistant response, and released chatSending before reading it.
+            page.wait_for_function(
+                """() => {
+                  const input = document.querySelector('[data-testid="chat-input"]');
+                  return !!input && !input.disabled;
+                }""",
+                timeout=90_000,
+            )
             answers = page.locator('[data-testid="assistant-message"] .message-content')
             answer = answers.last.inner_text().strip()
             if "WORKSPACE_RENDERED_CHAT_OK" not in answer.upper():
