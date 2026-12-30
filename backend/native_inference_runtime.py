@@ -156,27 +156,28 @@ def _validate_asset_cache_directory(
         marker_path = folder / ASSET_CACHE_MARKER
         if not marker_path.is_symlink() and marker_path.is_file() and marker_path.stat().st_size <= ASSET_CACHE_MARKER_MAX_BYTES:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
-            marker_files = marker.get("files") if isinstance(marker, dict) else None
-            if (
-                marker.get("format_version") == 1
-                and marker.get("asset_id") == asset_id
-                and marker.get("revision") == revision
-                and marker.get("checksum_sha256") == checksum_sha256
-                and isinstance(marker_files, dict)
-                and set(marker_files) == expected_files
-            ):
-                unchanged = True
-                for filename, stat_record in stat_records.items():
-                    cached = marker_files.get(filename)
-                    if (
-                        not isinstance(cached, dict)
-                        or cached.get("sha256") != checksums[filename]
-                        or any(cached.get(key) != value for key, value in stat_record.items())
-                    ):
-                        unchanged = False
-                        break
-                if unchanged:
-                    return True
+            if isinstance(marker, dict):
+                marker_files = marker.get("files")
+                if (
+                    marker.get("format_version") == 1
+                    and marker.get("asset_id") == asset_id
+                    and marker.get("revision") == revision
+                    and marker.get("checksum_sha256") == checksum_sha256
+                    and isinstance(marker_files, dict)
+                    and set(marker_files) == expected_files
+                ):
+                    unchanged = True
+                    for filename, stat_record in stat_records.items():
+                        cached = marker_files.get(filename)
+                        if (
+                            not isinstance(cached, dict)
+                            or cached.get("sha256") != checksums[filename]
+                            or any(cached.get(key) != value for key, value in stat_record.items())
+                        ):
+                            unchanged = False
+                            break
+                    if unchanged:
+                        return True
 
         # No valid stamp, or a file changed. Re-hash the complete snapshot before
         # re-establishing the fast cache record.
@@ -1118,7 +1119,7 @@ class NativeInferenceRuntimeManager:
             staging = Path(tempfile.mkdtemp(prefix=f".{asset_id}-", dir=cache_root))
             base_url = f"https://huggingface.co/{asset['repository']}/resolve/{revision}"
             try:
-                timeout = httpx.Timeout(120.0, connect=30.0)
+                timeout = httpx.Timeout(connect=15.0, read=20.0, write=20.0, pool=10.0)
                 with httpx.Client(follow_redirects=True, timeout=timeout, trust_env=True) as client:
                     checksum_name = asset.get("checksum_file", "SHA256SUMS")
                     checksum_response = client.get(f"{base_url}/{checksum_name}")

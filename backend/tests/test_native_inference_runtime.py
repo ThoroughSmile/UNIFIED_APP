@@ -309,7 +309,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(self.manager._manifest()["executable"], f"bin/{server_name}")
 
     def test_verified_native_asset_cache_skips_rehash_until_file_identity_changes(self):
-        from native_inference_runtime import _validate_asset_cache_directory, _sha256
+        from native_inference_runtime import _validate_asset_cache_directory
 
         cache = self.root / "asset-cache"
         cache.mkdir()
@@ -318,7 +318,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         weight.write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
         checksum_path = cache / "SHA256SUMS"
-        checksum_path.write_text(f"{digest}  model.q35h\\n", encoding="utf-8")
+        checksum_path.write_text(f"{digest}  model.q35h\n", encoding="utf-8")
 
         self.assertTrue(_validate_asset_cache_directory(
             cache,
