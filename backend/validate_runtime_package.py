@@ -57,6 +57,7 @@ def sha256_file(path: Path) -> str:
 async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
     started = time.perf_counter()
     first_token_seconds: float | None = None
+    first_generated_token_seconds: float | None = None
     text_parts: list[str] = []
     reasoning_characters = 0
     event_counts: dict[str, int] = {}
@@ -75,9 +76,12 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
         if event.kind in {"text_delta", "reasoning_delta"}:
             fragment = event.data.get("content")
             if isinstance(fragment, str) and fragment:
-                if first_token_seconds is None:
-                    first_token_seconds = time.perf_counter() - started
+                elapsed = time.perf_counter() - started
+                if first_generated_token_seconds is None:
+                    first_generated_token_seconds = elapsed
                 if event.kind == "text_delta":
+                    if first_token_seconds is None:
+                        first_token_seconds = elapsed
                     text_parts.append(fragment)
                 else:
                     reasoning_characters += len(fragment)
@@ -116,6 +120,7 @@ async def collect_stream(adapter: Any, payload: dict[str, Any]) -> dict[str, Any
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "first_token_seconds": first_token_seconds,
+        "first_generated_token_seconds": first_generated_token_seconds,
         "elapsed_seconds": elapsed,
         "end_to_end_tokens_per_second": completion_tokens / elapsed if elapsed > 0 else 0.0,
         "prompt_per_second": timings.get("prompt_per_second"),
@@ -206,7 +211,15 @@ def exercise_workspace_model_api(
     metrics: dict[str, Any] = {}
     for repetition in range(1, chat_repetitions + 1):
         started_chat = time.perf_counter()
-        response = client.post(
+        response_parts: list[str] = []
+        errors: list[str] = []
+        repetition_metrics: dict[str, Any] = {}
+        event_types: list[str] = []
+        first_visible_seconds: float | None = None
+        reasoning_characters = 0
+        heartbeat_events = 0
+        with client.stream(
+            "POST",
             "/api/chat/stream",
             headers=headers,
             json={
@@ -215,54 +228,71 @@ def exercise_workspace_model_api(
                     "role": "user",
                     "content": "Reply with exactly the single word READY. Do not include analysis or explanation.",
                 }],
-                # Match Workspace's shipped DEFAULT_MODEL_SETTINGS. The native
-                # runtime supplies its advertised presence-penalty default when omitted.
+                # Match the app's shipped fast-answer settings. Reasoning is opt-in.
                 "temperature": 0.7,
                 "top_p": 0.95,
                 "top_k": 40,
                 "repeat_penalty": 1.0,
                 "max_output_tokens": max_output_tokens,
-                "thinking_mode": "auto",
+                "thinking_mode": "off",
             },
-        )
+        ) as response:
+            if response.status_code != 200:
+                body = response.read().decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"{label}: chat-stream repetition {repetition}/{chat_repetitions} failed: "
+                    f"HTTP {response.status_code}; body={body[:3000]!r}"
+                )
+            for line in response.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line.partition(":")[2].strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError(
+                        f"{label}: malformed Workspace SSE data on repetition {repetition}: {raw[:500]!r}"
+                    ) from error
+                if not isinstance(event, dict):
+                    continue
+                event_type = event.get("type")
+                event_types.append(str(event_type))
+                if event_type == "delta" and isinstance(event.get("content"), str):
+                    if event["content"] and first_visible_seconds is None:
+                        first_visible_seconds = time.perf_counter() - started_chat
+                    response_parts.append(event["content"])
+                elif event_type == "replace" and isinstance(event.get("content"), str):
+                    if event["content"] and first_visible_seconds is None:
+                        first_visible_seconds = time.perf_counter() - started_chat
+                    response_parts = [event["content"]]
+                elif event_type == "reasoning":
+                    reasoning_characters += len(str(event.get("content") or ""))
+                elif event_type == "heartbeat":
+                    heartbeat_events += 1
+                elif event_type == "error":
+                    errors.append(str(event.get("message") or "Unknown stream error"))
+                elif event_type == "done" and event.get("error"):
+                    errors.append(str(event["error"]))
+                elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
+                    repetition_metrics = event["metrics"]
+
         repetition_elapsed = time.perf_counter() - started_chat
         chat_elapsed += repetition_elapsed
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"{label}: chat-stream repetition {repetition}/{chat_repetitions} failed: "
-                f"HTTP {response.status_code}; body={response.text[:3000]!r}"
-            )
-
-        response_parts: list[str] = []
-        errors: list[str] = []
-        repetition_metrics: dict[str, Any] = {}
-        event_types: list[str] = []
-        for line in response.iter_lines():
-            if not line.startswith("data:"):
-                continue
-            raw = line.partition(":")[2].strip()
-            if not raw:
-                continue
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError as error:
-                raise RuntimeError(
-                    f"{label}: malformed Workspace SSE data on repetition {repetition}: {raw[:500]!r}"
-                ) from error
-            if not isinstance(event, dict):
-                continue
-            event_type = event.get("type")
-            event_types.append(str(event_type))
-            if event_type == "delta" and isinstance(event.get("content"), str):
-                response_parts.append(event["content"])
-            elif event_type == "error":
-                errors.append(str(event.get("message") or "Unknown stream error"))
-            elif event_type == "done" and event.get("error"):
-                errors.append(str(event["error"]))
-            elif event_type == "metrics" and isinstance(event.get("metrics"), dict):
-                repetition_metrics = event["metrics"]
-
         output = "".join(response_parts).strip()
+        if first_visible_seconds is None:
+            raise RuntimeError(
+                f"{label}: no visible answer text was streamed. Elapsed={repetition_elapsed:.1f}s; "
+                f"reasoning_characters={reasoning_characters}; heartbeats={heartbeat_events}; "
+                f"events={event_types!r}; metrics={repetition_metrics!r}"
+            )
+        if first_visible_seconds > 90.0:
+            raise RuntimeError(
+                f"{label}: first visible answer text arrived after {first_visible_seconds:.1f}s "
+                f"(90s maximum); reasoning_characters={reasoning_characters}; "
+                f"heartbeats={heartbeat_events}; metrics={repetition_metrics!r}"
+            )
         if errors:
             raise RuntimeError(
                 f"{label}: repetition {repetition}/{chat_repetitions} reported errors: "
@@ -301,7 +331,8 @@ def exercise_workspace_model_api(
         metrics = repetition_metrics
         print(
             f"PASS: {label} chat {repetition}/{chat_repetitions}: "
-            f"elapsed={repetition_elapsed:.3f}s, output={output!r}, metrics={repetition_metrics!r}",
+            f"elapsed={repetition_elapsed:.3f}s, visible_ttft={first_visible_seconds:.3f}s, "
+            f"heartbeat_events={heartbeat_events}, output={output!r}, metrics={repetition_metrics!r}",
             flush=True,
         )
 

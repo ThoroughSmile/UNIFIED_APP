@@ -171,6 +171,20 @@ class WorkspaceApiTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workspace_module.ChatMessage(role="user", content="   ")
 
+    def test_chat_request_defaults_to_fast_answer_mode(self):
+        request = workspace_module.ChatRequest(
+            model="models/qwen35-0.8b",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        self.assertEqual(request.thinking_mode, "off")
+        body = workspace_module.build_chat_request_body(
+            request,
+            [message.model_dump() for message in request.messages],
+            {"chat_options": ["temperature", "thinking_mode"]},
+        )
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+
     def test_chat_stream_preserves_engine_measured_timing_precision(self):
         snapshot = {
             "connected": True,
@@ -201,6 +215,7 @@ class WorkspaceApiTests(unittest.TestCase):
                 yield RuntimeEvent("progress", {
                     "stage": "prompt_processing", "progress": 0, "estimated": False,
                 })
+                yield RuntimeEvent("reasoning_delta", {"content": "Brief internal reasoning."})
                 await asyncio.sleep(0.02)
                 yield RuntimeEvent("progress", {
                     "stage": "prompt_processing", "progress": 1, "estimated": False,
@@ -244,6 +259,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertFalse(metrics["prompt_processing_estimated"])
         self.assertGreater(metrics["prompt_tokens_per_second"], 0)
         self.assertEqual(metrics["tokens_per_second"], 75.0)
+        self.assertGreater(metrics["time_to_first_visible_token_ms"], metrics["time_to_first_token_ms"])
         self.assertTrue(any(event.get("type") == "delta" for event in events))
 
     def test_chat_stream_replaces_conflicting_partial_text_with_final_answer(self):

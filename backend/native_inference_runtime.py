@@ -350,6 +350,12 @@ class NativeInferenceRuntimeManager:
         self.startup_timeout = max(5.0, float(startup_timeout))
         self.sleep = sleep
         self._lock = threading.RLock()
+        self._load_progress_lock = threading.Lock()
+        self._load_progress_state: dict[str, Any] = {
+            "active": False,
+            "stage": "idle",
+            "message": "No model load is in progress.",
+        }
         self._process: Any = None
         self._process_is_psutil = False
         self._log_handle: Any = None
@@ -921,7 +927,7 @@ class NativeInferenceRuntimeManager:
                 shutil.rmtree(staging, ignore_errors=True)
             return self.status()
 
-    def _ensure_manifest_assets(self, manifest: dict[str, Any]) -> dict[str, Path]:
+    def _ensure_manifest_assets(self, manifest: dict[str, Any], progress_callback: Any = None) -> dict[str, Path]:
         root = self._current_directory()
         if root is None:
             raise NativeInferenceRuntimeError("The custom engine package is no longer installed.")
@@ -934,7 +940,10 @@ class NativeInferenceRuntimeManager:
         if not resolved_cache.is_relative_to(resolved_runtime):
             raise NativeInferenceRuntimeError("The custom engine asset cache escaped the runtime folder.")
         resolved: dict[str, Path] = {}
-        for asset in manifest.get("assets", []):
+        asset_list = manifest.get("assets", [])
+        if callable(progress_callback):
+            progress_callback(active=True, stage="checking_assets", message="Checking cached model assets…")
+        for asset in asset_list:
             asset_id = asset["id"]
             revision = asset["revision"]
             destination = cache_root / f"{asset_id}-{revision}"
@@ -979,11 +988,15 @@ class NativeInferenceRuntimeManager:
                     return False
 
             if destination.exists() or destination.is_symlink():
+                if callable(progress_callback):
+                    progress_callback(active=True, stage="verifying_cache", message=f"Verifying cached model assets: {asset_id}…")
                 if not validate_directory(destination):
                     raise NativeInferenceRuntimeError(
                         f"The cached {asset_id} model asset failed checksum verification. Remove its cache folder and retry."
                     )
                 resolved[asset_id] = destination
+                if callable(progress_callback):
+                    progress_callback(active=True, stage="assets_ready", message="Required model assets are already cached.")
                 continue
 
             staging = Path(tempfile.mkdtemp(prefix=f".{asset_id}-", dir=cache_root))
@@ -1010,12 +1023,29 @@ class NativeInferenceRuntimeManager:
                     max_file = int(asset.get("max_file_bytes", MAX_ASSET_FILE_BYTES))
                     max_total = int(asset.get("max_total_bytes", MAX_ASSET_TOTAL_BYTES))
                     total_downloaded = 0
-                    for filename in asset["files"]:
+                    total_files = len(asset["files"])
+                    for file_index, filename in enumerate(asset["files"], start=1):
                         digest = hashlib.sha256()
                         partial = staging / f"{filename}.partial"
                         file_size = 0
                         with client.stream("GET", f"{base_url}/{filename}") as response:
                             response.raise_for_status()
+                            try:
+                                current_file_total_bytes = int(response.headers.get("content-length", "0"))
+                            except (TypeError, ValueError):
+                                current_file_total_bytes = 0
+                            if callable(progress_callback):
+                                progress_callback(
+                                    active=True,
+                                    stage="downloading",
+                                    message=f"Downloading model assets: {filename} ({file_index}/{total_files})…",
+                                    current_file=filename,
+                                    file_index=file_index,
+                                    total_files=total_files,
+                                    downloaded_bytes=total_downloaded,
+                                    current_file_bytes=0,
+                                    current_file_total_bytes=current_file_total_bytes,
+                                )
                             with partial.open("xb") as output:
                                 for chunk in response.iter_bytes(chunk_size=1024 * 1024):
                                     file_size += len(chunk)
@@ -1024,6 +1054,20 @@ class NativeInferenceRuntimeManager:
                                         raise NativeInferenceRuntimeError(f"The {asset_id} asset exceeds its declared size limit.")
                                     digest.update(chunk)
                                     output.write(chunk)
+                                    if callable(progress_callback):
+                                        progress_callback(
+                                            active=True,
+                                            stage="downloading",
+                                            message=f"Downloading model assets: {filename} ({file_index}/{total_files})…",
+                                            current_file=filename,
+                                            file_index=file_index,
+                                            total_files=total_files,
+                                            downloaded_bytes=total_downloaded,
+                                            current_file_bytes=file_size,
+                                            current_file_total_bytes=current_file_total_bytes,
+                                        )
+                        if callable(progress_callback):
+                            progress_callback(active=True, stage="verifying_asset", message=f"Verifying downloaded model asset: {filename}…")
                         if file_size <= 0 or digest.hexdigest() != checksums[filename]:
                             raise NativeInferenceRuntimeError(f"SHA-256 verification failed for {asset_id}/{filename}.")
                         partial.replace(staging / filename)
@@ -1031,6 +1075,8 @@ class NativeInferenceRuntimeManager:
                     raise NativeInferenceRuntimeError(f"The downloaded {asset_id} asset failed final verification.")
                 os.replace(staging, destination)
                 resolved[asset_id] = destination
+                if callable(progress_callback):
+                    progress_callback(active=True, stage="assets_ready", message="Model assets downloaded and verified.")
             except NativeInferenceRuntimeError:
                 raise
             except (httpx.HTTPError, OSError, ValueError, UnicodeError) as error:
@@ -1040,6 +1086,26 @@ class NativeInferenceRuntimeManager:
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
         return resolved
+
+    def _set_load_progress(self, **changes: Any) -> None:
+        """Publish load progress independently of the lock held by model startup."""
+        with self._load_progress_lock:
+            if changes.get("active") is True and not self._load_progress_state.get("_started_at"):
+                self._load_progress_state["_started_at"] = time.monotonic()
+            self._load_progress_state.update(changes)
+            if changes.get("active") is False:
+                self._load_progress_state.pop("_started_at", None)
+
+    def load_progress(self) -> dict[str, Any]:
+        """Return a nonblocking progress snapshot while the model lock is held."""
+        with self._load_progress_lock:
+            result = dict(self._load_progress_state)
+        started_at = result.pop("_started_at", None)
+        if result.get("active") and isinstance(started_at, (int, float)):
+            result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
+        else:
+            result.setdefault("elapsed_seconds", 0.0)
+        return result
 
     def _free_loopback_port(self) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -1284,21 +1350,36 @@ class NativeInferenceRuntimeManager:
                     }
                 raise NativeInferenceRuntimeError("Unload the currently loaded model before loading another model.")
 
+            load_started = time.monotonic()
+            self._load_started_at = load_started
+            self._set_load_progress(
+                active=True,
+                stage="preparing_assets",
+                message="Preparing model assets and inference engine…",
+                model_id=model_id,
+            )
             port = self._free_loopback_port()
             execution_backend = validation["execution_backend"]
-            if execution_backend == "native_q4":
-                assets = self._ensure_manifest_assets(manifest)
-                launch_spec = manifest["arguments"]
-            elif execution_backend == "llama.cpp":
-                assets = {}
-                launch_spec = manifest.get("fallback_arguments")
-                if not launch_spec:
-                    raise NativeInferenceRuntimeError(
-                        "This model requires the general llama.cpp route, but the package has no fallback command."
-                    )
-            else:
-                assets = self._ensure_manifest_assets(manifest)
-                launch_spec = manifest["arguments"]
+            try:
+                if execution_backend == "native_q4":
+                    assets = self._ensure_manifest_assets(manifest, progress_callback=self._set_load_progress)
+                    launch_spec = manifest["arguments"]
+                elif execution_backend == "llama.cpp":
+                    assets = {}
+                    launch_spec = manifest.get("fallback_arguments")
+                    if not launch_spec:
+                        raise NativeInferenceRuntimeError(
+                            "This model requires the general llama.cpp route, but the package has no fallback command."
+                        )
+                else:
+                    assets = self._ensure_manifest_assets(manifest, progress_callback=self._set_load_progress)
+                    launch_spec = manifest["arguments"]
+            except Exception as error:
+                elapsed = time.monotonic() - load_started
+                self._last_model_load_time_ms = round(elapsed * 1000, 1)
+                self._set_load_progress(active=False, stage="failed", message=str(error), load_time_seconds=round(elapsed, 3))
+                self._load_started_at = None
+                raise
             executable = (root / Path(*PurePosixPath(manifest["executable"]).parts)).resolve(strict=True)
             if not executable.is_file() or not executable.is_relative_to(root.resolve(strict=True)):
                 raise NativeInferenceRuntimeError("The custom engine executable path is invalid.")
@@ -1366,8 +1447,8 @@ class NativeInferenceRuntimeManager:
                     "model_profile": validation.get("model_profile"),
                     "fallback_reason": validation.get("fallback_reason"),
                 }
-                self._load_started_at = time.monotonic()
                 self._last_error = None
+                self._set_load_progress(active=True, stage="starting_engine", message="Starting inference server…")
                 self._write_process_record()
                 deadline = time.monotonic() + self.startup_timeout
                 while time.monotonic() < deadline:
@@ -1377,8 +1458,10 @@ class NativeInferenceRuntimeManager:
                             + self._read_log_tail(log_path)
                         )
                     if self._probe_health():
-                        elapsed = time.monotonic() - (self._load_started_at or time.monotonic())
+                        elapsed = time.monotonic() - load_started
                         self._last_model_load_time_ms = round(elapsed * 1000, 1)
+                        self._set_load_progress(active=False, stage="ready", message="Model is ready.", load_time_seconds=round(elapsed, 3))
+                        self._load_started_at = None
                         return {
                             "model_id": model_id,
                             "load_time_seconds": round(elapsed, 3),
@@ -1392,6 +1475,10 @@ class NativeInferenceRuntimeManager:
                 )
             except Exception as error:
                 self._last_error = str(error)
+                elapsed = time.monotonic() - load_started
+                self._last_model_load_time_ms = round(elapsed * 1000, 1)
+                self._set_load_progress(active=False, stage="failed", message=str(error), load_time_seconds=round(elapsed, 3))
+                self._load_started_at = None
                 self.stop()
                 if isinstance(error, NativeInferenceRuntimeError):
                     raise

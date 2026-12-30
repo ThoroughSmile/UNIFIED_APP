@@ -784,7 +784,7 @@ class ChatRequest(BaseModel):
     min_p: float = Field(default=0.05, ge=0, le=1.0)
     repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.0)
     max_output_tokens: int = Field(default=2048, ge=1, le=32768)
-    thinking_mode: Literal["auto", "on", "off"] = "auto"
+    thinking_mode: Literal["auto", "on", "off"] = "off"
 
 
 class ConversationCreate(BaseModel):
@@ -1192,6 +1192,14 @@ async def validate_model(request: ModelLoadRequest) -> dict:
     except (LlamaRuntimeError, NativeInferenceRuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"success": True, "validation": result}
+
+
+@app.get("/api/runtime/load-progress")
+def runtime_load_progress() -> dict:
+    """Read custom-engine download/startup progress without taking its model lock."""
+    if native_inference_runtime_manager.selected_provider == "native_inference":
+        return native_inference_runtime_manager.load_progress()
+    return {"active": False, "stage": "idle", "message": "No custom engine load is in progress."}
 
 
 @app.post("/api/models/load")
@@ -2460,6 +2468,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         request_started = perf_counter()
         resource_tracking = start_resource_tracking()
         first_generated_at = None
+        first_visible_generated_at = None
         prompt_started_at = None
         prompt_ended_at = None
         prompt_processing_estimated = False
@@ -2523,8 +2532,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 elif event.kind == "text_delta":
                     fragment = data.get("content", "")
                     if isinstance(fragment, str) and fragment:
+                        now = perf_counter()
                         if first_generated_at is None:
-                            first_generated_at = perf_counter()
+                            first_generated_at = now
+                        if first_visible_generated_at is None:
+                            first_visible_generated_at = now
                         response_text += fragment
                         yield make_event({"type": "delta", "content": fragment})
                 elif event.kind == "usage":
@@ -2609,23 +2621,32 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     if isinstance(aggregate_message, str) and aggregate_message:
                         if not response_text:
                             response_text = aggregate_message
+                            now = perf_counter()
                             if first_generated_at is None:
-                                first_generated_at = perf_counter()
+                                first_generated_at = now
+                            if first_visible_generated_at is None:
+                                first_visible_generated_at = now
                             yield make_event({"type": "delta", "content": aggregate_message})
                         elif aggregate_message.startswith(response_text):
                             missing = aggregate_message[len(response_text):]
                             response_text = aggregate_message
                             if missing:
+                                now = perf_counter()
                                 if first_generated_at is None:
-                                    first_generated_at = perf_counter()
+                                    first_generated_at = now
+                                if first_visible_generated_at is None:
+                                    first_visible_generated_at = now
                                 yield make_event({"type": "delta", "content": missing})
                         elif aggregate_message != response_text:
                             # Trust the complete response over a conflicting
                             # partial stream. Never save or display bad fragments
                             # as the final assistant answer.
                             response_text = aggregate_message
+                            now = perf_counter()
                             if first_generated_at is None:
-                                first_generated_at = perf_counter()
+                                first_generated_at = now
+                            if first_visible_generated_at is None:
+                                first_visible_generated_at = now
                             yield make_event({"type": "replace", "content": aggregate_message})
                     aggregate_reasoning = data.get("reasoning")
                     if isinstance(aggregate_reasoning, str):
@@ -2753,6 +2774,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             prompt_ms = (first_generated_at - request_started) * 1000
             prompt_processing_estimated = True
         time_to_first_ms = round((first_generated_at - request_started) * 1000, 1) if first_generated_at else None
+        time_to_first_visible_ms = round((first_visible_generated_at - request_started) * 1000, 1) if first_visible_generated_at else None
         generation_ms = round((finished - first_generated_at) * 1000, 1) if first_generated_at else None
         if generation_ms is None and isinstance(timing_details.get("predicted_ms"), (int, float)):
             generation_ms = round(float(timing_details["predicted_ms"]), 1)
@@ -2787,6 +2809,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             "timing_precision": usage.get("timing_precision"),
             "prompt_tokens_per_second": prompt_tokens_per_second,
             "time_to_first_token_ms": time_to_first_ms,
+            "time_to_first_visible_token_ms": time_to_first_visible_ms,
             "generation_duration_ms": generation_ms,
             "tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,
             "output_tokens_per_second": round(float(tokens_per_second), 2) if isinstance(tokens_per_second, (int, float)) else None,

@@ -5,13 +5,13 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "
 const IS_DESKTOP_BUILD = import.meta.env.MODE === "desktop";
 const MODEL_SETTINGS_STORAGE_KEY = "workspace.modelSettings.v1";
 const DEFAULT_MODEL_SETTINGS = Object.freeze({
-  contextLength: "8192",
-  reasoningBudget: "256",
+  contextLength: "4096",
+  reasoningBudget: "0",
   concurrentPredictions: "1",
-  batchSize: "512",
-  ubatchSize: "128",
+  batchSize: "256",
+  ubatchSize: "64",
   maxOutputTokens: "2048",
-  thinkingMode: "auto",
+  thinkingMode: "off",
   temperature: "0.7",
   topP: "0.95",
   topK: "40",
@@ -24,25 +24,41 @@ function readSavedModelSettings() {
     const saved = JSON.parse(window.localStorage.getItem(MODEL_SETTINGS_STORAGE_KEY) || "{}");
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
     const schemaVersion = Number(saved.__schemaVersion || 1);
-    if (schemaVersion >= 3) return saved;
-    const migrated = { ...saved, __schemaVersion: 3 };
+    if (schemaVersion >= 4) return saved;
+    const migrated = { ...saved, __schemaVersion: 4 };
     Object.entries(saved).forEach(([modelId, settings]) => {
       if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
       const { gpuLayers: _legacyGpuLayers, ...cleanSettings } = settings;
-      if (schemaVersion >= 2) {
-        migrated[modelId] = cleanSettings;
-        return;
+      if (schemaVersion < 2) {
+        const previousContext = Number(settings.contextLength);
+        Object.assign(cleanSettings, {
+          contextLength: String(Number.isFinite(previousContext)
+            ? Math.min(8192, Math.max(256, previousContext))
+            : 8192),
+          concurrentPredictions: "1",
+          batchSize: "512",
+          ubatchSize: "128",
+        });
       }
-      const previousContext = Number(settings.contextLength);
-      migrated[modelId] = {
-        ...cleanSettings,
-        contextLength: String(Number.isFinite(previousContext)
-          ? Math.min(8192, Math.max(256, previousContext))
-          : 8192),
-        concurrentPredictions: "1",
-        batchSize: "512",
-        ubatchSize: "128",
-      };
+      if (schemaVersion < 4) {
+        // Retire the old heavy/auto-thinking defaults but preserve explicit custom values.
+        if (cleanSettings.contextLength == null || String(cleanSettings.contextLength) === "8192") {
+          cleanSettings.contextLength = "4096";
+        }
+        if (cleanSettings.reasoningBudget == null || String(cleanSettings.reasoningBudget) === "256") {
+          cleanSettings.reasoningBudget = "0";
+        }
+        if (cleanSettings.batchSize == null || String(cleanSettings.batchSize) === "512") {
+          cleanSettings.batchSize = "256";
+        }
+        if (cleanSettings.ubatchSize == null || String(cleanSettings.ubatchSize) === "128") {
+          cleanSettings.ubatchSize = "64";
+        }
+        if (cleanSettings.thinkingMode == null || cleanSettings.thinkingMode === "auto") {
+          cleanSettings.thinkingMode = "off";
+        }
+      }
+      migrated[modelId] = cleanSettings;
     });
     window.localStorage.setItem(MODEL_SETTINGS_STORAGE_KEY, JSON.stringify(migrated));
     return migrated;
@@ -210,7 +226,8 @@ function ResponseMetrics({ metrics, compact = false }) {
     ["Model requests", metrics.model_requests],
     ["Prompt processing", formatDuration(metrics.prompt_processing_ms)],
     ["Prompt speed", formatRate(metrics.prompt_tokens_per_second)],
-    ["Time to first token", formatDuration(metrics.time_to_first_token_ms)],
+    ["First model token", formatDuration(metrics.time_to_first_token_ms)],
+    ["First visible answer", formatDuration(metrics.time_to_first_visible_token_ms)],
     ["Generation", formatDuration(metrics.generation_duration_ms)],
     ["Generation speed", formatRate(metrics.tokens_per_second ?? metrics.output_tokens_per_second)],
     ["MCP integrations", metrics.integrations_available],
@@ -477,6 +494,7 @@ export default function App() {
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
+  const [chatActivity, setChatActivity] = useState("");
   const [chatError, setChatError] = useState("");
   const [chatAttachments, setChatAttachments] = useState([]);
   const [chatAttachmentBusy, setChatAttachmentBusy] = useState(false);
@@ -1045,6 +1063,33 @@ export default function App() {
     if (chatArea) chatArea.scrollTop = chatArea.scrollHeight;
   }, [tab]);
 
+  useEffect(() => {
+    if (!modelLoading) return undefined;
+    let cancelled = false;
+    const refreshLoadProgress = async () => {
+      try {
+        const progress = await apiJson("/api/runtime/load-progress");
+        if (cancelled || !progress?.active) return;
+        let message = progress.message || "Loading model…";
+        if (progress.current_file && progress.current_file_total_bytes > 0) {
+          message += " " + formatBytes(progress.current_file_bytes || 0)
+            + " / " + formatBytes(progress.current_file_total_bytes);
+        }
+        const elapsed = Number(progress.elapsed_seconds);
+        if (Number.isFinite(elapsed) && elapsed > 0) message += " · " + Math.round(elapsed) + "s";
+        setStatusMessage(message);
+      } catch {
+        // The ordinary model-load response still reports any terminal error.
+      }
+    };
+    void refreshLoadProgress();
+    const interval = window.setInterval(() => { void refreshLoadProgress(); }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [modelLoading]);
+
   const currentModel = useMemo(
     () => connection.models.find((item) => item.id === selectedModel) || null,
     [connection.models, selectedModel],
@@ -1345,6 +1390,7 @@ export default function App() {
       });
     }
     setModelLoading(true);
+    setStatusMessage("Preparing model and checking cached assets…");
     try {
       return await apiJson("/api/models/load", {
         method: "POST",
@@ -1675,6 +1721,7 @@ export default function App() {
       setChatAttachments([]);
     }
     setChatSending(true);
+    setChatActivity("Preparing request…");
     setChatError("");
 
     const controller = new AbortController();
@@ -1688,6 +1735,7 @@ export default function App() {
     let streamErrorMessage = "";
     const requestStartedAt = performance.now();
     let firstOutputAt = null;
+    let firstVisibleOutputAt = null;
 
     try {
       if (!targetConversationId) {
@@ -1712,6 +1760,7 @@ export default function App() {
         item && typeof item.content === "string"
         && (item.role !== "assistant" || item.content.trim().length > 0)
       ));
+      setChatActivity("Waiting for model output…");
       const response = await fetch(apiUrl("/api/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1738,14 +1787,26 @@ export default function App() {
         const line = block.split(/\r?\n/).find((item) => item.startsWith("data:"));
         if (!line) return;
         const event = JSON.parse(line.slice(5).trim());
-        if (event.type === "delta" || event.type === "text_delta") {
+        if (event.type === "heartbeat") {
+          const elapsedSeconds = Math.max(1, Math.floor((performance.now() - requestStartedAt) / 1000));
+          const stage = answer
+            ? "Generating visible answer"
+            : thought
+              ? "Model is reasoning; no visible answer yet"
+              : "Model is still processing; no visible answer yet";
+          setChatActivity(stage + " (" + elapsedSeconds + "s elapsed).");
+        } else if (event.type === "delta" || event.type === "text_delta") {
           const fragment = event.content || "";
           answer += fragment;
           if (fragment && firstOutputAt === null) firstOutputAt = performance.now();
+          if (fragment && firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
+          if (fragment) setChatActivity("Generating visible answer…");
           updateChatMessage(assistantMessage.id, { content: answer });
         } else if (event.type === "replace") {
           answer = typeof event.content === "string" ? event.content : "";
           if (answer && firstOutputAt === null) firstOutputAt = performance.now();
+          if (answer && firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
+          if (answer) setChatActivity("Generating visible answer…");
           updateChatMessage(assistantMessage.id, { content: answer });
         } else if (event.type === "finished") {
           const finalAnswer = typeof event.message === "string"
@@ -1757,11 +1818,14 @@ export default function App() {
           if (finalAnswer && finalAnswer !== answer) {
             answer = finalAnswer;
             if (firstOutputAt === null) firstOutputAt = performance.now();
+            if (firstVisibleOutputAt === null) firstVisibleOutputAt = performance.now();
+            setChatActivity("Finishing answer…");
             updateChatMessage(assistantMessage.id, { content: answer });
           }
         } else if (event.type === "reasoning") {
           thought += event.content || "";
           if (event.content && firstOutputAt === null) firstOutputAt = performance.now();
+          if (!answer && event.content) setChatActivity("Model is reasoning; no visible answer yet…");
           updateChatMessage(assistantMessage.id, { reasoning: thought });
         } else if (event.type === "tool_call") {
           const call = event.call;
@@ -1839,6 +1903,9 @@ export default function App() {
           time_to_first_token_ms: firstOutputAt === null
             ? null
             : Math.round(firstOutputAt - requestStartedAt),
+          time_to_first_visible_token_ms: firstVisibleOutputAt === null
+            ? null
+            : Math.round(firstVisibleOutputAt - requestStartedAt),
           generation_duration_ms: firstOutputAt === null
             ? null
             : Math.round(stoppedAt - firstOutputAt),
@@ -1878,6 +1945,7 @@ export default function App() {
       }
       chatAbortRef.current = null;
       setChatSending(false);
+      setChatActivity("");
       chatInputRef.current?.focus();
     }
   }
@@ -2484,6 +2552,11 @@ export default function App() {
                         <ReasoningPanel text={item.reasoning} />
                         <ToolCallsPanel toolCalls={item.tool_calls || item.metrics?.tool_calls} />
                         {item.role === "assistant" && <ResponseMetrics metrics={item.metrics} compact />}
+                        {item.role === "assistant" && chatSending && index === messages.length - 1 && (
+                          <div className="chat-progress" role="status" aria-live="polite">
+                            {chatActivity || "Starting model response…"}
+                          </div>
+                        )}
                       </div>
                     </article>
                     );
