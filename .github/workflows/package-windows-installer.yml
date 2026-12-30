@@ -71,19 +71,22 @@ jobs:
 
           if (
             $publishedManifest.engine_id -ne "new1" -or
-            $publishedManifest.version -ne "0.1.0-preview.14" -or
+            $publishedManifest.version -ne "0.1.0-preview.16" -or
             $publishedManifest.platform -ne "windows-x64" -or
             $publishedManifest.protocol -ne "workspace_runtime_v1" -or
             $publishedManifest.fallback_engine -ne "llama.cpp" -or
             -not $publishedManifest.fallback_arguments -or
             $publishedManifest.model_profile.model_sha256 -ne "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526" -or
             -not $publishedManifest.files.'bin/llama-server.exe' -or
+            -not $publishedManifest.capabilities.native_timing -or
+            $publishedManifest.capabilities.timing_precision -ne "engine_measured" -or
+            $publishedManifest.capabilities.chat_options -notcontains "repeat_penalty" -or
             -not $publishedManifest.files.'bin/vcomp140.dll' -or
             -not $publishedManifest.files.'bin/vcruntime140.dll' -or
             -not $publishedManifest.files.'bin/msvcp140.dll' -or
             $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -ne 1077
           ) {
-            throw "The pinned NEW_1 commit does not contain the required verified preview.14 dual-route package."
+            throw "The pinned NEW_1 commit does not contain the required verified preview.16 dual-route native-Q4 package."
           }
 
           $uri = "https://github.com/ThoroughSmile/NEW_1/archive/$new1Ref.zip"
