@@ -20,6 +20,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo Verifying the repository-bundled llama.cpp CPU runtime...
+python backend\verify_bundled_runtime.py
+if errorlevel 1 (
+    echo The repository ZIP is missing or has an invalid llama.cpp runtime payload.
+    echo Download the latest UNIFIED_APP Code ZIP from the main branch and extract it again.
+    pause
+    exit /b 1
+)
+
 where node >nul 2>nul
 if errorlevel 1 (
     echo Node.js was not found. Install Node.js 22.12 or newer.

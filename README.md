@@ -2,11 +2,11 @@
 
 AI Workspace is a local-first Windows desktop application for chatting with local models and connecting MCP tools. Its main areas are **Chat**, **MCP**, and **Settings**.
 
-**[Download the published AI Workspace 1.0.0 installer](https://github.com/ThoroughSmile/UNIFIED_APP/releases/download/v1.0.0/Local-AI-Workspace-Setup.exe)**
+**[Download the UNIFIED_APP main-branch repository ZIP](https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip)**
 
-The default inference engine is the bundled llama.cpp CPU runtime. A custom engine is selected separately in **Settings → Advanced** by choosing its package ZIP in the file manager. Workspace verifies and installs the package, downloads any pinned assets it declares, and manages its process. There are no user-entered server addresses, ports, command lines, authentication tokens, or PowerShell setup steps.
+The repository ZIP is the intended application download. It includes the pinned Windows llama.cpp CPU runtime and the source, setup scripts, and manifests needed to build and run Workspace. There is no separate Workspace installer to download. Model weights are not included; import your own GGUF model after starting the app.
 
-The currently published Workspace 1.0.0 installer predates this simplified custom-engine picker. Build a current Workspace installer from main to use the new interface.
+The default inference engine is the bundled llama.cpp CPU runtime. A custom engine is selected separately in **Settings → Advanced** by choosing the NEW_1 repository ZIP in the file manager. Workspace verifies and installs the package, downloads its pinned native-Q4 asset on first applicable model load, and manages its process. There are no user-entered server addresses, ports, command lines, or authentication tokens.
 
 ## Chat
 
@@ -22,7 +22,7 @@ The bundled llama.cpp CPU runtime remains the default and comparison baseline. A
 
 The Custom option is generic. It is not restricted to NEW_1 or to engines exposing OpenAI-compatible endpoints. Workspace provides the engine-neutral workspace_runtime_v1 API; OpenAI compatibility remains available as an optional bridge.
 
-The [NEW_1 Windows x64 runtime package](https://github.com/ThoroughSmile/NEW_1/releases/tag/new1-workspace-runtime-v0.1.0-preview.11) is published as a prerelease. Download inference-runtime-windows-x64-0.1.0-preview.11.zip, then choose it using **Settings → Advanced → Custom inference engine…**. No PowerShell command is required.
+Download the [NEW_1 main-branch repository ZIP](https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip) and choose that ZIP using **Settings → Advanced → Custom inference engine…**. The repository ZIP contains the tested Windows runtime executables, required DLLs, and import manifests. No separate runtime release ZIP or PowerShell preparation is required.
 
 ### Models
 
@@ -44,7 +44,7 @@ After adding a server, Workspace can start it and discover its tools. Each disco
 
 Workspace manages the local inference lifecycle:
 
-1. The Windows installer ships with a pinned llama.cpp CPU runtime and selects it by default.
+1. The UNIFIED_APP repository ZIP contains the pinned llama.cpp CPU runtime under `frontend/src-tauri/resources/llama.cpp/`; setup verifies its manifest and file hashes before building the backend sidecar.
 2. Models are stored in the user's Workspace model folder.
 3. When a model is loaded, Workspace starts its selected runtime bound to loopback and verifies that the expected model is serving.
 4. Chat and other supported tasks go through the engine-neutral Workspace Runtime API when the selected engine provides it. OpenAI-compatible adapters are used only where needed as a bridge.
@@ -67,9 +67,11 @@ Requirements:
 3. Run start.bat.
 4. Setup builds the local backend sidecar once. Subsequent runs open the Tauri desktop window directly.
 
-## Build the Windows installer
+## Repository ZIP contents and setup
 
-Run setup.bat if the Python, Node.js, or Rust project dependencies are not set up. Then double-click build-windows-release.bat from the repository root. The default Workspace installer build includes llama.cpp CPU. Custom engine runtime packages are built and published separately by the NEW_1 repository's Windows package workflow; users download the ZIP and select it in Workspace.
+The UNIFIED_APP Code → Download ZIP archive is the application project download. The pinned llama.cpp CPU runtime is committed inside the repository, not downloaded as a separate runtime package during normal setup. `setup.bat` verifies every bundled runtime file against `bundle-manifest.json`, installs Python and frontend dependencies, and builds the local backend sidecar. Then run `start.bat` to open the Tauri desktop application.
+
+The setup/build process requires the development toolchain listed above. The CI workflow may create a temporary installer to test a clean desktop launch, but that installer is not the user-facing project deliverable. The NEW_1 repository Code ZIP is the separate custom inference package imported through Settings → Advanced.
 
 ## Local data
 
@@ -87,7 +89,8 @@ The current milestone packages the Windows x64 desktop application. macOS/Linux 
 - frontend/ — React/Vite interface and Tauri 2 desktop host.
 - setup.bat — Python, PyInstaller sidecar-build, and frontend dependency setup.
 - start.bat — builds the Python backend sidecar, then starts the Tauri desktop development host.
-- build-windows-release.bat — builds and tests the Windows Workspace installer.
+- backend/verify_bundled_runtime.py — verifies the repository-bundled llama.cpp CPU runtime against its pinned manifest.
+- build-windows-release.bat — retained as a developer/CI acceptance harness; it is not the distribution download.
 
 Backend tests: python -m unittest discover -s backend/tests -v
 

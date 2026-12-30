@@ -1,12 +1,14 @@
-name: Build and publish Workspace Windows installer
+name: Validate Workspace repository ZIP with live model tests
 
 on:
   push:
     branches: [main]
     paths:
       - ".github/workflows/package-windows-installer.yml"
+      - ".gitignore"
       - "backend/**"
       - "frontend/**"
+      - "!frontend/src-tauri/resources/llama.cpp/**"
       - "build-windows-release.ps1"
       - "build-windows-release.bat"
       - "setup.bat"
@@ -23,7 +25,7 @@ concurrency:
 
 jobs:
   package-windows-x64:
-    name: Build and publish Workspace installer
+    name: Build and test Workspace from its repository ZIP
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -123,12 +125,115 @@ jobs:
             $zip.Dispose()
           }
 
+      - name: Bundle the pinned llama.cpp runtime into the repository
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "llama-b13382-bin-win-cpu-x64.zip"
+          $archiveUri = "https://github.com/ggml-org/llama.cpp/releases/download/b13382/llama-b13382-bin-win-cpu-x64.zip"
+          $expectedSize = 27541830
+          $expectedHash = "20aab477f9245f1924a4daf1f3743b02332351a661ac26da0a2d2ae12c908f68"
+          Invoke-WebRequest -Uri $archiveUri -OutFile $archive -TimeoutSec 180
+
+          $actualSize = (Get-Item -LiteralPath $archive).Length
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSize -ne $expectedSize -or $actualHash -ne $expectedHash) {
+            throw "The pinned llama.cpp runtime archive failed size or SHA-256 verification."
+          }
+
+          $resource = Join-Path $env:GITHUB_WORKSPACE "frontend\src-tauri\resources\llama.cpp"
+          if (Test-Path -LiteralPath $resource) {
+            Remove-Item -LiteralPath $resource -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $resource | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $resource -Force
+
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            & python .\backend\verify_bundled_runtime.py --write-manifest --archive-sha256 $expectedHash --archive-size $expectedSize
+            if ($LASTEXITCODE -ne 0) {
+              throw "The extracted llama.cpp runtime failed executable or manifest validation."
+            }
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- frontend/src-tauri/resources/llama.cpp
+            git diff --cached --quiet
+            if ($LASTEXITCODE -ne 0) {
+              git commit -m "Bundle pinned llama.cpp CPU runtime in repository ZIP"
+              if ($LASTEXITCODE -ne 0) { throw "Could not commit the verified llama.cpp runtime files." }
+              git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) { throw "Could not push the verified llama.cpp runtime files to main." }
+              Write-Host "Committed the verified llama.cpp runtime into UNIFIED_APP/main."
+            }
+            else {
+              Write-Host "The pinned llama.cpp runtime is already present and unchanged on main."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Download and validate the actual UNIFIED_APP main Code ZIP
+        shell: pwsh
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          $archive = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-main-Code.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-main-Code"
+          $uri = "https://github.com/ThoroughSmile/UNIFIED_APP/archive/$commit.zip"
+          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 180
+          if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+
+          $sourceRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
+          if (-not $sourceRoot) { throw "The downloaded UNIFIED_APP Code ZIP did not contain a repository root folder." }
+          $required = @(
+            "README.md",
+            "setup.bat",
+            "start.bat",
+            "backend\verify_bundled_runtime.py",
+            "backend\desktop_server.py",
+            "frontend\package.json",
+            "frontend\src-tauri\Cargo.toml",
+            "frontend\src-tauri\tauri.conf.json",
+            "frontend\src-tauri\resources\llama.cpp\bundle-manifest.json"
+          )
+          foreach ($relative in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot.FullName $relative) -PathType Leaf)) {
+              throw "The actual UNIFIED_APP Code ZIP is missing required file '$relative'."
+            }
+          }
+
+          Push-Location $sourceRoot.FullName
+          try {
+            & python .\backend\verify_bundled_runtime.py
+            if ($LASTEXITCODE -ne 0) { throw "The llama.cpp runtime inside the downloaded repository ZIP failed verification." }
+            $readme = Get-Content -Raw .\README.md
+            if ($readme -notmatch "archive/refs/heads/main\.zip" -or $readme -match "Download the published AI Workspace 1\.0\.0 installer") {
+              throw "The repository README does not identify the main Code ZIP as the application download."
+            }
+            $setupText = Get-Content -Raw .\setup.bat
+            if ($setupText -notmatch "verify_bundled_runtime\.py") {
+              throw "The repository setup script does not verify the included llama.cpp runtime."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          "WORKSPACE_SOURCE_ROOT=$($sourceRoot.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "PASS: the actual UNIFIED_APP Code ZIP contains setup, desktop/backend source, the pinned CPU runtime, and a valid SHA-256 inventory."
+
       - name: Build, test and package Workspace
         shell: pwsh
         run: |
+          $sourceRoot = $env:WORKSPACE_SOURCE_ROOT
+          if (-not $sourceRoot -or -not (Test-Path -LiteralPath (Join-Path $sourceRoot "build-windows-release.ps1"))) {
+            throw "The build source was not taken from the validated UNIFIED_APP repository Code ZIP."
+          }
           $output = Join-Path $env:RUNNER_TEMP "workspace-release"
-          & .\build-windows-release.ps1 -OutputDirectory $output
-          if ($LASTEXITCODE -ne 0) { throw "The Workspace release build or validation failed." }
+          & (Join-Path $sourceRoot "build-windows-release.ps1") -OutputDirectory $output
+          if ($LASTEXITCODE -ne 0) { throw "The Workspace build from the repository Code ZIP failed." }
 
           $installer = Join-Path $output "Local-AI-Workspace-Setup.exe"
           $instructions = Join-Path $output "HOW-TO-USE.txt"
@@ -268,8 +373,9 @@ jobs:
           }
 
           $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $bundle = Join-Path $PWD "frontend\src-tauri\resources\llama.cpp"
-          & python .\backend\validate_runtime_package.py --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 256
+          $sourceRoot = $env:WORKSPACE_SOURCE_ROOT
+          $bundle = Join-Path $sourceRoot "frontend\src-tauri\resources\llama.cpp"
+          & python (Join-Path $sourceRoot "backend\validate_runtime_package.py") --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 8192 --max-output-tokens 256
           if ($LASTEXITCODE -ne 0) {
             throw "The Workspace runtime managers could not import the NEW_1 main source ZIP and complete the matched llama.cpp / NEW_1 comparison."
           }
@@ -347,7 +453,7 @@ jobs:
             }
             Write-Host "PASS: installed Tauri desktop launched its own packaged backend sidecar and completed the desktop-host health handshake."
 
-            & python .\backend\validate_desktop_runtime.py --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
+            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 8192 --max-output-tokens 256
             if ($LASTEXITCODE -ne 0) {
               throw "Real model import, load, chat, or unload failed through the live backend launched by the installed desktop."
             }
@@ -400,37 +506,3 @@ jobs:
           }
           Write-Host "PASS: packaged desktop and sidecar shut down after live model acceptance."
 
-      - name: Upload Workspace installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Local-AI-Workspace-Setup-Windows-x64
-          path: |
-            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
-            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
-            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish Workspace prerelease
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: workspace-inference-picker-v1.0.0-preview.2
-          name: Local AI Workspace 1.0.0-preview.2 — Custom Inference File Picker
-          prerelease: true
-          make_latest: false
-          generate_release_notes: false
-          body: |
-            Updated Windows x64 Workspace build.
-
-            - llama.cpp CPU remains the default inference engine.
-            - Custom inference engines are selected by choosing a ZIP package in Settings > Advanced.
-            - Engine package installation and runtime process management are handled by Workspace.
-            - The custom engine path uses the engine-neutral workspace_runtime_v1 API; OpenAI-compatible bridges remain optional.
-            - The GitHub Code → Download ZIP from NEW_1/main is the intended import file; it contains the compiled engine binaries and manifest.
-            - No separate NEW_1 runtime package, user-entered server addresses, ports, tokens, or PowerShell preparation steps are required.
-
-            Model weights are not bundled.
-          files: |
-            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe
-            ${{ runner.temp }}/workspace-release/Local-AI-Workspace-Setup.exe.sha256
-            ${{ runner.temp }}/workspace-release/HOW-TO-USE.txt

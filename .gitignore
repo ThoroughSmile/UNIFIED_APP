@@ -21,7 +21,6 @@ frontend/src-tauri/target/
 frontend/src-tauri/binaries/
 backend/.desktop-build/
 
-# Generated during the Windows release build and embedded in the installer.
-frontend/src-tauri/resources/llama.cpp/
+# The pinned Windows llama.cpp runtime is intentionally tracked in the repository ZIP.
 release-output/
 build-windows-release.log

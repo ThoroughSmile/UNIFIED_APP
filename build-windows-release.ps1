@@ -185,43 +185,44 @@ $LlamaCppArchiveSha256 = "20aab477f9245f1924a4daf1f3743b02332351a661ac26da0a2d2a
 $LlamaCppArchiveSize = 27541830
 $LlamaCppArchive = Join-Path $OutputDirectory $LlamaCppArchiveName
 $LlamaCppResourceDirectory = Join-Path $AppRoot "frontend\src-tauri\resources\llama.cpp"
+$LlamaCppManifest = Join-Path $LlamaCppResourceDirectory "bundle-manifest.json"
 
 Write-Host ""
 Write-Host "Preparing the bundled llama.cpp CPU runtime ($LlamaCppRelease)." -ForegroundColor Yellow
-if (-not (Test-Path -LiteralPath $LlamaCppArchive -PathType Leaf) -or
-    (Get-Item -LiteralPath $LlamaCppArchive).Length -ne $LlamaCppArchiveSize -or
-    (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LlamaCppArchiveSha256) {
-    Remove-Item -LiteralPath $LlamaCppArchive -Force -ErrorAction SilentlyContinue
-    Invoke-WebRequest -Uri $LlamaCppArchiveUrl -OutFile $LlamaCppArchive
+if (Test-Path -LiteralPath $LlamaCppManifest -PathType Leaf) {
+    # A current repository Code ZIP already contains the full pinned runtime.
+    # Verify it in place; do not delete it or download a second copy.
+    Invoke-Checked "python" @("backend\verify_bundled_runtime.py") $AppRoot
 }
-$actualLlamaHash = (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-$actualLlamaSize = (Get-Item -LiteralPath $LlamaCppArchive).Length
-if ($actualLlamaSize -ne $LlamaCppArchiveSize -or $actualLlamaHash -ne $LlamaCppArchiveSha256) {
-    throw "The llama.cpp CPU runtime download failed its pinned size or SHA-256 verification."
+else {
+    # Compatibility path for a developer checkout predating the repository ZIP
+    # payload. The release archive is pinned by both size and SHA-256.
+    if (-not (Test-Path -LiteralPath $LlamaCppArchive -PathType Leaf) -or
+        (Get-Item -LiteralPath $LlamaCppArchive).Length -ne $LlamaCppArchiveSize -or
+        (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LlamaCppArchiveSha256) {
+        Remove-Item -LiteralPath $LlamaCppArchive -Force -ErrorAction SilentlyContinue
+        Invoke-WebRequest -Uri $LlamaCppArchiveUrl -OutFile $LlamaCppArchive
+    }
+    $actualLlamaHash = (Get-FileHash -LiteralPath $LlamaCppArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualLlamaSize = (Get-Item -LiteralPath $LlamaCppArchive).Length
+    if ($actualLlamaSize -ne $LlamaCppArchiveSize -or $actualLlamaHash -ne $LlamaCppArchiveSha256) {
+        throw "The llama.cpp CPU runtime download failed its pinned size or SHA-256 verification."
+    }
+
+    if (Test-Path -LiteralPath $LlamaCppResourceDirectory) {
+        Remove-Item -LiteralPath $LlamaCppResourceDirectory -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $LlamaCppResourceDirectory | Out-Null
+    Expand-Archive -LiteralPath $LlamaCppArchive -DestinationPath $LlamaCppResourceDirectory -Force
+
+    Invoke-Checked "python" @(
+        "backend\verify_bundled_runtime.py",
+        "--write-manifest",
+        "--archive-sha256", $LlamaCppArchiveSha256,
+        "--archive-size", [string]$LlamaCppArchiveSize
+    ) $AppRoot
 }
 
-if (Test-Path -LiteralPath $LlamaCppResourceDirectory) {
-    Remove-Item -LiteralPath $LlamaCppResourceDirectory -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $LlamaCppResourceDirectory | Out-Null
-Expand-Archive -LiteralPath $LlamaCppArchive -DestinationPath $LlamaCppResourceDirectory -Force
-$llamaServerBinary = Get-ChildItem -LiteralPath $LlamaCppResourceDirectory -Filter "llama-server.exe" -File -Recurse |
-    Select-Object -First 1
-if (-not $llamaServerBinary) {
-    throw "The pinned llama.cpp archive did not contain llama-server.exe."
-}
-$llamaSignatureStream = [IO.File]::OpenRead($llamaServerBinary.FullName)
-try {
-    $llamaSignature = New-Object byte[] 2
-    [void]$llamaSignatureStream.Read($llamaSignature, 0, 2)
-}
-finally {
-    $llamaSignatureStream.Dispose()
-}
-if ([Text.Encoding]::ASCII.GetString($llamaSignature) -ne "MZ") {
-    throw "The bundled llama-server.exe did not have a valid Windows executable signature."
-}
-Write-Host "Bundled llama.cpp runtime verified: $($llamaServerBinary.FullName)" -ForegroundColor Green
 
 function Test-EnginePackage {
     param([string]$PackageDirectory, [string]$ArchivePath)

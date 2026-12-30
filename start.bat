@@ -7,6 +7,14 @@ if not exist "backend\.venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
+
+"backend\.venv\Scripts\python.exe" backend\verify_bundled_runtime.py
+if errorlevel 1 (
+    echo The bundled llama.cpp CPU runtime is missing or failed verification.
+    echo Re-extract the latest UNIFIED_APP main-branch repository ZIP and run setup.bat.
+    pause
+    exit /b 1
+)
 if not exist "frontend\node_modules" (
     echo Frontend dependencies are missing. Run setup.bat first.
     pause

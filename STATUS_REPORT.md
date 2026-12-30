@@ -145,3 +145,12 @@ NEW_1 preview.14 is being built. The Workspace installer release tag advances to
 
 **Verification status:** dual-route source changes and the strengthened release gate are staged for the next main commits. The current installer and NEW_1 preview.13 are not the dual-route build. Release remains blocked until NEW_1's Windows package workflow, Workspace CI on Windows and Ubuntu, and the new real-model end-to-end Windows acceptance all pass.
 
+
+
+## Repository Code ZIP packaging correction — 29 December 2026
+
+The intended user-facing downloads are the GitHub main-branch Code ZIPs from UNIFIED_APP and NEW_1, not a separately distributed Workspace installer or a separate NEW_1 runtime release ZIP.
+
+The app repository previously ignored `frontend/src-tauri/resources/llama.cpp/`, so a fresh UNIFIED_APP Code ZIP omitted the pinned runtime used by the default CPU provider. This is being corrected by tracking the pinned Windows llama.cpp runtime in the repository, adding a SHA-256 inventory and executable-version check, and making setup/start validate the bundled payload.
+
+The Windows acceptance workflow now downloads the actual UNIFIED_APP Code ZIP after the runtime is committed, validates its required files and runtime manifest, builds the app from that extracted archive, then runs the installed-desktop/live-sidecar real-model acceptance tests. The generated installer is only a temporary CI test vehicle; it is not the user-facing download. The workflow result remains the release gate for this repository archive.
