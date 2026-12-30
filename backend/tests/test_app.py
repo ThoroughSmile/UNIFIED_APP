@@ -306,11 +306,70 @@ class WorkspaceApiTests(unittest.TestCase):
         replacements = [event for event in events if event.get("type") == "replace"]
         self.assertEqual(len(replacements), 1)
         self.assertEqual(replacements[0]["content"], "The answer is 42.")
-        self.assertFalse(any(
-            event.get("type") == "delta"
-            and "PROMPT TOKENS" in event.get("content", "")
-            for event in events
-        ))
+        first_partial = next(
+            index for index, event in enumerate(events)
+            if event.get("type") == "delta" and "PROMPT TOKENS" in event.get("content", "")
+        )
+        replacement_index = events.index(replacements[0])
+        self.assertLess(first_partial, replacement_index)
+        self.assertEqual(
+            events[replacement_index]["content"],
+            "The answer is 42.",
+        )
+
+    def test_chat_stream_reports_error_when_runtime_finishes_without_visible_answer(self):
+        snapshot = {
+            "connected": True,
+            "api_mode": "workspace_runtime_v1",
+            "base_url": "http://127.0.0.1:9940",
+            "runtime_capabilities": {
+                "chat_tool_calling": False,
+                "chat_options": ["temperature", "top_p", "max_output_tokens"],
+            },
+        }
+
+        class FakeAdapter:
+            async def stream_chat(self, _payload, *, fallback_payload=None):
+                yield RuntimeEvent("usage", {
+                    "prompt_tokens": 14,
+                    "completion_tokens": 12,
+                    "total_tokens": 26,
+                })
+                yield RuntimeEvent("finished", {
+                    "message": "",
+                    "usage": {"prompt_tokens": 14, "completion_tokens": 12},
+                })
+
+        async def fake_snapshot():
+            return snapshot
+
+        with (
+            patch.object(workspace_module, "get_runtime_snapshot", fake_snapshot),
+            patch.object(
+                workspace_module,
+                "create_snapshot_runtime_adapter",
+                return_value=FakeAdapter(),
+            ),
+        ):
+            response = self.client.post(
+                "/api/chat/stream",
+                json={
+                    "model": "models/qwen35-0.8b",
+                    "messages": [{"role": "user", "content": "Answer the question."}],
+                    "temperature": 0.1,
+                    "max_output_tokens": 2048,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(block.split("data:", 1)[1].strip())
+            for block in response.text.split("\n\n")
+            if "data:" in block
+        ]
+        errors = [event for event in events if event.get("type") == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no visible answer text", errors[0]["message"].lower())
 
     def test_model_library_routes_separate_hide_restore_and_permanent_delete(self):
         hidden_model = {"id": "nested/model-Q4.gguf", "name": "Model Q4", "is_hidden": True}
