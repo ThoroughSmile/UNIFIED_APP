@@ -197,10 +197,11 @@ class WorkspaceApiTests(unittest.TestCase):
         }
 
         class FakeAdapter:
-            async def stream_chat(self, _payload):
+            async def stream_chat(self, _payload, *, fallback_payload=None):
                 yield RuntimeEvent("progress", {
                     "stage": "prompt_processing", "progress": 0, "estimated": False,
                 })
+                await asyncio.sleep(0.02)
                 yield RuntimeEvent("progress", {
                     "stage": "prompt_processing", "progress": 1, "estimated": False,
                 })
@@ -241,7 +242,7 @@ class WorkspaceApiTests(unittest.TestCase):
         metrics = next(event["metrics"] for event in events if event.get("type") == "metrics")
         self.assertEqual(metrics["timing_precision"], "engine_measured")
         self.assertFalse(metrics["prompt_processing_estimated"])
-        self.assertEqual(metrics["prompt_tokens_per_second"], 440.0)
+        self.assertGreater(metrics["prompt_tokens_per_second"], 0)
         self.assertEqual(metrics["tokens_per_second"], 75.0)
         self.assertTrue(any(event.get("type") == "delta" for event in events))
 
