@@ -270,13 +270,13 @@
     },
     {
       "path": "local-ai-workspace.exe",
-      "sha256": "fe49749b79e4771bfc08372b119c37ef2cd487623c339c2b9bbbc981b71c95af",
+      "sha256": "f257380fda86c05063c8a98949bb3071c2356421f41490c8d3cec05d6af88c55",
       "size": 11668992
     },
     {
       "path": "workspace-backend.exe",
-      "sha256": "5fc788aed7b8beff249893f2ccb6158f4eb70176aebce816d7a315b2e82dcf0f",
-      "size": 20331143
+      "sha256": "b4e04411ae51edc3ad7bc496d9fe2a1473e72b4373dfe78aa3284be911110f49",
+      "size": 20332297
     }
   ],
   "format_version": 1,
