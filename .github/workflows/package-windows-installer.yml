@@ -51,10 +51,11 @@ jobs:
         shell: pwsh
         run: choco install nsis -y --no-progress
 
-      - name: Install Workspace backend requirements for package verification
+      - name: Install Workspace backend and rendered-UI acceptance requirements
         shell: pwsh
         run: |
-          python -m pip install -r .\backend\requirements.txt
+          python -m pip install -r .\backend\requirements-build.txt
+          python -c "from playwright.sync_api import sync_playwright; print('PASS: Playwright CDP driver is installed in the release validator environment.')"
 
       - name: Download and verify the pinned NEW_1 package source
         shell: pwsh
