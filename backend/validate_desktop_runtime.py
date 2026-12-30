@@ -95,6 +95,26 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, A
                 timeout=60_000,
             )
 
+            # Observe download/startup progress in the actual chat surface.
+            page.evaluate(
+                """() => {
+                  window.__workspaceLoadStatusMessages = [];
+                  const collect = () => {
+                    for (const node of document.querySelectorAll(
+                      '[data-testid="workspace-status-message"]'
+                    )) {
+                      const message = (node.textContent || "").trim();
+                      if (message) window.__workspaceLoadStatusMessages.push(message);
+                    }
+                  };
+                  collect();
+                  window.__workspaceLoadStatusObserver = new MutationObserver(collect);
+                  window.__workspaceLoadStatusObserver.observe(document.body, {
+                    childList: true, subtree: true, characterData: true
+                  });
+                }"""
+            )
+
             # Use the same visible model selector the user uses. This must load
             # the GGUF through the UI's real model-load workflow.
             model_select.select_option(value=model_id, timeout=30_000)
@@ -105,6 +125,19 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, A
                 arg=model_id,
                 timeout=900_000,
             )
+
+            load_status_messages = page.evaluate(
+                "window.__workspaceLoadStatusMessages || []"
+            )
+            download_messages = [
+                message for message in load_status_messages
+                if "downloading model assets" in message.casefold()
+            ]
+            if not download_messages:
+                raise RuntimeError(
+                    "The actual chat UI did not display the native model asset download stage. "
+                    f"Observed status messages={load_status_messages!r}."
+                )
 
             assistant_messages = page.locator('[data-testid="assistant-message"]')
             previous_count = assistant_messages.count()
@@ -161,15 +194,21 @@ def exercise_rendered_desktop_chat(debug_url: str, model_id: str) -> dict[str, A
             page.evaluate(
                 "() => window.__workspaceAssistantObserver?.disconnect()"
             )
+            page.evaluate(
+                "() => window.__workspaceLoadStatusObserver?.disconnect()"
+            )
             print(
-                "PASS: actual Tauri WebView2 chat UI selected the model, submitted a prompt, "
-                f"and rendered assistant text ({mutation_count} observed DOM updates): {answer!r}",
+                "PASS: actual Tauri WebView2 chat UI displayed native asset-download progress, "
+                "selected the model, submitted a prompt, and rendered assistant text "
+                f"({mutation_count} observed DOM updates): {answer!r}",
                 flush=True,
             )
             return {
                 "model_id": model_id,
                 "answer": answer,
                 "assistant_dom_mutations": mutation_count,
+                "load_status_messages": load_status_messages,
+                "download_status_messages": download_messages,
                 "page_url": page.url,
             }
         finally:
@@ -290,6 +329,48 @@ def run_acceptance(args: argparse.Namespace) -> None:
         if selected.get("provider") != "native_inference":
             raise RuntimeError(f"Live sidecar did not select NEW_1: {selected!r}")
 
+        if not args.ui_debug_url:
+            raise RuntimeError(
+                "Rendered chat UI acceptance was not enabled; the actual Tauri WebView2 cannot be skipped."
+            )
+        # First NEW_1 load must happen through the visible chat UI with a
+        # fresh isolated desktop profile. This exercises cold asset download.
+        ui_result = exercise_rendered_desktop_chat(args.ui_debug_url, model_path.name)
+        cold_snapshot = require_ok(client.get("/api/status"), "Workspace status after cold native UI load")
+        if cold_snapshot.get("runtime_provider") != "native_inference" or not cold_snapshot.get("connected"):
+            raise RuntimeError(
+                "The model selected through the Tauri UI did not remain loaded in NEW_1: "
+                f"{cold_snapshot!r}"
+            )
+        cold_runtime = cold_snapshot.get("runtime") if isinstance(cold_snapshot.get("runtime"), dict) else {}
+        cold_load_ms = cold_runtime.get("model_load_time_ms")
+        if not isinstance(cold_load_ms, (int, float)) or cold_load_ms <= 0 or cold_load_ms > 180_000:
+            raise RuntimeError(
+                "The initial native load including first-use assets exceeded the 180-second limit "
+                f"or had no valid timer: {cold_load_ms!r}; runtime={cold_runtime!r}"
+            )
+        cold_model = next(
+            (item for item in cold_snapshot.get("models", [])
+             if isinstance(item, dict) and item.get("id") == model_path.name),
+            None,
+        )
+        cold_instances = cold_model.get("loaded_instances", []) if isinstance(cold_model, dict) else []
+        if not cold_instances or not cold_instances[0].get("id"):
+            raise RuntimeError("Workspace could not identify the model instance loaded through the chat UI.")
+        unloaded_cold = client.post(
+            "/api/models/unload",
+            headers={"Origin": DESKTOP_ORIGIN},
+            json={"instance_id": cold_instances[0]["id"]},
+        )
+        if unloaded_cold.status_code != 200:
+            raise RuntimeError(
+                "Could not unload the model after cold UI acceptance: "
+                f"HTTP {unloaded_cold.status_code}; body={unloaded_cold.text[:2000]!r}"
+            )
+        after_cold_unload = require_ok(client.get("/api/status"), "Runtime state after cold UI unload")
+        if after_cold_unload.get("connected"):
+            raise RuntimeError("NEW_1 remained active after the cold UI model was unloaded.")
+
         native_status = LiveRuntimeStatus(client)
         native_result = exercise_workspace_model_api(
             client,
@@ -298,9 +379,15 @@ def run_acceptance(args: argparse.Namespace) -> None:
             args.context_length,
             args.max_output_tokens,
             expected_backend="native_q4",
-            label="Packaged desktop NEW_1 native Qwen3.5 0.8B Q4",
+            label="Packaged desktop NEW_1 native Qwen3.5 0.8B Q4 warm-cache reload",
             chat_repetitions=1,
         )
+        warm_load_seconds = native_result.get("load_elapsed_seconds")
+        if not isinstance(warm_load_seconds, (int, float)) or warm_load_seconds > 30.0:
+            raise RuntimeError(
+                "The native model's cached second load exceeded the 30-second limit: "
+                f"{warm_load_seconds!r}; result={native_result.get('load')!r}"
+            )
         fallback_result = exercise_workspace_model_api(
             client,
             native_status,
@@ -337,18 +424,6 @@ def run_acceptance(args: argparse.Namespace) -> None:
                 f"{final_snapshot!r}"
             )
 
-        if not args.ui_debug_url:
-            raise RuntimeError(
-                "Rendered chat UI acceptance was not enabled; the actual Tauri WebView2 cannot be skipped."
-            )
-        ui_result = exercise_rendered_desktop_chat(args.ui_debug_url, model_path.name)
-        ui_snapshot = require_ok(client.get("/api/status"), "Workspace status after rendered chat")
-        if ui_snapshot.get("runtime_provider") != "llama_cpp" or not ui_snapshot.get("connected"):
-            raise RuntimeError(
-                "The model selected through the Tauri chat UI did not remain loaded in the default runtime: "
-                f"{ui_snapshot!r}"
-            )
-
         print(
             "PASS: installed Tauri desktop and packaged sidecar completed native Q4, NEW_1 fallback, "
             "bundled llama.cpp, and an actual rendered chat submission inside the Tauri WebView2.",
@@ -360,6 +435,9 @@ def run_acceptance(args: argparse.Namespace) -> None:
             f"fallback_load={fallback_result['load'].get('load_time_seconds')}s; "
             f"default_load={default_result['load'].get('load_time_seconds')}s; "
             f"responses={[native_result['text'], fallback_result['text'], default_result['text']]!r}; "
+            f"cold_native_ui_load={cold_load_ms / 1000:.3f}s; "
+            f"cold_download_status_updates={len(ui_result['download_status_messages'])}; "
+            f"warm_native_reload={warm_load_seconds:.3f}s; "
             f"rendered_ui_answer={ui_result['answer']!r}; "
             f"ui_mutations={ui_result['assistant_dom_mutations']}",
             flush=True,

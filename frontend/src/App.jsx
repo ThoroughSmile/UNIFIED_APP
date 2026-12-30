@@ -2220,7 +2220,7 @@ export default function App() {
                 {connection.runtime_provider === "native_inference" && connection.runtime?.message && (
                   <p className="inline-hint">{connection.runtime.message}</p>
                 )}
-                {statusMessage && <p className="status-message">{statusMessage}</p>}
+                {statusMessage && <p className="status-message" data-testid="workspace-status-message">{statusMessage}</p>}
               </section>
             )}
             <section className="panel settings-section">
@@ -2496,7 +2496,7 @@ export default function App() {
                   </div>
                 </div>
               )}
-              {statusMessage && <p className="status-message">{statusMessage}</p>}
+              {statusMessage && <p className="status-message" data-testid="workspace-status-message">{statusMessage}</p>}
               {!connection.runtime?.installed && connection.models.length > 0 && (
                 <p className="inline-hint">Set up the engine above to load a model.</p>
               )}
