@@ -404,7 +404,7 @@ def exercise_workspace_model_api(
             metrics = sampled_metrics
             print(
                 f"PASS: {label} {case_name}: temperature={temperature}, top_p={top_p}, "
-                f"top_k={top_k}, max_output_tokens={max_output_tokens}, elapsed={sampled_elapsed:.3f}s, 
+                f"top_k={top_k}, max_output_tokens={max_output_tokens}, elapsed={sampled_elapsed:.3f}s, "
                 f"output={sampled_output[:500]!r}, metrics={sampled_metrics!r}",
                 flush=True,
             )
