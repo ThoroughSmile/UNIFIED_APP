@@ -35,6 +35,8 @@ MAX_GGUF_STRING_BYTES = 16 * 1024 * 1024
 MAX_GGUF_ARRAY_ELEMENTS = 2_000_000
 MAX_ASSET_FILE_BYTES = 1024 * 1024 * 1024
 MAX_ASSET_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+ASSET_CACHE_MARKER = ".workspace-asset-cache.json"
+ASSET_CACHE_MARKER_MAX_BYTES = 1024 * 1024
 PACKAGE_FREE_SPACE_RESERVE_BYTES = 256 * 1024 * 1024
 SUPPORTED_PROTOCOLS = {"workspace_runtime_v1", "openai_compatible"}
 
@@ -57,6 +59,140 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _asset_stat_record(path: Path) -> dict[str, int]:
+    info = path.stat()
+    return {
+        "size": int(info.st_size),
+        "mtime_ns": int(getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000))),
+        "inode": int(getattr(info, "st_ino", 0)),
+    }
+
+
+def _write_asset_cache_marker(
+    folder: Path,
+    *,
+    asset_id: str,
+    revision: str,
+    checksum_sha256: str,
+    checksums: dict[str, str],
+) -> None:
+    """Persist hashes already verified at download/rehash time with file identity stamps."""
+    records: dict[str, dict[str, int | str]] = {}
+    for filename, digest in checksums.items():
+        path = folder / filename
+        if path.is_symlink() or not path.is_file():
+            raise OSError(f"Verified asset file is missing or unsafe: {filename}")
+        records[filename] = {"sha256": digest, **_asset_stat_record(path)}
+    marker = folder / ASSET_CACHE_MARKER
+    if marker.is_symlink():
+        raise OSError("The asset integrity marker cannot be a symbolic link.")
+    temporary = folder / f"{ASSET_CACHE_MARKER}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_text(
+            json.dumps({
+                "format_version": 1,
+                "asset_id": asset_id,
+                "revision": revision,
+                "checksum_sha256": checksum_sha256,
+                "files": records,
+            }, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            temporary.chmod(0o600)
+        os.replace(temporary, marker)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validate_asset_cache_directory(
+    folder: Path,
+    *,
+    asset_id: str,
+    revision: str,
+    checksum_name: str,
+    expected_files: set[str],
+    required_hashes: dict[str, str],
+    max_file_bytes: int,
+    max_total_bytes: int,
+) -> bool:
+    """Validate a pinned snapshot; reuse SHA-256 only while every file identity stamp matches."""
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            return False
+        checksum_path = folder / checksum_name
+        if checksum_path.is_symlink() or not checksum_path.is_file():
+            return False
+        if checksum_path.stat().st_size > 64 * 1024:
+            return False
+        checksum_bytes = checksum_path.read_bytes()
+        checksum_sha256 = hashlib.sha256(checksum_bytes).hexdigest()
+        checksums: dict[str, str] = {}
+        for line in checksum_bytes.decode("utf-8").splitlines():
+            match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
+            if not match or match.group(2) in checksums:
+                return False
+            checksums[match.group(2)] = match.group(1)
+        if set(checksums) != expected_files:
+            return False
+        if any(checksums.get(name) != digest for name, digest in required_hashes.items()):
+            return False
+
+        stat_records: dict[str, dict[str, int]] = {}
+        total = 0
+        for filename in sorted(expected_files):
+            file_path = folder / filename
+            if file_path.is_symlink() or not file_path.is_file():
+                return False
+            record = _asset_stat_record(file_path)
+            size = record["size"]
+            total += size
+            if size <= 0 or size > max_file_bytes or total > max_total_bytes:
+                return False
+            stat_records[filename] = record
+
+        marker_path = folder / ASSET_CACHE_MARKER
+        if not marker_path.is_symlink() and marker_path.is_file() and marker_path.stat().st_size <= ASSET_CACHE_MARKER_MAX_BYTES:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker_files = marker.get("files") if isinstance(marker, dict) else None
+            if (
+                marker.get("format_version") == 1
+                and marker.get("asset_id") == asset_id
+                and marker.get("revision") == revision
+                and marker.get("checksum_sha256") == checksum_sha256
+                and isinstance(marker_files, dict)
+                and set(marker_files) == expected_files
+            ):
+                unchanged = True
+                for filename, stat_record in stat_records.items():
+                    cached = marker_files.get(filename)
+                    if (
+                        not isinstance(cached, dict)
+                        or cached.get("sha256") != checksums[filename]
+                        or any(cached.get(key) != value for key, value in stat_record.items())
+                    ):
+                        unchanged = False
+                        break
+                if unchanged:
+                    return True
+
+        # No valid stamp, or a file changed. Re-hash the complete snapshot before
+        # re-establishing the fast cache record.
+        for filename, digest in checksums.items():
+            if _sha256(folder / filename) != digest:
+                return False
+        _write_asset_cache_marker(
+            folder,
+            asset_id=asset_id,
+            revision=revision,
+            checksum_sha256=checksum_sha256,
+            checksums=checksums,
+        )
+        return True
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+        return False
 
 
 def _package_extraction_budget(free_bytes: int) -> int:
@@ -956,36 +1092,16 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError(f"The {asset_id} asset has an invalid checksum declaration.")
 
             def validate_directory(folder: Path) -> bool:
-                try:
-                    if folder.is_symlink() or not folder.is_dir():
-                        return False
-                    checksum_path = folder / asset.get("checksum_file", "SHA256SUMS")
-                    if checksum_path.is_symlink() or not checksum_path.is_file() or checksum_path.stat().st_size > 64 * 1024:
-                        return False
-                    checksums: dict[str, str] = {}
-                    for line in checksum_path.read_text(encoding="utf-8").splitlines():
-                        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
-                        if not match or match.group(2) in checksums:
-                            return False
-                        checksums[match.group(2)] = match.group(1)
-                    if set(checksums) != expected_files:
-                        return False
-                    if any(checksums.get(name) != digest for name, digest in required_hashes.items()):
-                        return False
-                    total = 0
-                    max_file = int(asset.get("max_file_bytes", MAX_ASSET_FILE_BYTES))
-                    max_total = int(asset.get("max_total_bytes", MAX_ASSET_TOTAL_BYTES))
-                    for filename, digest in checksums.items():
-                        file_path = folder / filename
-                        if file_path.is_symlink() or not file_path.is_file():
-                            return False
-                        size = file_path.stat().st_size
-                        total += size
-                        if size <= 0 or size > max_file or total > max_total or _sha256(file_path) != digest:
-                            return False
-                    return True
-                except (OSError, UnicodeError, ValueError, TypeError):
-                    return False
+                return _validate_asset_cache_directory(
+                    folder,
+                    asset_id=asset_id,
+                    revision=revision,
+                    checksum_name=asset.get("checksum_file", "SHA256SUMS"),
+                    expected_files=expected_files,
+                    required_hashes=required_hashes,
+                    max_file_bytes=int(asset.get("max_file_bytes", MAX_ASSET_FILE_BYTES)),
+                    max_total_bytes=int(asset.get("max_total_bytes", MAX_ASSET_TOTAL_BYTES)),
+                )
 
             if destination.exists() or destination.is_symlink():
                 if callable(progress_callback):
@@ -1071,6 +1187,14 @@ class NativeInferenceRuntimeManager:
                         if file_size <= 0 or digest.hexdigest() != checksums[filename]:
                             raise NativeInferenceRuntimeError(f"SHA-256 verification failed for {asset_id}/{filename}.")
                         partial.replace(staging / filename)
+                checksum_bytes = (staging / asset.get("checksum_file", "SHA256SUMS")).read_bytes()
+                _write_asset_cache_marker(
+                    staging,
+                    asset_id=asset_id,
+                    revision=revision,
+                    checksum_sha256=hashlib.sha256(checksum_bytes).hexdigest(),
+                    checksums=checksums,
+                )
                 if not validate_directory(staging):
                     raise NativeInferenceRuntimeError(f"The downloaded {asset_id} asset failed final verification.")
                 os.replace(staging, destination)

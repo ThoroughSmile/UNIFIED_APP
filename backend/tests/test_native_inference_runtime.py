@@ -308,6 +308,55 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(status["backend"], "cpu")
         self.assertEqual(self.manager._manifest()["executable"], f"bin/{server_name}")
 
+    def test_verified_native_asset_cache_skips_rehash_until_file_identity_changes(self):
+        from native_inference_runtime import _validate_asset_cache_directory, _sha256
+
+        cache = self.root / "asset-cache"
+        cache.mkdir()
+        payload = b"verified native model weights"
+        weight = cache / "model.q35h"
+        weight.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        checksum_path = cache / "SHA256SUMS"
+        checksum_path.write_text(f"{digest}  model.q35h\\n", encoding="utf-8")
+
+        self.assertTrue(_validate_asset_cache_directory(
+            cache,
+            asset_id="native_q4",
+            revision="pinned-revision",
+            checksum_name="SHA256SUMS",
+            expected_files={"model.q35h"},
+            required_hashes={"model.q35h": digest},
+            max_file_bytes=1024,
+            max_total_bytes=2048,
+        ))
+
+        # A second load with unchanged file identity must not read/hash the
+        # large weights again.
+        with patch("native_inference_runtime._sha256", side_effect=AssertionError("unexpected full rehash")):
+            self.assertTrue(_validate_asset_cache_directory(
+                cache,
+                asset_id="native_q4",
+                revision="pinned-revision",
+                checksum_name="SHA256SUMS",
+                expected_files={"model.q35h"},
+                required_hashes={"model.q35h": digest},
+                max_file_bytes=1024,
+                max_total_bytes=2048,
+            ))
+
+        weight.write_bytes(b"tampered weights with same relative name")
+        self.assertFalse(_validate_asset_cache_directory(
+            cache,
+            asset_id="native_q4",
+            revision="pinned-revision",
+            checksum_name="SHA256SUMS",
+            expected_files={"model.q35h"},
+            required_hashes={"model.q35h": digest},
+            max_file_bytes=1024,
+            max_total_bytes=2048,
+        ))
+
     def test_archive_without_workspace_manifest_or_supported_server_is_rejected_cleanly(self):
         package = self.root / "unsupported-engine.zip"
         with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
