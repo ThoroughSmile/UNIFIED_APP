@@ -1203,7 +1203,7 @@ export default function App() {
       await refreshConnection();
       setStatusMessage(provider === "native_inference"
         ? "Custom inference engine selected."
-        : "llama.cpp CPU selected as the default comparison runtime.");
+        : "llama.cpp CPU selected manually.");
     } catch (error) {
       setStatusMessage("Could not change inference runtime: " + error.message);
     } finally {
@@ -2126,7 +2126,7 @@ export default function App() {
                   <span className="engine-state ready">
                     {connection.runtime_provider === "native_inference"
                       ? (connection.runtime_providers?.native_inference?.name || "Custom inference engine") + " selected"
-                      : "llama.cpp · CPU default"}
+                      : "llama.cpp · Manual selection"}
                   </span>
                 </div>
 
@@ -2137,7 +2137,7 @@ export default function App() {
                     onClick={() => selectInferenceProvider("llama_cpp")}
                     disabled={providerBusy || connection.runtime?.running}
                   >
-                    {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Use llama.cpp (CPU default)"}
+                    {providerBusy && connection.runtime_provider === "llama_cpp" ? "Switching…" : "Select llama.cpp (manual)"}
                   </button>
                   <button
                     className={connection.runtime_provider === "native_inference" ? "button primary" : "button secondary"}
@@ -2161,7 +2161,7 @@ export default function App() {
                 </div>
 
                 <p className="inline-hint">
-                  llama.cpp CPU remains the comparison baseline. Load the same GGUF model in each engine and use identical prompts, context lengths, and generation settings. Compare prompt and generation speed in Performance details or Model Lab.
+                  llama.cpp CPU is available only when explicitly selected. Custom-engine loads never fall back to llama.cpp; an unsupported model or missing custom runtime produces an error instead.
                 </p>
                 {connection.runtime_provider === "native_inference" && connection.runtime?.message && (
                   <p className="inline-hint">{connection.runtime.message}</p>

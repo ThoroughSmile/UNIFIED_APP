@@ -420,8 +420,8 @@ def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> N
     actual_sha256 = _sha256(model_path)
     if actual_sha256 != profile["model_sha256"]:
         raise NativeInferenceRuntimeError(
-            "The GGUF metadata resembles the native Q4 profile, but its tensor/quantization payload is not "
-            "the pinned, acceptance-tested model file; using the general llama.cpp fallback."
+            "The GGUF metadata resembles the native Q4 profile, but its tensor/quantization payload does not "
+            "match the pinned, acceptance-tested model file."
         )
 
 
@@ -513,23 +513,23 @@ class NativeInferenceRuntimeManager:
                 directory.chmod(0o700)
         self._provider = self._read_provider()
         self._recover_owned_process()
-        if (
-            self._provider == "native_inference"
-            and not self._is_process_running()
-            and not self.installed
-        ):
-            self.select_provider("llama_cpp")
 
     def _read_provider(self) -> str:
         try:
             info = self.provider_config_path.lstat()
             if self.provider_config_path.is_symlink() or not self.provider_config_path.is_file() or info.st_size > 4096:
-                return "llama_cpp"
+                return "native_inference"
             value = json.loads(self.provider_config_path.read_text(encoding="utf-8"))
             provider = value.get("provider") if isinstance(value, dict) else None
-            return provider if provider in self.PROVIDERS else "llama_cpp"
+            if provider == "native_inference":
+                return "native_inference"
+            # Legacy llama_cpp values may have been written by the old automatic
+            # fallback. Preserve llama.cpp only when the user explicitly selected it.
+            if provider == "llama_cpp" and value.get("explicit") is True:
+                return "llama_cpp"
+            return "native_inference"
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            return "llama_cpp"
+            return "native_inference"
 
     @property
     def selected_provider(self) -> str:
@@ -545,7 +545,7 @@ class NativeInferenceRuntimeManager:
                 raise NativeInferenceRuntimeError("Choose a custom inference package file before selecting it.")
             temporary = self.provider_config_path.with_name(self.provider_config_path.name + f".{uuid.uuid4().hex}.tmp")
             try:
-                temporary.write_text(json.dumps({"provider": provider}, indent=2) + "\n", encoding="utf-8")
+                temporary.write_text(json.dumps({"provider": provider, "explicit": True}, indent=2) + "\n", encoding="utf-8")
                 if os.name != "nt":
                     temporary.chmod(0o600)
                 os.replace(temporary, self.provider_config_path)
@@ -650,20 +650,9 @@ class NativeInferenceRuntimeManager:
             ):
                 return None
 
-        fallback_arguments = document.get("fallback_arguments")
-        fallback_engine = document.get("fallback_engine")
-        if fallback_arguments is not None:
-            if (
-                not isinstance(fallback_arguments, list)
-                or not fallback_arguments
-                or len(fallback_arguments) > 512
-                or any(not isinstance(value, str) or len(value) > 4096 for value in fallback_arguments)
-                or not isinstance(fallback_engine, str)
-                or not fallback_engine.strip()
-                or len(fallback_engine) > 120
-                or "--llama-server" not in fallback_arguments
-            ):
-                return None
+        # Ignore legacy fallback metadata; custom-engine loads never delegate to llama.cpp.
+        document.pop("fallback_arguments", None)
+        document.pop("fallback_engine", None)
 
         capabilities = document.get("capabilities", {})
         if not isinstance(capabilities, dict):
@@ -732,20 +721,6 @@ class NativeInferenceRuntimeManager:
                 return None
         if executable_name not in files:
             return None
-        if fallback_arguments is not None:
-            fallback_binary = None
-            for index, value in enumerate(fallback_arguments[:-1]):
-                if value == "--llama-server":
-                    candidate = fallback_arguments[index + 1]
-                    if not candidate.startswith("{package}/"):
-                        return None
-                    try:
-                        fallback_binary = _safe_package_path(candidate[len("{package}/"):])
-                    except NativeInferenceRuntimeError:
-                        return None
-                    break
-            if fallback_binary is None or fallback_binary not in files:
-                return None
         executable = root / Path(*PurePosixPath(executable_name).parts)
         if not _is_executable_for_host(executable):
             return None
@@ -754,9 +729,6 @@ class NativeInferenceRuntimeManager:
         document["capabilities"] = capabilities
         if model_profile is not None:
             document["model_profile"] = model_profile
-        if fallback_arguments is not None:
-            document["fallback_engine"] = fallback_engine
-            document["fallback_arguments"] = fallback_arguments
         return document
 
 
@@ -1360,6 +1332,17 @@ class NativeInferenceRuntimeManager:
                 for actual, expected in zip(actual_args, expected_args)
             ):
                 raise NativeInferenceRuntimeError("The recorded runtime command no longer matches the installed package.")
+            load_config = record.get("load_config") if isinstance(record.get("load_config"), dict) else {}
+            if load_config.get("execution_backend") == "llama.cpp" or "--llama-server" in expected_args:
+                # Stop legacy custom-engine fallback processes, including any llama-server child.
+                self._process = process
+                self._process_is_psutil = True
+                self._stop_owned_process()
+                self._last_error = (
+                    "A legacy custom-engine process that delegated to llama.cpp CPU was stopped. "
+                    "Reload the custom engine before loading a model."
+                )
+                return
             if self.model_store.resolve_model(model_id) != model_path:
                 raise NativeInferenceRuntimeError("The recorded model ID no longer resolves to the recorded model file.")
             manifest = self._manifest()
@@ -1423,14 +1406,7 @@ class NativeInferenceRuntimeManager:
                 )
             model_profile = manifest.get("model_profile")
             execution_backend = "primary"
-            fallback_reason = None
             if model_profile is not None:
-                metadata = _read_gguf_metadata(model_path, {"general.architecture"})
-                architecture = metadata.get("general.architecture")
-                if not isinstance(architecture, str) or not architecture:
-                    raise NativeInferenceRuntimeError(
-                        "The selected GGUF is missing a valid general.architecture field."
-                    )
                 try:
                     _validate_gguf_model_profile(model_path, model_profile)
                     if not any(asset.get("id") == "native_q4" for asset in manifest.get("assets", [])):
@@ -1439,15 +1415,10 @@ class NativeInferenceRuntimeManager:
                         )
                     execution_backend = "native_q4"
                 except NativeInferenceRuntimeError as error:
-                    if not manifest.get("fallback_arguments"):
-                        raise NativeInferenceRuntimeError(
-                            f"The selected model does not match {model_profile['name']}, and this package "
-                            f"does not include a general GGUF fallback: {error}"
-                        ) from error
-                    execution_backend = "llama.cpp"
-                    fallback_reason = str(error)
-            elif manifest.get("fallback_arguments"):
-                execution_backend = "llama.cpp"
+                    raise NativeInferenceRuntimeError(
+                        f"The selected model does not match {model_profile['name']}; "
+                        f"the selected custom engine will not route it to another backend: {error}"
+                    ) from error
             return {
                 "model_id": model_id,
                 "compatible": True,
@@ -1455,7 +1426,7 @@ class NativeInferenceRuntimeManager:
                 "engine_name": manifest["name"],
                 "model_profile": model_profile.get("name") if model_profile else None,
                 "execution_backend": execution_backend,
-                "fallback_reason": fallback_reason,
+                "fallback_reason": None,
             }
 
     def start_model(self, model_id: str, *, context_length: int = 4096, reasoning_budget: int = -1,
@@ -1508,13 +1479,6 @@ class NativeInferenceRuntimeManager:
                 if execution_backend == "native_q4":
                     assets = self._ensure_manifest_assets(manifest, progress_callback=self._publish_load_progress)
                     launch_spec = manifest["arguments"]
-                elif execution_backend == "llama.cpp":
-                    assets = {}
-                    launch_spec = manifest.get("fallback_arguments")
-                    if not launch_spec:
-                        raise NativeInferenceRuntimeError(
-                            "This model requires the general llama.cpp route, but the package has no fallback command."
-                        )
                 else:
                     assets = self._ensure_manifest_assets(manifest, progress_callback=self._set_load_progress)
                     launch_spec = manifest["arguments"]

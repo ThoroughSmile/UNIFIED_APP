@@ -127,6 +127,12 @@ class RuntimeLifecycleCoordinatorTests(unittest.TestCase):
         self.assertIn("cancelled", errors[0].casefold())
         self.assertEqual(self.coordinator.progress("native_inference")["operation"]["phase"], "cancelled")
 
+    def test_unknown_provider_is_rejected_instead_of_routed_to_llama(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported inference runtime provider"):
+            self.coordinator.status("not-a-provider")
+        self.assertEqual(self.native.status_calls, 0)
+        self.assertEqual(self.llama.status_calls, 0)
+
     def test_load_failures_are_preserved_in_nonblocking_progress(self):
         self.llama.fail = "model file failed validation"
         self.llama.release.set()

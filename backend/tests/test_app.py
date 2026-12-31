@@ -104,8 +104,8 @@ class WorkspaceApiTests(unittest.TestCase):
         )
         self.assertEqual(
             workspace_module.native_inference_runtime_manager.selected_provider,
-            "llama_cpp",
-            "The clean test profile must start with the bundled llama.cpp provider.",
+            "native_inference",
+            "The clean test profile must start with the custom inference provider.",
         )
         for key, original_value in _ORIGINAL_APP_DATA_ENVIRONMENT.items():
             self.assertEqual(
@@ -113,6 +113,15 @@ class WorkspaceApiTests(unittest.TestCase):
                 original_value,
                 f"The test import did not restore the caller's {key} environment value.",
             )
+
+    def test_custom_provider_stops_a_recovered_llama_process(self):
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "native_inference"),
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value={"running": True}),
+            patch.object(workspace_module.llama_runtime_manager, "stop") as stop,
+        ):
+            workspace_module._stop_recovered_llama_if_custom_selected()
+        stop.assert_called_once_with()
 
     def test_desktop_shutdown_is_disabled_without_a_host_token(self):
         previous_token = workspace_module.DESKTOP_SHUTDOWN_TOKEN

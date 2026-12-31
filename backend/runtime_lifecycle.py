@@ -33,7 +33,9 @@ class RuntimeLifecycleCoordinator:
 
     @staticmethod
     def _provider_key(provider: str) -> str:
-        return "native_inference" if provider == "native_inference" else "llama_cpp"
+        if provider not in {"native_inference", "llama_cpp"}:
+            raise ValueError(f"Unsupported inference runtime provider: {provider!r}")
+        return provider
 
     def _manager(self, provider: str) -> Any:
         return self._native if self._provider_key(provider) == "native_inference" else self._llama

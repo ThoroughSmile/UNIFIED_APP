@@ -83,6 +83,18 @@ DESKTOP_SHUTDOWN_TOKEN = os.getenv("WORKSPACE_DESKTOP_SHUTDOWN_TOKEN", "")
 DEFAULT_DATA_DIR = resolve_workspace_data_directory()
 llama_runtime_manager = LlamaCppRuntimeManager(DEFAULT_DATA_DIR)
 native_inference_runtime_manager = NativeInferenceRuntimeManager(DEFAULT_DATA_DIR, llama_runtime_manager)
+
+
+def _stop_recovered_llama_if_custom_selected() -> None:
+    if native_inference_runtime_manager.selected_provider == "native_inference":
+        if llama_runtime_manager.status().get("running"):
+            llama_runtime_manager.stop()
+
+
+# The custom engine is the default. Do not leave a separately recovered
+# llama.cpp CPU process running beside it.
+_stop_recovered_llama_if_custom_selected()
+
 runtime_lifecycle_coordinator = RuntimeLifecycleCoordinator(
     native_inference_runtime_manager, llama_runtime_manager
 )

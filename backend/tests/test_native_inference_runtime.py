@@ -414,14 +414,24 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "not a valid Workspace"):
             self.manager.install_package(self.package)
 
-    def test_custom_provider_is_opt_in_and_persists_after_restart(self):
+    def test_custom_provider_is_default_and_persists_after_restart(self):
+        self.assertEqual(self.manager.selected_provider, "native_inference")
         self.manager.install_package(self.package)
-        self.assertEqual(self.manager.selected_provider, "llama_cpp")
-        selected = self.manager.select_provider("native_inference")
-        self.assertEqual(selected["provider"], "native_inference")
+        self.assertEqual(self.manager.selected_provider, "native_inference")
         restored = NativeInferenceRuntimeManager(self.data, self.models)
         self.assertEqual(restored.selected_provider, "native_inference")
         self.assertTrue(restored.status()["installed"])
+
+    def test_legacy_llama_provider_value_is_migrated_but_explicit_choice_persists(self):
+        self.manager.provider_config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.manager.provider_config_path.write_text(
+            json.dumps({"provider": "llama_cpp"}), encoding="utf-8"
+        )
+        restored = NativeInferenceRuntimeManager(self.data, self.models)
+        self.assertEqual(restored.selected_provider, "native_inference")
+        restored.select_provider("llama_cpp")
+        explicit = NativeInferenceRuntimeManager(self.data, self.models)
+        self.assertEqual(explicit.selected_provider, "llama_cpp")
 
     def test_custom_provider_cannot_be_selected_without_a_package(self):
         with self.assertRaisesRegex(NativeInferenceRuntimeError, "Choose a custom inference package"):
@@ -467,6 +477,32 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.stop()
 
 
+    def test_generic_custom_manifest_never_launches_legacy_llama_fallback_arguments(self):
+        self._write_package(
+            fallback_arguments=[
+                "--llama-server", "{package}/bin/llama-server" + self.extension,
+                "--model", "{model_path}",
+            ],
+        )
+        self.manager.install_package(self.package)
+        self.manager.select_provider("native_inference")
+        self.models.add_gguf_model("generic.gguf")
+        validation = self.manager.validate_model("generic.gguf")
+        self.assertEqual(validation["execution_backend"], "primary")
+        self.assertNotIn("fallback_arguments", self.manager._manifest())
+        self.manager.process_factory = Mock(return_value=FakeProcess())
+        with (
+            patch.object(self.manager, "_free_loopback_port", return_value=41234),
+            patch.object(self.manager, "_probe_health", return_value=True),
+            patch.object(self.manager, "_write_process_record"),
+            patch.object(self.manager, "_ensure_manifest_assets", return_value={}),
+        ):
+            self.manager.start_model("generic.gguf")
+        command = self.manager.process_factory.call_args.args[0]
+        self.assertNotIn("--llama-server", command)
+        self.assertTrue(command[0].endswith("engine-host" + self.extension))
+        self.manager.stop()
+
     @staticmethod
     def _qwen35_08b_profile():
         return {
@@ -510,8 +546,8 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.install_package(self.package)
         self.manager.select_provider("native_inference")
 
-    def test_qwen35_4b_routes_to_general_llama_cpp_without_downloading_native_weights(self):
-        model_path = self.models.add_gguf_model(
+    def test_qwen35_4b_is_rejected_without_starting_llama_cpp(self):
+        self.models.add_gguf_model(
             "qwen35-4b.gguf",
             embedding_length=2560,
             block_count=40,
@@ -519,29 +555,12 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             feed_forward_length=5120,
             native_compatible=True,
         )
-        self._install_qwen35_profile(model_path)
-        validation = self.manager.validate_model("qwen35-4b.gguf", context_length=8192)
-        self.assertTrue(validation["compatible"])
-        self.assertEqual(validation["execution_backend"], "llama.cpp")
-        self.assertIn("expected", validation["fallback_reason"])
-
-        process = FakeProcess()
-        self.manager.process_factory = Mock(return_value=process)
-        with (
-            patch.object(self.manager, "_ensure_manifest_assets") as ensure_assets,
-            patch.object(self.manager, "_free_loopback_port", return_value=41234),
-            patch.object(self.manager, "_probe_health", return_value=True),
-            patch.object(self.manager, "_write_process_record"),
-        ):
-            result = self.manager.start_model("qwen35-4b.gguf", context_length=8192)
-        self.assertEqual(result["model_id"], "qwen35-4b.gguf")
-        self.assertEqual(result["load_config"]["execution_backend"], "llama.cpp")
-        command = self.manager.process_factory.call_args.args[0]
-        self.assertIn("--llama-server", command)
-        self.assertNotIn("--native-q4-model-dir", command)
-        self.assertTrue(any("llama-server" in item for item in command))
-        ensure_assets.assert_not_called()
-        self.manager.stop()
+        self._install_qwen35_profile(self.models.resolve_model("qwen35-4b.gguf"))
+        self.assertNotIn("fallback_arguments", self.manager._manifest())
+        self.manager.process_factory = Mock()
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "will not route it to another backend"):
+            self.manager.start_model("qwen35-4b.gguf", context_length=8192)
+        self.manager.process_factory.assert_not_called()
 
 
     def test_qwen35_native_profile_accepts_08b_with_optional_mtp_block(self):
@@ -575,10 +594,11 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(result["load_config"]["execution_backend"], "native_q4")
         command = self.manager.process_factory.call_args.args[0]
         self.assertIn("--native-q4-model-dir", command)
+        self.assertNotIn("--llama-server", command)
         ensure_assets.assert_called_once()
         self.manager.stop()
 
-    def test_qwen35_metadata_lookalike_with_unpinned_tensor_payload_uses_llama_cpp_fallback(self):
+    def test_qwen35_metadata_lookalike_with_unpinned_tensor_payload_is_rejected(self):
         model_path = self.models.add_gguf_model(
             "qwen35-08b-different-quant.gguf",
             embedding_length=1024,
@@ -588,15 +608,11 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             native_compatible=True,
         )
         self._install_qwen35_profile(model_path, profile_sha256="0" * 64)
-        validation = self.manager.validate_model(
-            "qwen35-08b-different-quant.gguf",
-            context_length=8192,
-        )
-        self.assertTrue(validation["compatible"])
-        self.assertEqual(validation["execution_backend"], "llama.cpp")
-        self.assertIn("tensor/quantization payload", validation["fallback_reason"])
+        self.assertNotIn("fallback_arguments", self.manager._manifest())
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "will not route it to another backend"):
+            self.manager.validate_model("qwen35-08b-different-quant.gguf", context_length=8192)
 
-    def test_qwen35_native_profile_rejects_unrelated_architecture_before_launch(self):
+    def test_qwen35_native_profile_rejects_unrelated_architecture_without_fallback(self):
         model_path = self.models.add_gguf_model(
             "unrelated.gguf",
             architecture="llama",
@@ -606,9 +622,8 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             feed_forward_length=11008,
         )
         self._install_qwen35_profile(model_path)
-        validation = self.manager.validate_model("unrelated.gguf", context_length=8192)
-        self.assertTrue(validation["compatible"])
-        self.assertEqual(validation["execution_backend"], "llama.cpp")
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "will not route it to another backend"):
+            self.manager.validate_model("unrelated.gguf", context_length=8192)
 
     def test_qwen35_native_profile_rejects_truncated_gguf_metadata_cleanly(self):
         path = self.models.models_directory / "truncated.gguf"

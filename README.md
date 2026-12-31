@@ -6,7 +6,7 @@ AI Workspace is a local-first Windows desktop application for chatting with loca
 
 The repository ZIP is the intended application download. It includes a prebuilt Windows x64 portable desktop in portable/, its backend sidecar, the pinned llama.cpp CPU runtime, and the full source tree. Extract the archive and double-click RUN-WORKSPACE.bat. No separate installer or development toolchain is required to run the included desktop. Model weights are not included; import your own GGUF model after starting the app.
 
-The default inference engine is the bundled llama.cpp CPU runtime. A custom engine is selected separately in **Settings → Advanced** by choosing the NEW_1 repository ZIP in the file manager. Workspace verifies and installs the package, downloads its pinned native-Q4 asset on first applicable model load, and manages its process. There are no user-entered server addresses, ports, command lines, or authentication tokens.
+The default inference engine is the custom engine selected in **Settings → Advanced**. On a clean installation, Custom inference is selected automatically; import a built, supported Windows x64 custom-engine package ZIP through the file manager before loading a model. Workspace verifies and installs the package, downloads its pinned native-Q4 asset on first applicable model load, and manages its process. A missing package or incompatible model fails visibly; Workspace never redirects a custom-engine load to llama.cpp CPU. The bundled llama.cpp CPU runtime remains available only as a separately and explicitly selected comparison runtime. There are no user-entered server addresses, ports, command lines, or authentication tokens.
 
 ## Chat
 
@@ -18,7 +18,7 @@ Generation preferences are saved separately for each model. They include maximum
 
 ### AI engine
 
-The bundled llama.cpp CPU runtime remains the default and comparison baseline. A second option, **Custom inference engine…**, opens the file manager and accepts a supported Windows x64 inference package ZIP. Selecting a package installs it and makes it the active engine. The package's manifest declares its executable, supported model formats, capabilities, launch arguments, API protocol, and optional pinned assets. Switching engines requires unloading the active model first.
+The custom inference engine is the default selection. **Custom inference engine…** opens the file manager and accepts a supported Windows x64 inference package ZIP. Selecting a package installs it and makes it the active engine. The package's manifest declares its executable, supported model formats, capabilities, launch arguments, API protocol, and optional pinned assets. Custom-engine loads do not fall back to llama.cpp for unsupported models or runtime errors; the load fails instead. The bundled llama.cpp CPU runtime can be chosen manually for comparison, and switching engines requires unloading the active model first.
 
 The Custom option is generic. It is not restricted to NEW_1 or to engines exposing OpenAI-compatible endpoints. Workspace provides the engine-neutral workspace_runtime_v1 API; OpenAI compatibility remains available as an optional bridge.
 
@@ -50,7 +50,7 @@ Workspace manages the local inference lifecycle:
 4. Chat and other supported tasks go through the engine-neutral Workspace Runtime API when the selected engine provides it. OpenAI-compatible adapters are used only where needed as a bridge.
 5. Workspace tracks and shuts down only the inference process it owns.
 
-The bundled llama.cpp runtime is CPU-only. GPU detection and offload remain engine-specific and are not configured through the generic engine picker.
+The bundled llama.cpp runtime is CPU-only and is not started while the custom provider is selected. It runs only when explicitly selected as the active provider. GPU detection and offload remain engine-specific and are not configured through the generic engine picker.
 
 ## Run the downloaded repository ZIP
 
