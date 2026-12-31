@@ -588,6 +588,8 @@ class NativeInferenceRuntimeManager:
         protocol = document.get("protocol")
         if not isinstance(engine_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", engine_id):
             return None
+        if engine_id.casefold() in {"llama-server", "ik-llama-server", "ik_llama-server", "llama.cpp", "llama_cpp"}:
+            return None
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             return None
         if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", version):
@@ -607,6 +609,11 @@ class NativeInferenceRuntimeManager:
             not isinstance(raw_arguments, list)
             or len(raw_arguments) > 512
             or any(not isinstance(value, str) or len(value) > 4096 for value in raw_arguments)
+        ):
+            return None
+        if "llama-server" in executable_name.casefold() or any(
+            "llama-server" in value.casefold() or "--llama-server" in value.casefold()
+            for value in raw_arguments
         ):
             return None
         model_formats = document.get("model_formats", [])
@@ -650,9 +657,9 @@ class NativeInferenceRuntimeManager:
             ):
                 return None
 
-        # Ignore legacy fallback metadata; custom-engine loads never delegate to llama.cpp.
-        document.pop("fallback_arguments", None)
-        document.pop("fallback_engine", None)
+        # Packages carrying automatic llama.cpp fallback metadata are not valid custom engines.
+        if "fallback_arguments" in document or "fallback_engine" in document:
+            return None
 
         capabilities = document.get("capabilities", {})
         if not isinstance(capabilities, dict):
@@ -721,6 +728,8 @@ class NativeInferenceRuntimeManager:
                 return None
         if executable_name not in files:
             return None
+        if any("llama-server" in PurePosixPath(relative).name.casefold() for relative in files):
+            return None
         executable = root / Path(*PurePosixPath(executable_name).parts)
         if not _is_executable_for_host(executable):
             return None
@@ -731,113 +740,6 @@ class NativeInferenceRuntimeManager:
             document["model_profile"] = model_profile
         return document
 
-
-    @staticmethod
-    def _synthesize_llama_server_manifest(root: Path) -> dict[str, Any] | None:
-        """Wrap a plain llama.cpp/IK llama.cpp server ZIP in the Workspace runtime contract."""
-        if os.name == "nt":
-            recognised_names = {
-                "llama-server.exe",
-                "ik_llama-server.exe",
-                "ik-llama-server.exe",
-            }
-        else:
-            recognised_names = {
-                "llama-server",
-                "ik_llama-server",
-                "ik-llama-server",
-            }
-
-        candidates = sorted(
-            path for path in root.rglob("*")
-            if path.is_file() and not path.is_symlink() and path.name.casefold() in recognised_names
-        )
-        if not candidates:
-            return None
-        if len(candidates) != 1:
-            raise NativeInferenceRuntimeError(
-                "The ZIP contains more than one llama-server executable. Keep only the intended server build in the package."
-            )
-
-        executable = candidates[0]
-        if not _is_executable_for_host(executable):
-            raise NativeInferenceRuntimeError(
-                "The detected llama-server executable is not a valid executable for this version of Workspace."
-            )
-
-        files: dict[str, dict[str, Any]] = {}
-        package_files = sorted(path for path in root.rglob("*") if path.is_file())
-        if not package_files or len(package_files) > MAX_PACKAGE_FILES:
-            raise NativeInferenceRuntimeError(
-                "The llama-server package contains too many files for safe installation."
-            )
-        for path in package_files:
-            if path.is_symlink():
-                raise NativeInferenceRuntimeError("The llama-server package cannot contain symbolic links.")
-            relative = path.relative_to(root).as_posix()
-            relative = _safe_package_path(relative)
-            size = path.stat().st_size
-            if size <= 0:
-                raise NativeInferenceRuntimeError(
-                    "The llama-server package contains an empty or invalid file."
-                )
-            files[relative] = {"size": size, "sha256": _sha256(path)}
-
-        executable_relative = _safe_package_path(executable.relative_to(root).as_posix())
-        executable_hash = files[executable_relative]["sha256"]
-        executable_stem = executable.name.casefold()
-        is_ik = "ik_" in executable_stem or "ik-" in executable_stem
-
-        file_names = [path.name.casefold() for path in package_files]
-        backend = "cpu"
-        for backend_name, markers in (
-            ("vulkan", ("vulkan",)),
-            ("cuda", ("cuda", "cublas")),
-            ("rocm", ("rocm", "hip")),
-            ("sycl", ("sycl",)),
-            ("opencl", ("opencl",)),
-            ("d3d12", ("d3d12",)),
-        ):
-            if any(marker in name for marker in markers for name in file_names):
-                backend = backend_name
-                break
-
-        return {
-            "format_version": 1,
-            "engine_id": "ik-llama-server" if is_ik else "llama-server",
-            "name": "IK llama.cpp (OpenAI-compatible)" if is_ik else "llama.cpp (OpenAI-compatible)",
-            "version": "import-" + executable_hash[:16],
-            "platform": _platform_id(),
-            "protocol": "openai_compatible",
-            "executable": executable_relative,
-            "arguments": [
-                "--model", "{model_path}",
-                "--host", "{host}",
-                "--port", "{port}",
-                "--ctx-size", "{context_length}",
-                "--threads", "{threads}",
-                "--alias", "{model_id}",
-            ],
-            "model_formats": ["gguf"],
-            "max_context": MAX_NATIVE_CONTEXT_TOKENS,
-            "backend": backend,
-            "capabilities": {
-                "tasks": ["chat"],
-                "input_modalities": ["text"],
-                "output_modalities": ["text"],
-                "chat_options": [
-                    "temperature", "top_p", "top_k", "min_p",
-                    "repeat_penalty", "max_output_tokens", "seed",
-                ],
-                "model_load_options": ["context_length", "threads"],
-                "tool_calling": False,
-                "streaming": True,
-                "native_timing": False,
-                "timing_precision": "first_token_estimate",
-            },
-            "assets": [],
-            "files": files,
-        }
 
     def _manifest(self) -> dict[str, Any] | None:
         root = self._current_directory()
@@ -1002,12 +904,10 @@ class NativeInferenceRuntimeManager:
 
                 manifest_path = staging / "workspace-runtime.json"
                 if not manifest_path.exists():
-                    generated_manifest = self._synthesize_llama_server_manifest(staging)
-                    if generated_manifest is not None:
-                        manifest_path.write_text(
-                            json.dumps(generated_manifest, indent=2) + "\n",
-                            encoding="utf-8",
-                        )
+                    raise NativeInferenceRuntimeError(
+                        "A custom-engine ZIP must include workspace-runtime.json. "
+                        "Plain llama.cpp server ZIPs must be selected through the explicit llama.cpp provider."
+                    )
 
                 manifest = self._read_workspace_manifest(staging)
                 if manifest is None:

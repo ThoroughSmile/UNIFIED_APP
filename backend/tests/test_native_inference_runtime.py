@@ -243,70 +243,27 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.install_package(self.package)
         self.assertEqual(self.manager.status()["api_mode"], "openai_compatible")
 
-    def test_imports_plain_ik_llama_server_zip_without_workspace_manifest(self):
+    def test_plain_ik_llama_server_zip_is_rejected_as_custom_engine(self):
         server_name = f"ik-llama-server{self.extension}"
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
         package = self.root / "ik-llama-server.zip"
         with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(f"bin/{server_name}", signature + b"IK llama server binary")
             archive.writestr("bin/ggml.dll" if os.name == "nt" else "bin/libggml.so", b"companion runtime")
-            archive.writestr(
-                "bin/ggml-vulkan.dll" if os.name == "nt" else "bin/libggml-vulkan.so",
-                b"Vulkan backend marker",
-            )
-
-        self.manager.install_package(package)
-        status = self.manager.status()
-        self.assertTrue(status["installed"])
-        self.assertEqual(status["engine_id"], "ik-llama-server")
-        self.assertEqual(status["api_mode"], "openai_compatible")
-        self.assertEqual(status["backend"], "vulkan")
-
-        manifest = self.manager._manifest()
-        self.assertIsNotNone(manifest)
-        self.assertEqual(manifest["executable"], f"bin/{server_name}")
-        self.assertEqual(
-            manifest["arguments"],
-            [
-                "--model", "{model_path}",
-                "--host", "{host}",
-                "--port", "{port}",
-                "--ctx-size", "{context_length}",
-                "--threads", "{threads}",
-                "--alias", "{model_id}",
-            ],
-        )
-        self.assertGreaterEqual(len(manifest["files"]), 3)
-
-    def test_plain_llama_server_zip_rejects_ambiguous_executables(self):
-        server_name = f"llama-server{self.extension}"
-        ik_server_name = f"ik-llama-server{self.extension}"
-        signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
-        package = self.root / "ambiguous-llama-server.zip"
-        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr(f"bin/{server_name}", signature + b"one server")
-            archive.writestr(f"alternate/{ik_server_name}", signature + b"another server")
-
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "more than one llama-server"):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "must include workspace-runtime.json"):
             self.manager.install_package(package)
         self.assertFalse(self.manager.installed)
 
-
-    def test_imports_plain_llama_server_zip_without_workspace_manifest(self):
+    def test_plain_llama_server_zip_is_rejected_as_custom_engine(self):
         server_name = f"llama-server{self.extension}"
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
         package = self.root / "llama-server.zip"
         with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(f"bin/{server_name}", signature + b"llama.cpp server binary")
             archive.writestr("bin/ggml.dll" if os.name == "nt" else "bin/libggml.so", b"companion runtime")
-
-        self.manager.install_package(package)
-        status = self.manager.status()
-        self.assertTrue(status["installed"])
-        self.assertEqual(status["engine_id"], "llama-server")
-        self.assertEqual(status["api_mode"], "openai_compatible")
-        self.assertEqual(status["backend"], "cpu")
-        self.assertEqual(self.manager._manifest()["executable"], f"bin/{server_name}")
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "must include workspace-runtime.json"):
+            self.manager.install_package(package)
+        self.assertFalse(self.manager.installed)
 
     def test_verified_native_asset_cache_skips_rehash_until_file_identity_changes(self):
         from native_inference_runtime import _validate_asset_cache_directory
@@ -477,31 +434,31 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.stop()
 
 
-    def test_generic_custom_manifest_never_launches_legacy_llama_fallback_arguments(self):
+    def test_custom_package_with_legacy_llama_fallback_is_rejected(self):
         self._write_package(
             fallback_arguments=[
                 "--llama-server", "{package}/bin/llama-server" + self.extension,
                 "--model", "{model_path}",
             ],
         )
-        self.manager.install_package(self.package)
-        self.manager.select_provider("native_inference")
-        self.models.add_gguf_model("generic.gguf")
-        validation = self.manager.validate_model("generic.gguf")
-        self.assertEqual(validation["execution_backend"], "primary")
-        self.assertNotIn("fallback_arguments", self.manager._manifest())
-        self.manager.process_factory = Mock(return_value=FakeProcess())
-        with (
-            patch.object(self.manager, "_free_loopback_port", return_value=41234),
-            patch.object(self.manager, "_probe_health", return_value=True),
-            patch.object(self.manager, "_write_process_record"),
-            patch.object(self.manager, "_ensure_manifest_assets", return_value={}),
+        with self.assertRaisesRegex(
+            NativeInferenceRuntimeError,
+            "not a valid Workspace inference package",
         ):
-            self.manager.start_model("generic.gguf")
-        command = self.manager.process_factory.call_args.args[0]
-        self.assertNotIn("--llama-server", command)
-        self.assertTrue(command[0].endswith("engine-host" + self.extension))
-        self.manager.stop()
+            self.manager.install_package(self.package)
+        self.assertFalse(self.manager.installed)
+
+    def test_explicit_llama_server_manifest_is_rejected_as_custom_engine(self):
+        self._write_package(
+            engine_id="llama-server",
+            executable_name="llama-server" + self.extension,
+        )
+        with self.assertRaisesRegex(
+            NativeInferenceRuntimeError,
+            "not a valid Workspace inference package",
+        ):
+            self.manager.install_package(self.package)
+        self.assertFalse(self.manager.installed)
 
     @staticmethod
     def _qwen35_08b_profile():
@@ -530,16 +487,6 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
                 "--max-context", "{context_length}",
                 "--native-q4-model-dir", "{asset:native_q4}",
                 "--native-q4-weights", "{asset:native_q4}/model.q35h",
-                "--threads", "{threads}",
-            ],
-            fallback_arguments=[
-                "--llama-server", "{package}/bin/llama-server" + self.extension,
-                "--model", "{model_path}",
-                "--model-id", "{model_id}",
-                "--host", "{host}",
-                "--port", "{port}",
-                "--max-context", "{context_length}",
-                "--gpu-layers", "0",
                 "--threads", "{threads}",
             ],
         )
