@@ -77,6 +77,30 @@ jobs:
             throw "The generated installer instructions do not describe the custom-default/manual-llama selection."
           }
 
+      - name: Download the actual NEW_1 Code ZIP and real GGUF acceptance fixture
+        shell: pwsh
+        run: |
+          $fixtureRoot = Join-Path $env:RUNNER_TEMP "workspace-engine-acceptance"
+          New-Item -ItemType Directory -Force -Path $fixtureRoot | Out-Null
+          $runtimeZip = Join-Path $fixtureRoot "NEW_1-main.zip"
+          $model = Join-Path $fixtureRoot "Qwen3.5-0.8B-Q4_0.gguf"
+          $new1Commit = "5190acd1aa006daa08fa4cc27a5d3c0014e3b436"
+          Invoke-WebRequest -Uri "https://github.com/ThoroughSmile/NEW_1/archive/$new1Commit.zip" -OutFile $runtimeZip -TimeoutSec 180
+          if (-not (Test-Path -LiteralPath $runtimeZip -PathType Leaf) -or (Get-Item -LiteralPath $runtimeZip).Length -lt 1MB) {
+            throw "The pinned NEW_1 main Code ZIP could not be downloaded."
+          }
+          $modelUrl = "https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_0.gguf"
+          & curl.exe --location --fail --retry 3 --retry-delay 3 --output $model $modelUrl
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw "The real Qwen3.5 0.8B GGUF acceptance model could not be downloaded."
+          }
+          $expectedSha256 = "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf"
+          $actualSha256 = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "The downloaded real GGUF does not match the pinned acceptance model."
+          }
+          Write-Host "PASS: exact NEW_1 Code ZIP and real Qwen3.5 GGUF fixture downloaded and verified."
+
       - name: Install the desktop and verify its default inference provider
         shell: pwsh
         run: |
@@ -153,6 +177,22 @@ jobs:
               throw "The selected runtime lifecycle does not report the idle custom engine: $($lifecycle | ConvertTo-Json -Compress)"
             }
             Write-Host "PASS: installed Tauri desktop started its packaged backend; custom inference is selected by default and llama.cpp CPU is not running."
+
+            $fixtureRoot = Join-Path $env:RUNNER_TEMP "workspace-engine-acceptance"
+            $acceptanceArgs = @(
+              "backend\\verify_new1_workspace_acceptance.py",
+              "--base-url", "http://127.0.0.1:8000",
+              "--runtime-zip", (Join-Path $fixtureRoot "NEW_1-main.zip"),
+              "--model-file", (Join-Path $fixtureRoot "Qwen3.5-0.8B-Q4_0.gguf"),
+              "--model-sha256", "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf",
+              "--context-length", "2048",
+              "--ui",
+              "--cdp-url", "http://127.0.0.1:9222"
+            )
+            & python @acceptanceArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "The installed Workspace desktop could not import, load, and chat with the real NEW_1 GGUF."
+            }
           }
           finally {
             if ($appProcess -and -not $appProcess.HasExited) {
@@ -255,7 +295,8 @@ jobs:
             "portable\\local-ai-workspace.exe",
             "portable\\portable-manifest.json",
             "backend\\verify_portable_distribution.py",
-            "backend\\verify_bundled_runtime.py"
+            "backend\\verify_bundled_runtime.py",
+            "backend\\verify_new1_workspace_acceptance.py"
           )) {
             if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot.FullName $relative) -PathType Leaf)) {
               throw "The final main Code ZIP is missing '$relative'."

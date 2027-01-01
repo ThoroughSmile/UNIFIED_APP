@@ -2544,7 +2544,6 @@ export default function App() {
                 }}
                 rows={3}
                 placeholder={loadedModels.length ? "Message your local model…" : "Load a model in Settings first…"}
-                disabled={chatSending || chatAttachmentBusy || !loadedModels.length}
               />
               <input
                 ref={chatFileInputRef}
