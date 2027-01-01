@@ -480,9 +480,6 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
                 "--host", "{host}",
                 "--port", "{port}",
                 "--max-context", "{context_length}",
-                "--native-q4-model-dir", "{asset:native_q4}",
-                "--native-q4-weights", "{asset:native_q4}/model.q35h",
-                "--threads", "{threads}",
             ],
         )
         self.manager.install_package(self.package)
