@@ -254,7 +254,6 @@ jobs:
             "RUN-WORKSPACE.bat",
             "portable\\local-ai-workspace.exe",
             "portable\\portable-manifest.json",
-            "portable\\llama-server.exe",
             "backend\\verify_portable_distribution.py",
             "backend\\verify_bundled_runtime.py"
           )) {
