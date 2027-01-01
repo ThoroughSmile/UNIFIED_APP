@@ -338,7 +338,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
                 b"MZ unrelated executable" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46)) + b"unrelated executable",
             )
 
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "not a valid Workspace inference package"):
+        with self.assertRaisesRegex(NativeInferenceRuntimeError, "must include workspace-runtime.json"):
             self.manager.install_package(package)
         self.assertFalse(self.manager.installed)
 

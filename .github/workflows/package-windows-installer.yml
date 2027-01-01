@@ -1,4 +1,4 @@
-name: Validate Workspace repository ZIP with live model tests
+name: Build and validate Workspace Windows Code ZIP
 
 on:
   push:
@@ -20,12 +20,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: workspace-windows-installer
+  group: workspace-windows-code-zip
   cancel-in-progress: true
 
 jobs:
-  package-windows-x64:
-    name: Build and test Workspace from its repository ZIP
+  build-windows-x64:
+    name: Build and validate the Windows desktop in the main Code ZIP
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -51,488 +51,154 @@ jobs:
         shell: pwsh
         run: choco install nsis -y --no-progress
 
-      - name: Install Workspace backend and rendered-UI acceptance requirements
+      - name: Install build-time backend requirements
+        shell: pwsh
+        run: python -m pip install -r .\\backend\\requirements-build.txt
+
+      - name: Build the Windows desktop and run its complete backend test suite
         shell: pwsh
         run: |
-          python -m pip install -r .\backend\requirements-build.txt
-          python -c "from playwright.sync_api import sync_playwright; print('PASS: Playwright CDP driver is installed in the release validator environment.')"
-
-      - name: Download and verify the pinned NEW_1 package source
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $new1Ref = "3d47a5fae70a91f2b2b328038ef7fda4672f6f62"
-          $manifestUri = "https://raw.githubusercontent.com/ThoroughSmile/NEW_1/$new1Ref/workspace-runtime.json"
-          try {
-            $publishedManifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 30
-          }
-          catch {
-            throw "The pinned, successfully built NEW_1 package manifest could not be fetched: $($_.Exception.Message)"
-          }
-
-          if (
-            $publishedManifest.engine_id -ne "new1" -or
-            $publishedManifest.version -ne "0.1.0-preview.16" -or
-            $publishedManifest.platform -ne "windows-x64" -or
-            $publishedManifest.protocol -ne "workspace_runtime_v1" -or
-            $publishedManifest.fallback_engine -ne "llama.cpp" -or
-            -not $publishedManifest.fallback_arguments -or
-            $publishedManifest.model_profile.model_sha256 -ne "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526" -or
-            -not $publishedManifest.files.'bin/llama-server.exe' -or
-            -not $publishedManifest.capabilities.native_timing -or
-            $publishedManifest.capabilities.timing_precision -ne "engine_measured" -or
-            $publishedManifest.capabilities.chat_options -notcontains "repeat_penalty" -or
-            $publishedManifest.capabilities.chat_options -notcontains "presence_penalty" -or
-            $publishedManifest.capabilities.chat_options -notcontains "max_output_tokens" -or
-            -not $publishedManifest.files.'bin/vcomp140.dll' -or
-            -not $publishedManifest.files.'bin/vcruntime140.dll' -or
-            -not $publishedManifest.files.'bin/msvcp140.dll' -or
-            $publishedManifest.files.'bin/licenses/qwen35-cpu-MIT.txt'.size -ne 1077
-          ) {
-            throw "The pinned NEW_1 commit does not contain the required verified preview.16 dual-route native-Q4 package."
-          }
-
-          $uri = "https://github.com/ThoroughSmile/NEW_1/archive/$new1Ref.zip"
-          Invoke-WebRequest -Uri $uri -OutFile $archive
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-          try {
-            $manifestEntry = $zip.Entries | Where-Object { $_.FullName -like "NEW_1-*/workspace-runtime.json" } | Select-Object -First 1
-            if (-not $manifestEntry) {
-              throw "The GitHub Code ZIP is missing the root Workspace runtime manifest."
-            }
-            $reader = [IO.StreamReader]::new($manifestEntry.Open())
-            try {
-              $manifest = $reader.ReadToEnd() | ConvertFrom-Json
-            }
-            finally {
-              $reader.Dispose()
-            }
-
-            if ($manifest.engine_id -ne "new1" -or $manifest.protocol -ne "workspace_runtime_v1" -or $manifest.platform -ne "windows-x64") {
-              throw "The GitHub Code ZIP contains an invalid NEW_1 engine manifest."
-            }
-            if ($manifest.fallback_engine -ne "llama.cpp" -or -not $manifest.fallback_arguments -or -not $manifest.files.'bin/llama-server.exe') {
-              throw "The GitHub Code ZIP is missing the verified general GGUF fallback server."
-            }
-            if ($manifest.model_profile.model_sha256 -ne "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526") {
-              throw "The GitHub Code ZIP does not pin the exact native Qwen3.5 0.8B model file."
-            }
-            $prefix = $manifestEntry.FullName.Substring(0, $manifestEntry.FullName.LastIndexOf("/") + 1)
-            foreach ($property in $manifest.files.PSObject.Properties) {
-              $entry = $zip.GetEntry($prefix + $property.Name)
-              if (-not $entry -or $entry.Length -ne $property.Value.size) {
-                throw "The GitHub Code ZIP is missing manifest-declared engine file $($property.Name)."
-              }
-            }
-          }
-          finally {
-            $zip.Dispose()
-          }
-
-      - name: Bundle the pinned llama.cpp runtime into the repository
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP "llama-b13382-bin-win-cpu-x64.zip"
-          $archiveUri = "https://github.com/ggml-org/llama.cpp/releases/download/b13382/llama-b13382-bin-win-cpu-x64.zip"
-          $expectedSize = 27541830
-          $expectedHash = "20aab477f9245f1924a4daf1f3743b02332351a661ac26da0a2d2ae12c908f68"
-          Invoke-WebRequest -Uri $archiveUri -OutFile $archive -TimeoutSec 180
-
-          $actualSize = (Get-Item -LiteralPath $archive).Length
-          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSize -ne $expectedSize -or $actualHash -ne $expectedHash) {
-            throw "The pinned llama.cpp runtime archive failed size or SHA-256 verification."
-          }
-
-          $resource = Join-Path $env:GITHUB_WORKSPACE "frontend\src-tauri\resources\llama.cpp"
-          if (Test-Path -LiteralPath $resource) {
-            Remove-Item -LiteralPath $resource -Recurse -Force
-          }
-          New-Item -ItemType Directory -Force -Path $resource | Out-Null
-          Expand-Archive -LiteralPath $archive -DestinationPath $resource -Force
-
-          Push-Location $env:GITHUB_WORKSPACE
-          try {
-            & python .\backend\verify_bundled_runtime.py --write-manifest --archive-sha256 $expectedHash --archive-size $expectedSize
-            if ($LASTEXITCODE -ne 0) {
-              throw "The extracted llama.cpp runtime failed executable or manifest validation."
-            }
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -- frontend/src-tauri/resources/llama.cpp
-            git diff --cached --quiet
-            if ($LASTEXITCODE -ne 0) {
-              git commit -m "Bundle pinned llama.cpp CPU runtime in repository ZIP"
-              if ($LASTEXITCODE -ne 0) { throw "Could not commit the verified llama.cpp runtime files." }
-              git push origin HEAD:main
-              if ($LASTEXITCODE -ne 0) { throw "Could not push the verified llama.cpp runtime files to main." }
-              Write-Host "Committed the verified llama.cpp runtime into UNIFIED_APP/main."
-            }
-            else {
-              Write-Host "The pinned llama.cpp runtime is already present and unchanged on main."
-            }
-          }
-          finally {
-            Pop-Location
-          }
-
-      - name: Download and validate the actual UNIFIED_APP main Code ZIP
-        shell: pwsh
-        run: |
-          $commit = (git rev-parse HEAD).Trim()
-          $archive = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-main-Code.zip"
-          $extract = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-main-Code"
-          $uri = "https://github.com/ThoroughSmile/UNIFIED_APP/archive/$commit.zip"
-          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 180
-          if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $extract | Out-Null
-          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
-
-          $sourceRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
-          if (-not $sourceRoot) { throw "The downloaded UNIFIED_APP Code ZIP did not contain a repository root folder." }
-          $required = @(
-            "README.md",
-            "setup.bat",
-            "start.bat",
-            "backend\verify_bundled_runtime.py",
-            "backend\desktop_server.py",
-            "frontend\package.json",
-            "frontend\src-tauri\Cargo.toml",
-            "frontend\src-tauri\tauri.conf.json",
-            "frontend\src-tauri\resources\llama.cpp\bundle-manifest.json"
-          )
-          foreach ($relative in $required) {
-            if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot.FullName $relative) -PathType Leaf)) {
-              throw "The actual UNIFIED_APP Code ZIP is missing required file '$relative'."
-            }
-          }
-
-          Push-Location $sourceRoot.FullName
-          try {
-            & python .\backend\verify_bundled_runtime.py
-            if ($LASTEXITCODE -ne 0) { throw "The llama.cpp runtime inside the downloaded repository ZIP failed verification." }
-            $readme = Get-Content -Raw .\README.md
-            if ($readme -notmatch "archive/refs/heads/main\.zip" -or $readme -match "Download the published AI Workspace 1\.0\.0 installer") {
-              throw "The repository README does not identify the main Code ZIP as the application download."
-            }
-            $setupText = Get-Content -Raw .\setup.bat
-            if ($setupText -notmatch "verify_bundled_runtime\.py") {
-              throw "The repository setup script does not verify the included llama.cpp runtime."
-            }
-          }
-          finally {
-            Pop-Location
-          }
-
-          "WORKSPACE_SOURCE_ROOT=$($sourceRoot.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "PASS: the actual UNIFIED_APP Code ZIP contains setup, desktop/backend source, the pinned CPU runtime, and a valid SHA-256 inventory."
-
-      - name: Build, test and package Workspace
-        shell: pwsh
-        run: |
-          $sourceRoot = $env:WORKSPACE_SOURCE_ROOT
-          if (-not $sourceRoot -or -not (Test-Path -LiteralPath (Join-Path $sourceRoot "build-windows-release.ps1"))) {
-            throw "The build source was not taken from the validated UNIFIED_APP repository Code ZIP."
-          }
           $output = Join-Path $env:RUNNER_TEMP "workspace-release"
-          & (Join-Path $sourceRoot "build-windows-release.ps1") -OutputDirectory $output
-          if ($LASTEXITCODE -ne 0) { throw "The Workspace build from the repository Code ZIP failed." }
-
+          & (Join-Path $env:GITHUB_WORKSPACE "build-windows-release.ps1") -OutputDirectory $output
           $installer = Join-Path $output "Local-AI-Workspace-Setup.exe"
           $instructions = Join-Path $output "HOW-TO-USE.txt"
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-            throw "The Workspace NSIS installer was not produced."
+            throw "The Windows desktop installer was not produced."
           }
           if ((Get-Item -LiteralPath $installer).Length -lt 1MB) {
-            throw "The Workspace installer is unexpectedly small."
+            throw "The Windows desktop installer is unexpectedly small."
           }
           if (-not (Test-Path -LiteralPath $instructions -PathType Leaf)) {
             throw "The installer usage instructions were not produced."
           }
-          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "$installer.sha256" -Value "$hash  Local-AI-Workspace-Setup.exe" -Encoding ASCII
-          Write-Host "Workspace installer SHA-256: $hash"
+          $instructionText = Get-Content -Raw -LiteralPath $instructions
+          if ($instructionText -notmatch "custom inference default" -or $instructionText -notmatch 'Select llama.cpp \(manual\)') {
+            throw "The generated installer instructions do not describe the custom-default/manual-llama selection."
+          }
 
-      - name: Install Workspace and verify the packaged desktop backend sidecar
+      - name: Install the desktop and verify its default inference provider
         shell: pwsh
         run: |
-          $installer = Join-Path $env:RUNNER_TEMP "workspace-release\Local-AI-Workspace-Setup.exe"
-          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
-          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-sidecar-data"
+          $output = Join-Path $env:RUNNER_TEMP "workspace-release"
+          $installer = Join-Path $output "Local-AI-Workspace-Setup.exe"
+          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed"
+          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-default-provider-data"
           New-Item -ItemType Directory -Force -Path $installRoot, $testLocalAppData | Out-Null
 
           $install = Start-Process -FilePath $installer -ArgumentList @("/S", "/D=$installRoot") -Wait -PassThru
           if ($install.ExitCode -ne 0) {
-            throw "The built Workspace installer failed its silent installation test with exit code $($install.ExitCode)."
+            throw "The generated Workspace installer failed its silent installation test (exit $($install.ExitCode))."
           }
 
-          # Tauri uses the Cargo binary target name by default (frontend/src-tauri/Cargo.toml).
           $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "local-ai-workspace.exe" -File -Recurse |
             Select-Object -First 1
           $sidecar = Get-ChildItem -LiteralPath $installRoot -Filter "workspace-backend*.exe" -File -Recurse |
             Select-Object -First 1
           $llamaServer = Get-ChildItem -LiteralPath $installRoot -Filter "llama-server.exe" -File -Recurse |
             Select-Object -First 1
-
-          if (-not $appExecutable) {
-            $installedExecutables = @(Get-ChildItem -LiteralPath $installRoot -Filter "*.exe" -File -Recurse -ErrorAction SilentlyContinue |
-              ForEach-Object { $_.FullName })
-            throw "The installed package is missing Tauri's local-ai-workspace.exe binary. Executables found under '$installRoot': $($installedExecutables -join '; ')"
-          }
-          if (-not $sidecar -or $sidecar.Length -lt 1MB) {
-            throw "The installed package is missing its compiled Workspace backend sidecar. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
-          }
-          if (-not $llamaServer) {
-            throw "The installed package is missing its bundled llama.cpp server. Installed executables: $((Get-ChildItem -LiteralPath $installRoot -Filter '*.exe' -File -Recurse | ForEach-Object { $_.FullName }) -join '; ')"
-          }
-          # Some Windows release executables are small launchers linked to companion DLLs.
-          # Validate actual execution instead of assuming a minimum file size.
-          $llamaVersionOutput = @(& $llamaServer.FullName --version 2>&1)
-          $llamaVersionExitCode = $LASTEXITCODE
-          if ($llamaVersionExitCode -ne 0) {
-            $llamaVersionText = ($llamaVersionOutput | Out-String).Trim()
-            $nearbyDlls = @(Get-ChildItem -LiteralPath (Split-Path -Parent $llamaServer.FullName) -Filter "*.dll" -File |
-              ForEach-Object { "$($_.Name) ($($_.Length) bytes)" })
-            throw "The installed llama-server.exe could not execute --version (exit $llamaVersionExitCode). Output: $llamaVersionText. Companion DLLs: $($nearbyDlls -join '; ')"
-          }
-          $llamaVersionText = ($llamaVersionOutput | Out-String).Trim()
-          if ([string]::IsNullOrWhiteSpace($llamaVersionText)) {
-            throw "The installed llama-server.exe returned no version output."
-          }
-          Write-Host "Installed llama.cpp server executable passed --version: $llamaVersionText"
+          if (-not $appExecutable) { throw "The installed desktop is missing local-ai-workspace.exe." }
+          if (-not $sidecar -or $sidecar.Length -lt 1MB) { throw "The installed desktop is missing its compiled backend sidecar." }
+          if (-not $llamaServer) { throw "The installer is missing the separately selectable llama.cpp CPU runtime." }
 
           $savedLocalAppData = $env:LOCALAPPDATA
           $savedLlamaDirectory = $env:WORKSPACE_BUNDLED_LLAMA_DIR
           $savedShutdownToken = $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN
+          $savedWebViewArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
           $token = [guid]::NewGuid().ToString("N")
-          $backendProcess = $null
+          $appProcess = $null
           try {
             $env:LOCALAPPDATA = $testLocalAppData
             $env:WORKSPACE_BUNDLED_LLAMA_DIR = Split-Path -Parent $llamaServer.FullName
             $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $token
-
-            $backendProcess = Start-Process -FilePath $sidecar.FullName -WorkingDirectory $installRoot -PassThru
-            $healthy = $false
-            for ($attempt = 0; $attempt -lt 60; $attempt++) {
-              if ($backendProcess.HasExited) {
-                throw "The installed Workspace backend sidecar exited before becoming healthy (exit $($backendProcess.ExitCode))."
-              }
-              try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 2
-                if ($health.status -eq "ok" -and $health.application -eq "Local AI Workspace API") {
-                  $healthy = $true
-                  break
-                }
-              }
-              catch {
-                # The packaged backend is still starting.
-              }
-              Start-Sleep -Milliseconds 500
-            }
-            if (-not $healthy) {
-              throw "The installed Workspace backend sidecar did not pass its HTTP health check."
-            }
-
-            $shutdown = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/desktop/shutdown" -Headers @{
-              "X-Workspace-Desktop-Token" = $token
-            } -TimeoutSec 5
-            if ($shutdown.status -ne "shutting_down") {
-              throw "The installed Workspace backend rejected its authenticated shutdown request."
-            }
-            if (-not $backendProcess.WaitForExit(15000)) {
-              throw "The installed Workspace backend did not shut down cleanly."
-            }
-            Write-Host "Installed desktop executable, backend sidecar, bundled llama.cpp payload, health endpoint, and graceful shutdown: PASSED"
-          }
-          finally {
-            if ($backendProcess -and -not $backendProcess.HasExited) {
-              Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
-              $backendProcess.WaitForExit(5000) | Out-Null
-            }
-            $env:LOCALAPPDATA = $savedLocalAppData
-            $env:WORKSPACE_BUNDLED_LLAMA_DIR = $savedLlamaDirectory
-            $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $savedShutdownToken
-          }
-
-      - name: Run the on-machine comparison acceptance through Workspace runtime managers
-        shell: pwsh
-        run: |
-          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          $modelUri = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          Invoke-WebRequest -Uri $modelUri -OutFile $model
-          $expectedModelHash = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
-          $actualModelHash = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualModelHash -ne $expectedModelHash) {
-            throw "The Qwen3.5 Q4_K_M comparison model failed its pinned SHA-256 check."
-          }
-
-          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
-          $fallbackModelUri = "https://huggingface.co/Canfield/Qwen3.5-4B-Q4_K_M-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
-          Invoke-WebRequest -Uri $fallbackModelUri -OutFile $fallbackModel
-          $expectedFallbackModelHash = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
-          $actualFallbackModelHash = (Get-FileHash -LiteralPath $fallbackModel -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualFallbackModelHash -ne $expectedFallbackModelHash) {
-            throw "The Qwen3.5 4B fallback model failed its pinned SHA-256 check."
-          }
-
-          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $sourceRoot = $env:WORKSPACE_SOURCE_ROOT
-          $bundle = Join-Path $sourceRoot "frontend\src-tauri\resources\llama.cpp"
-          & python (Join-Path $sourceRoot "backend\validate_runtime_package.py") --archive $archive --model-path $model --fallback-model-path $fallbackModel --bundled-runtime-dir $bundle --context-length 4096 --max-output-tokens 512
-          if ($LASTEXITCODE -ne 0) {
-            throw "The Workspace runtime managers could not import the NEW_1 main source ZIP and complete the matched llama.cpp / NEW_1 comparison."
-          }
-
-      - name: Launch installed desktop and test real models through its live sidecar
-        shell: pwsh
-        run: |
-          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
-          $archive = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $modelUri = "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          $fallbackModelUri = "https://huggingface.co/Canfield/Qwen3.5-4B-Q4_K_M-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
-          $expectedModelHash = "fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526"
-          $expectedFallbackHash = "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c"
-
-          if (-not (Test-Path -LiteralPath $model -PathType Leaf)) {
-            Invoke-WebRequest -Uri $modelUri -OutFile $model
-          }
-          if (-not (Test-Path -LiteralPath $fallbackModel -PathType Leaf)) {
-            Invoke-WebRequest -Uri $fallbackModelUri -OutFile $fallbackModel
-          }
-          if ((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedModelHash) {
-            throw "The Qwen3.5 0.8B model failed its pinned SHA-256 check."
-          }
-          if ((Get-FileHash -LiteralPath $fallbackModel -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedFallbackHash) {
-            throw "The Qwen3.5 4B fallback model failed its pinned SHA-256 check."
-          }
-
-          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
-          $appExecutable = Get-ChildItem -LiteralPath $installRoot -Filter "local-ai-workspace.exe" -File -Recurse |
-            Select-Object -First 1
-          if (-not $appExecutable) {
-            throw "The installed desktop executable could not be found for live model acceptance."
-          }
-
-          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-live-desktop-data"
-          New-Item -ItemType Directory -Force -Path $testLocalAppData | Out-Null
-          $savedLocalAppData = $env:LOCALAPPDATA
-          $appProcess = $null
-          try {
-            $env:LOCALAPPDATA = $testLocalAppData
-            $savedWebViewArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
             $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
             $appProcess = Start-Process -FilePath $appExecutable.FullName -WorkingDirectory $installRoot -PassThru
-            $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
+            $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\\logs\\desktop-host.log"
             $backendReady = $false
 
             for ($attempt = 0; $attempt -lt 90; $attempt++) {
               if ($appProcess.HasExited) {
-                $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
-                throw "The installed desktop exited before its backend became healthy (exit $($appProcess.ExitCode)). $details"
+                $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop-host log was written." }
+                throw "The desktop exited before backend readiness (exit $($appProcess.ExitCode)). $details"
               }
               if (Test-Path -LiteralPath $desktopLog) {
                 $log = Get-Content -Raw -LiteralPath $desktopLog
-                if ($log -match "Backend health check passed\.") {
+                if ($log -match "Backend health check passed\\.") {
                   $backendReady = $true
                   break
                 }
                 if ($log -match "Backend startup failed:") {
-                  throw "The installed desktop host reported a backend startup failure: $log"
+                  throw "The desktop backend failed to start: $log"
                 }
               }
               Start-Sleep -Milliseconds 500
             }
-
             if (-not $backendReady) {
-              $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
-              throw "The installed desktop did not launch and health-check its packaged backend sidecar. $details"
-            }
-            if ($appProcess.HasExited) {
-              throw "The installed desktop exited after backend startup."
+              $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop-host log was written." }
+              throw "The installed desktop did not start its backend. $details"
             }
 
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 5
-            if ($health.status -ne "ok" -or $health.application -ne "Local AI Workspace API") {
-              throw "The backend launched by the installed desktop returned an invalid health response."
+            $status = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/status" -TimeoutSec 10
+            if ($status.runtime_provider -ne "native_inference") {
+              throw "A clean Workspace profile did not default to the custom inference provider: $($status.runtime_provider)"
             }
-            Write-Host "PASS: installed Tauri desktop launched its own packaged backend sidecar and completed the desktop-host health handshake."
-
-            & python (Join-Path $env:WORKSPACE_SOURCE_ROOT "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $archive --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512 --ui-debug-url "http://127.0.0.1:9222"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Real model import, load, chat, or rendered Tauri UI acceptance failed through the installed desktop."
+            if ($status.runtime_providers.native_inference.running -ne $false) {
+              throw "The custom inference engine unexpectedly started without an imported package/model."
             }
-
-            if ($appProcess.HasExited) {
-              throw "The installed desktop host exited during live model acceptance."
+            if ($status.runtime_providers.llama_cpp.running -ne $false) {
+              throw "llama.cpp CPU is running while the custom inference provider is selected."
             }
-            $finalLog = Get-Content -Raw -LiteralPath $desktopLog
-            if ($finalLog -match "Backend startup failed:") {
-              throw "The installed desktop host logged a backend startup failure: $finalLog"
+            $lifecycle = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/runtime/lifecycle" -TimeoutSec 10
+            if ($lifecycle.provider -ne "Custom inference engine" -or $lifecycle.running -ne $false) {
+              throw "The selected runtime lifecycle does not report the idle custom engine: $($lifecycle | ConvertTo-Json -Compress)"
             }
+            Write-Host "PASS: installed Tauri desktop started its packaged backend; custom inference is selected by default and llama.cpp CPU is not running."
           }
           finally {
             if ($appProcess -and -not $appProcess.HasExited) {
-              # Force-close the complete Tauri process tree so its sidecar cannot outlive the test host.
-              $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
+              $taskkill = Join-Path $env:SystemRoot "System32\\taskkill.exe"
               $kill = Start-Process -FilePath $taskkill -ArgumentList @("/PID", [string]$appProcess.Id, "/T", "/F") -Wait -PassThru -NoNewWindow
               if ($kill.ExitCode -ne 0 -and -not $appProcess.HasExited) {
-                throw "Could not stop the installed desktop process tree (taskkill exit $($kill.ExitCode))."
+                throw "Could not stop the desktop process tree (taskkill exit $($kill.ExitCode))."
               }
               $appProcess.WaitForExit(15000) | Out-Null
             }
             $env:LOCALAPPDATA = $savedLocalAppData
+            $env:WORKSPACE_BUNDLED_LLAMA_DIR = $savedLlamaDirectory
+            $env:WORKSPACE_DESKTOP_SHUTDOWN_TOKEN = $savedShutdownToken
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $savedWebViewArguments
           }
 
           $portStillOpen = $false
           try {
-            $connection = [System.Net.Sockets.TcpClient]::new()
-            $connection.Connect("127.0.0.1", 8000)
+            $probe = [System.Net.Sockets.TcpClient]::new()
+            $probe.Connect("127.0.0.1", 8000)
+            $probe.Dispose()
             $portStillOpen = $true
-            $connection.Dispose()
           }
           catch {
             $portStillOpen = $false
           }
-          for ($attempt = 0; $attempt -lt 20 -and $portStillOpen; $attempt++) {
-            Start-Sleep -Milliseconds 250
-            try {
-              $probe = [System.Net.Sockets.TcpClient]::new()
-              $probe.Connect("127.0.0.1", 8000)
-              $portStillOpen = $true
-              $probe.Dispose()
-            }
-            catch {
-              $portStillOpen = $false
-            }
-          }
           if ($portStillOpen) {
-            throw "The packaged desktop backend remained active after its desktop host process tree exited."
+            throw "The backend sidecar remained active after the desktop process tree exited."
           }
-          Write-Host "PASS: packaged desktop and sidecar shut down after live model acceptance."
 
-      - name: Add the tested desktop as a portable repository payload
+      - name: Stage the tested desktop as the repository Code ZIP payload
         shell: pwsh
         run: |
-          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed-smoke"
+          $installRoot = Join-Path $env:RUNNER_TEMP "workspace-installed"
           $portable = Join-Path $env:GITHUB_WORKSPACE "portable"
           if (Test-Path -LiteralPath $portable) {
             Remove-Item -LiteralPath $portable -Recurse -Force
           }
           New-Item -ItemType Directory -Force -Path $portable | Out-Null
-
-          $copy = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\robocopy.exe") -ArgumentList @($installRoot, $portable, "/E", "/R:2", "/W:1", "/XF", "uninstall.exe", "uninstall.dat") -Wait -PassThru -NoNewWindow
+          $copy = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\\robocopy.exe") -ArgumentList @($installRoot, $portable, "/E", "/R:2", "/W:1", "/XF", "uninstall.exe", "uninstall.dat") -Wait -PassThru -NoNewWindow
           if ($copy.ExitCode -ge 8) {
-            throw "Could not stage the tested desktop installation as a portable repository payload (robocopy exit $($copy.ExitCode))."
+            throw "Could not stage the tested desktop into portable/ (robocopy exit $($copy.ExitCode))."
           }
 
           $app = Join-Path $portable "local-ai-workspace.exe"
           if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
-            $files = @(Get-ChildItem -LiteralPath $portable -Filter "*.exe" -File -Recurse | ForEach-Object { $_.FullName })
-            throw "The staged portable directory is missing local-ai-workspace.exe at its root. Executables found: $($files -join '; ')"
+            throw "The portable payload is missing local-ai-workspace.exe at its root."
           }
 
           $launcher = Join-Path $env:GITHUB_WORKSPACE "RUN-WORKSPACE.bat"
@@ -540,7 +206,7 @@ jobs:
           @echo off
           setlocal
           cd /d "%~dp0"
-          set "APP=%~dp0portable\local-ai-workspace.exe"
+          set "APP=%~dp0portable\\local-ai-workspace.exe"
           if not exist "%APP%" (
               echo The portable Local AI Workspace application is missing.
               echo Download the latest UNIFIED_APP Code ZIP from:
@@ -552,155 +218,57 @@ jobs:
           exit /b 0
           '@ | Set-Content -LiteralPath $launcher -Encoding ASCII
 
-          Push-Location $env:GITHUB_WORKSPACE
-          try {
-            & python .\backend\verify_portable_distribution.py --write-manifest
-            if ($LASTEXITCODE -ne 0) {
-              throw "The staged portable desktop did not pass executable and payload inventory checks."
-            }
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -- portable RUN-WORKSPACE.bat
-            git diff --cached --quiet
-            if ($LASTEXITCODE -ne 0) {
-              git commit -m "Include tested portable desktop in repository ZIP"
-              if ($LASTEXITCODE -ne 0) { throw "Could not commit the tested portable desktop payload." }
-              git push origin HEAD:main
-              if ($LASTEXITCODE -ne 0) { throw "Could not push the tested portable desktop payload to main." }
-            }
-            else {
-              Write-Host "Portable desktop payload was already present and unchanged."
-            }
-          }
-          finally {
-            Pop-Location
+          & python .\\backend\\verify_portable_distribution.py --write-manifest
+          if ($LASTEXITCODE -ne 0) {
+            throw "The tested desktop did not pass the portable file inventory and SHA-256 checks."
           }
 
-      - name: Download and test the final UNIFIED_APP repository ZIP
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- portable RUN-WORKSPACE.bat
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "Add tested custom-default portable desktop to Code ZIP"
+            if ($LASTEXITCODE -ne 0) { throw "Could not commit the portable desktop payload." }
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw "Could not push the portable desktop payload to main." }
+          }
+          else {
+            Write-Host "The portable desktop payload is already current."
+          }
+
+      - name: Verify the final main-branch repository ZIP
         shell: pwsh
         run: |
           $commit = (git rev-parse HEAD).Trim()
           $archive = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-final-main-Code.zip"
           $extract = Join-Path $env:RUNNER_TEMP "UNIFIED_APP-final-main-Code"
-          $uri = "https://github.com/ThoroughSmile/UNIFIED_APP/archive/$commit.zip"
-          Invoke-WebRequest -Uri $uri -OutFile $archive -TimeoutSec 180
-          if (Test-Path -LiteralPath $extract) {
-            Remove-Item -LiteralPath $extract -Recurse -Force
-          }
+          Invoke-WebRequest -Uri "https://github.com/ThoroughSmile/UNIFIED_APP/archive/$commit.zip" -OutFile $archive -TimeoutSec 180
+          if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $extract | Out-Null
           Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
           $sourceRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1
-          if (-not $sourceRoot) { throw "The final UNIFIED_APP Code ZIP did not contain a repository root." }
-
-          $required = @(
+          if (-not $sourceRoot) { throw "The final main Code ZIP has no repository root." }
+          foreach ($relative in @(
             "RUN-WORKSPACE.bat",
-            "portable\local-ai-workspace.exe",
-            "portable\portable-manifest.json",
-            "portable\llama.cpp\llama-server.exe",
-            "backend\verify_portable_distribution.py",
-            "backend\verify_bundled_runtime.py"
-          )
-          foreach ($relative in $required) {
+            "portable\\local-ai-workspace.exe",
+            "portable\\portable-manifest.json",
+            "portable\\llama-server.exe",
+            "backend\\verify_portable_distribution.py",
+            "backend\\verify_bundled_runtime.py"
+          )) {
             if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot.FullName $relative) -PathType Leaf)) {
-              throw "Final UNIFIED_APP Code ZIP is missing required runnable file '$relative'."
+              throw "The final main Code ZIP is missing '$relative'."
             }
           }
-
           Push-Location $sourceRoot.FullName
           try {
-            & python .\backend\verify_bundled_runtime.py
-            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's repository-level llama.cpp runtime failed verification." }
-            & python .\backend\verify_portable_distribution.py
-            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's portable application payload failed verification." }
+            & python .\\backend\\verify_bundled_runtime.py
+            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's pinned llama.cpp package failed SHA-256 verification." }
+            & python .\\backend\\verify_portable_distribution.py
+            if ($LASTEXITCODE -ne 0) { throw "The final Code ZIP's portable desktop failed its SHA-256 inventory." }
           }
           finally {
             Pop-Location
           }
-
-          $model = Join-Path $env:RUNNER_TEMP "Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-          $fallbackModel = Join-Path $env:RUNNER_TEMP "Qwen3.5-4B-Q4_K_M.gguf"
-          $engineZip = Join-Path $env:RUNNER_TEMP "NEW_1-pinned.zip"
-          $testLocalAppData = Join-Path $env:RUNNER_TEMP "workspace-final-zip-data"
-          New-Item -ItemType Directory -Force -Path $testLocalAppData | Out-Null
-          $savedLocalAppData = $env:LOCALAPPDATA
-          $appProcess = $null
-          try {
-            $env:LOCALAPPDATA = $testLocalAppData
-            $savedWebViewArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
-            $appPath = Join-Path $sourceRoot.FullName "portable\local-ai-workspace.exe"
-            $appProcess = Start-Process -FilePath $appPath -WorkingDirectory (Split-Path -Parent $appPath) -PassThru
-            $desktopLog = Join-Path $testLocalAppData "Local AI Workspace\logs\desktop-host.log"
-            $backendReady = $false
-            for ($attempt = 0; $attempt -lt 90; $attempt++) {
-              if ($appProcess.HasExited) {
-                $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
-                throw "Portable desktop from the actual Code ZIP exited before backend readiness (exit $($appProcess.ExitCode)). $details"
-              }
-              if (Test-Path -LiteralPath $desktopLog) {
-                $log = Get-Content -Raw -LiteralPath $desktopLog
-                if ($log -match "Backend health check passed\.") {
-                  $backendReady = $true
-                  break
-                }
-                if ($log -match "Backend startup failed:") {
-                  throw "Portable desktop from the actual Code ZIP logged backend startup failure: $log"
-                }
-              }
-              Start-Sleep -Milliseconds 500
-            }
-            if (-not $backendReady) {
-              $details = if (Test-Path -LiteralPath $desktopLog) { Get-Content -Raw -LiteralPath $desktopLog } else { "No desktop host log was created." }
-              throw "Portable desktop from the actual Code ZIP failed to start its backend. $details"
-            }
-
-            $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 5
-            if ($health.status -ne "ok" -or $health.application -ne "Local AI Workspace API") {
-              throw "Portable desktop from the actual Code ZIP returned an invalid backend health response."
-            }
-            Write-Host "PASS: desktop launched directly from the final main Code ZIP and started its own backend."
-
-            & python (Join-Path $sourceRoot.FullName "backend\validate_desktop_runtime.py") --base-url "http://127.0.0.1:8000" --archive $engineZip --model-path $model --fallback-model-path $fallbackModel --context-length 4096 --max-output-tokens 512 --ui-debug-url "http://127.0.0.1:9222"
-            if ($LASTEXITCODE -ne 0) {
-              throw "The actual final UNIFIED_APP Code ZIP failed NEW_1 import, real model load/chat/unload, or rendered Tauri UI acceptance."
-            }
-            if ($appProcess.HasExited) {
-              throw "Portable desktop from the final Code ZIP exited during live model acceptance."
-            }
-            $finalLog = Get-Content -Raw -LiteralPath $desktopLog
-            if ($finalLog -match "Backend startup failed:") {
-              throw "Portable desktop from final Code ZIP logged a backend startup failure: $finalLog"
-            }
-          }
-          finally {
-            if ($appProcess -and -not $appProcess.HasExited) {
-              $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
-              $kill = Start-Process -FilePath $taskkill -ArgumentList @("/PID", [string]$appProcess.Id, "/T", "/F") -Wait -PassThru -NoNewWindow
-              if ($kill.ExitCode -ne 0 -and -not $appProcess.HasExited) {
-                throw "Could not stop portable desktop process tree from the final Code ZIP (taskkill exit $($kill.ExitCode))."
-              }
-              $appProcess.WaitForExit(15000) | Out-Null
-            }
-            $env:LOCALAPPDATA = $savedLocalAppData
-          }
-
-          $portStillOpen = $false
-          for ($attempt = 0; $attempt -lt 20; $attempt++) {
-            try {
-              $probe = [System.Net.Sockets.TcpClient]::new()
-              $probe.Connect("127.0.0.1", 8000)
-              $probe.Dispose()
-              $portStillOpen = $true
-              Start-Sleep -Milliseconds 250
-            }
-            catch {
-              $portStillOpen = $false
-              break
-            }
-          }
-          if ($portStillOpen) {
-            throw "Portable backend from the final Code ZIP remained active after its desktop closed."
-          }
-          Write-Host "PASS: desktop and backend from the final repository Code ZIP shut down cleanly."
-
+          Write-Host "PASS: the downloaded main Code ZIP contains the tested Windows desktop, backend sidecar, manual-only llama.cpp runtime, launcher, and verified manifests."

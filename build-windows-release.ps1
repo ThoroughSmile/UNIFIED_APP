@@ -318,7 +318,7 @@ if (-not (Test-EnginePackage -PackageDirectory $EnginePackageDirectory -ArchiveP
 }
 else {
     Write-Host ""
-    Write-Host "Building the llama.cpp-based Workspace only. No custom engine source folder or separate model file is required." -ForegroundColor Green
+    Write-Host "Building the custom-default Workspace with llama.cpp CPU available only for manual comparison. No prebuilt custom-engine package or model file is bundled." -ForegroundColor Green
 }
 
 
@@ -469,15 +469,15 @@ The optional engine package and real-model generation were tested. The complete 
 }
 else {
     $Instructions = @"
-Local AI Workspace (llama.cpp build)
+Local AI Workspace (custom inference default)
 
 1. Install Local-AI-Workspace-Setup.exe.
-2. Open Local AI Workspace and go to Settings.
-3. The llama.cpp CPU runtime is included with the installer and is ready to use.
-4. Open Settings > Models, select a GGUF model, and choose Load.
-5. Start chatting. The Custom Inference Engine is optional and is not required by this build.
+2. Open Local AI Workspace and go to Settings > Advanced.
+3. Import a built, supported Windows x64 custom inference engine ZIP package.
+4. The custom inference engine is selected by default. Workspace will not redirect its model loads to llama.cpp CPU; an unsupported model or missing custom runtime produces an error.
+5. To run llama.cpp CPU for a deliberate comparison, select "Select llama.cpp (manual)" in Settings > Advanced.
 
-The complete Workspace backend test suite runs before the Windows installer is created. The build downloads and SHA-256 verifies the pinned llama.cpp CPU release before bundling it. Model weights are not bundled; import your own GGUF files.
+This application build includes the separately selectable llama.cpp CPU runtime, but does not bundle a NEW_1 engine package. The NEW_1 source repository ZIP is not itself an importable runtime until its Windows engine package has been built. The complete Workspace backend test suite runs before the installer is created, and the bundled llama.cpp release is verified by SHA-256. Model weights are not bundled.
 "@
 }
 Set-Content -LiteralPath (Join-Path $OutputDirectory "HOW-TO-USE.txt") -Value $Instructions -Encoding UTF8
@@ -491,7 +491,7 @@ if ($IncludeCustomEngine) {
     Write-Host "  Optional engine and real-model acceptance checks passed."
 }
 else {
-    Write-Host "  Inference provider: llama.cpp (default; custom engine omitted)"
+    Write-Host "  Inference provider: custom engine (default); llama.cpp is manual-only"
 }
 Write-Host "  Instructions:        $(Join-Path $OutputDirectory 'HOW-TO-USE.txt')"
 

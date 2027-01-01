@@ -18,11 +18,11 @@ Generation preferences are saved separately for each model. They include maximum
 
 ### AI engine
 
-The custom inference engine is the default selection. **Custom inference engine…** opens the file manager and accepts a supported Windows x64 inference package ZIP. Selecting a package installs it and makes it the active engine. The package's manifest declares its executable, supported model formats, capabilities, launch arguments, API protocol, and optional pinned assets. Custom-engine loads do not fall back to llama.cpp for unsupported models or runtime errors; the load fails instead. The bundled llama.cpp CPU runtime can be chosen manually for comparison, and switching engines requires unloading the active model first.
+The custom inference engine is the default selection. **Custom inference engine…** opens the file manager and accepts a supported Windows x64 inference package ZIP. Selecting a package installs it and makes it the active engine. The package's manifest declares its executable, supported model formats, capabilities, launch arguments, API protocol, and optional pinned assets. Custom-engine loads do not fall back to llama.cpp for unsupported models or runtime errors; the load fails instead. The bundled llama.cpp CPU runtime can be chosen manually for comparison. A NEW_1 source ZIP cannot be imported until its native Windows package has been built. Switching engines requires unloading the active model first.
 
 The Custom option is generic. It is not restricted to NEW_1 or to engines exposing OpenAI-compatible endpoints. Workspace provides the engine-neutral workspace_runtime_v1 API; OpenAI compatibility remains available as an optional bridge.
 
-Download the [NEW_1 main-branch repository ZIP](https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip) and choose that ZIP using **Settings → Advanced → Custom inference engine…**. The repository ZIP contains the tested Windows runtime executables, required DLLs, and import manifests. No separate runtime release ZIP or PowerShell preparation is required.
+A custom inference engine must be supplied as a built, supported Windows x64 runtime ZIP containing its Workspace runtime manifest, executable, required DLLs, and file hashes. The NEW_1 main-branch repository ZIP is currently a source archive, not an importable runtime package; it must be built into a Windows engine package before importing it. A source-only or incompatible package is rejected. The app does not substitute llama.cpp CPU when custom-engine import or model loading fails.
 
 ### Models
 
@@ -57,7 +57,7 @@ The bundled llama.cpp runtime is CPU-only and is not started while the custom pr
 1. Download Code → Download ZIP from the UNIFIED_APP main branch: https://github.com/ThoroughSmile/UNIFIED_APP/archive/refs/heads/main.zip
 2. Extract the ZIP to a normal writable folder.
 3. Double-click RUN-WORKSPACE.bat in the extracted repository root. The script starts the prebuilt desktop executable from portable/; all bundled sidecar and inference runtime files are kept alongside it.
-4. Download Code → Download ZIP from NEW_1 main: https://github.com/ThoroughSmile/NEW_1/archive/refs/heads/main.zip. In Workspace, open Settings → Advanced and select that ZIP as the custom inference engine.
+4. Build NEW_1 into its supported Windows x64 runtime ZIP package, then open Settings → Advanced and select that built package. The source-only NEW_1 Code ZIP is not directly importable as a runtime.
 5. Import a GGUF model in Settings → Models, select the intended engine, and start a chat.
 
 The portable/ directory is built and committed to the repository by the Windows validation workflow. Its file inventory is recorded in portable/portable-manifest.json; setup and CI verify every file's size and SHA-256. The GitHub Actions installer is only a temporary test harness and is not the user download.

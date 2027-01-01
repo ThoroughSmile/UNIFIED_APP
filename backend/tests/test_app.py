@@ -899,6 +899,7 @@ class WorkspaceApiTests(unittest.TestCase):
             "size_bytes": 1024,
         }]
         with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
             patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
             patch.object(workspace_module.llama_runtime_manager, "list_models", return_value=models),
         ):
@@ -1085,6 +1086,7 @@ class WorkspaceApiTests(unittest.TestCase):
             "already_loaded": False,
         }
         with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
             patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
             patch.object(workspace_module.llama_runtime_manager, "start_model", return_value=loaded) as start,
         ):
@@ -1150,6 +1152,7 @@ class WorkspaceApiTests(unittest.TestCase):
         }
         stopped = {**runtime, "running": False, "ready": False, "managed_by_workspace": False}
         with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
             patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
             patch.object(workspace_module.llama_runtime_manager, "stop", return_value=stopped) as stop,
         ):
@@ -1166,7 +1169,10 @@ class WorkspaceApiTests(unittest.TestCase):
             "base_url": "http://127.0.0.1:43210", "pid": 1234,
             "load_config": {}, "message": None,
         }
-        with patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime):
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=runtime),
+        ):
             response = self.client.post("/api/models/unload", json={"instance_id": "other.gguf"})
         self.assertEqual(response.status_code, 409)
 
@@ -1919,7 +1925,10 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             "base_url": "http://127.0.0.1:43210", "pid": 1234,
             "load_config": {}, "message": None,
         }
-        with patch.object(workspace_module.llama_runtime_manager, "status", return_value=status):
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
+            patch.object(workspace_module.llama_runtime_manager, "status", return_value=status),
+        ):
             response = self.client.get("/api/runtime/lifecycle")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["provider"], "llama.cpp")
@@ -1970,6 +1979,7 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
 
     def test_model_load_passes_reasoning_budget_to_runtime_manager(self):
         with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
             patch.object(
                 workspace_module.llama_runtime_manager,
                 "status",
@@ -2019,7 +2029,10 @@ class ManagedLlamaRuntimeApiTests(unittest.TestCase):
             "can_stop": False, "active_model": None, "base_url": None,
             "pid": None, "load_config": {}, "message": None,
         }
-        with patch.object(workspace_module.llama_runtime_manager, "stop", return_value=status) as stop:
+        with (
+            patch.object(workspace_module.native_inference_runtime_manager, "_provider", "llama_cpp"),
+            patch.object(workspace_module.llama_runtime_manager, "stop", return_value=status) as stop,
+        ):
             response = self.client.post("/api/runtime/stop")
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["running"])
