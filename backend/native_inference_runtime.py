@@ -318,7 +318,7 @@ def _read_gguf_metadata(path: Path, wanted_keys: set[str]) -> dict[str, Any]:
 
 
 def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> None:
-    """Return only when the full native Q4 loader contract matches the GGUF metadata."""
+    """Validate the Qwen3.5 architecture/config before the native GGUF tensor loader runs."""
     architecture = profile["architecture"]
     prefix = architecture + "."
     suffixes = {
@@ -351,7 +351,7 @@ def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> N
         actual = unsigned(suffix)
         if actual != expected:
             raise NativeInferenceRuntimeError(
-                f"Native Q4 profile mismatch for {suffix}: expected {expected}, got {actual}."
+                f"Qwen3.5 CPU profile mismatch for {suffix}: expected {expected}, got {actual}."
             )
 
     tokenizer_count = metadata.get("tokenizer.ggml.tokens")
@@ -414,15 +414,9 @@ def _validate_gguf_model_profile(model_path: Path, profile: dict[str, Any]) -> N
     expected_schedule = [(layer % 4) != 3 for layer in range(profile["decoder_blocks"])]
     if trunk_schedule != expected_schedule:
         raise NativeInferenceRuntimeError(
-            "The GGUF hybrid attention schedule does not match the native Q4 3-recurrent/1-full-attention layout."
+            "The GGUF hybrid attention schedule does not match the Qwen3.5 3-recurrent/1-full-attention layout."
         )
 
-    actual_sha256 = _sha256(model_path)
-    if actual_sha256 != profile["model_sha256"]:
-        raise NativeInferenceRuntimeError(
-            "The GGUF metadata resembles the native Q4 profile, but its tensor/quantization payload does not "
-            "match the pinned, acceptance-tested model file."
-        )
 
 
 def _validate_package_extraction_size(total_uncompressed_bytes: int, free_bytes: int) -> int:
@@ -643,8 +637,13 @@ class NativeInferenceRuntimeManager:
                 or profile_format not in model_formats
                 or not isinstance(profile_architecture, str)
                 or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", profile_architecture)
-                or not isinstance(profile_model_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", profile_model_sha256)
+                or (
+                    profile_model_sha256 is not None
+                    and (
+                        not isinstance(profile_model_sha256, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", profile_model_sha256)
+                    )
+                )
                 or any(
                     isinstance(model_profile.get(field), bool)
                     or not isinstance(model_profile.get(field), int)
@@ -1309,11 +1308,7 @@ class NativeInferenceRuntimeManager:
             if model_profile is not None:
                 try:
                     _validate_gguf_model_profile(model_path, model_profile)
-                    if not any(asset.get("id") == "native_q4" for asset in manifest.get("assets", [])):
-                        raise NativeInferenceRuntimeError(
-                            "The native Q4 model profile is declared without its required native_q4 asset."
-                        )
-                    execution_backend = "native_q4"
+                    execution_backend = "gguf_cpu"
                 except NativeInferenceRuntimeError as error:
                     raise NativeInferenceRuntimeError(
                         f"The selected model does not match {model_profile['name']}; "
