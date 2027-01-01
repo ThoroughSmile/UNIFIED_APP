@@ -184,13 +184,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         }
         if model_profile is not None:
             manifest["model_profile"] = model_profile
-            manifest["assets"] = [{
-                "id": "native_q4",
-                "kind": "huggingface_snapshot",
-                "repository": "danmoreng/Qwen3.5-0.8B-H128-Q4-G32-DOT4",
-                "revision": "cf942cf357deac8ae012b5936edf9c25e007c0ee",
-                "files": ["model.q35h"],
-            }]
+            manifest["assets"] = []
         if fallback_arguments is not None:
             manifest["fallback_engine"] = "llama.cpp"
             manifest["fallback_arguments"] = fallback_arguments
@@ -410,7 +404,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
             patch.object(
                 self.manager,
                 "_ensure_manifest_assets",
-                return_value={"native_q4": self.root / "native-q4-assets"},
+                return_value={},
             ) as ensure_assets,
         ):
             result = self.manager.start_model(
@@ -474,7 +468,8 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
 
     def _install_qwen35_profile(self, model_path: Path, *, profile_sha256=None):
         profile = self._qwen35_08b_profile()
-        profile["model_sha256"] = profile_sha256 or hashlib.sha256(model_path.read_bytes()).hexdigest()
+        if profile_sha256 is not None:
+            profile["model_sha256"] = profile_sha256
         self._write_package(
             engine_id="new1",
             model_profile=profile,
@@ -510,7 +505,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.manager.process_factory.assert_not_called()
 
 
-    def test_qwen35_native_profile_accepts_08b_with_optional_mtp_block(self):
+    def test_qwen35_gguf_cpu_profile_accepts_08b_with_optional_mtp_block(self):
         model_path = self.models.add_gguf_model(
             "qwen35-08b.gguf",
             embedding_length=1024,
@@ -523,7 +518,7 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         validation = self.manager.validate_model("qwen35-08b.gguf", context_length=8192)
         self.assertTrue(validation["compatible"])
         self.assertEqual(validation["model_profile"], "Qwen3.5 0.8B")
-        self.assertEqual(validation["execution_backend"], "native_q4")
+        self.assertEqual(validation["execution_backend"], "gguf_cpu")
         process = FakeProcess()
         self.manager.process_factory = Mock(return_value=process)
         with (
@@ -538,14 +533,14 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         ):
             result = self.manager.start_model("qwen35-08b.gguf", context_length=8192)
         self.assertEqual(result["model_id"], "qwen35-08b.gguf")
-        self.assertEqual(result["load_config"]["execution_backend"], "native_q4")
+        self.assertEqual(result["load_config"]["execution_backend"], "gguf_cpu")
         command = self.manager.process_factory.call_args.args[0]
-        self.assertIn("--native-q4-model-dir", command)
+        self.assertNotIn("--native-q4-model-dir", command)
         self.assertNotIn("--llama-server", command)
         ensure_assets.assert_called_once()
         self.manager.stop()
 
-    def test_qwen35_metadata_lookalike_with_unpinned_tensor_payload_is_rejected(self):
+    def test_qwen35_metadata_profile_accepts_different_quantization_file_hash(self):
         model_path = self.models.add_gguf_model(
             "qwen35-08b-different-quant.gguf",
             embedding_length=1024,
@@ -556,8 +551,11 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         )
         self._install_qwen35_profile(model_path, profile_sha256="0" * 64)
         self.assertNotIn("fallback_arguments", self.manager._manifest())
-        with self.assertRaisesRegex(NativeInferenceRuntimeError, "will not route it to another backend"):
-            self.manager.validate_model("qwen35-08b-different-quant.gguf", context_length=8192)
+        validation = self.manager.validate_model(
+            "qwen35-08b-different-quant.gguf", context_length=8192
+        )
+        self.assertTrue(validation["compatible"])
+        self.assertEqual(validation["execution_backend"], "gguf_cpu")
 
     def test_qwen35_native_profile_rejects_unrelated_architecture_without_fallback(self):
         model_path = self.models.add_gguf_model(
