@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/package-windows-installer.yml"
       - ".gitignore"
+      - ".gitattributes"
       - "backend/**"
       - "frontend/**"
       - "!frontend/src-tauri/resources/llama.cpp/**"

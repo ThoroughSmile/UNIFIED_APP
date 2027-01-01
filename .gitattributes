@@ -1,0 +1,4 @@
+# Preserve exact upstream bytes for bundled inference runtime/license files.
+# Windows core.autocrlf must not rewrite verified package contents.
+ /frontend/src-tauri/resources/llama.cpp/** -text
+/portable/** -text
