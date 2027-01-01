@@ -919,6 +919,12 @@ class NativeInferenceRuntimeManager:
                     existing = self._read_workspace_manifest(final_directory)
                     if existing is None or existing.get("engine_id") != manifest["engine_id"]:
                         raise NativeInferenceRuntimeError(f"An invalid package already occupies version {version_key}.")
+                    if existing != manifest:
+                        raise NativeInferenceRuntimeError(
+                            f"A different build of custom engine '{manifest['engine_id']}' version "
+                            f"'{manifest['version']}' is already installed. The publisher must increment "
+                            "the package version before publishing changed files; the existing installation was kept."
+                        )
                     shutil.rmtree(staging, ignore_errors=True)
                 else:
                     os.replace(staging, final_directory)

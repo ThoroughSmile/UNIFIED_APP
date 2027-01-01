@@ -138,14 +138,14 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
 
     def _write_package(self, *, engine_id="different-engine", version="2.3.1", protocol="workspace_runtime_v1",
                        executable_name=None, tamper_after_manifest=False, malicious_path=None, platform_id=None,
-                       model_profile=None, fallback_arguments=None, arguments=None):
+                       model_profile=None, fallback_arguments=None, arguments=None, payload_marker=""):
         signature = b"MZ" if os.name == "nt" else bytes((0x7F, 0x45, 0x4C, 0x46))
         executable_name = executable_name or f"engine-host{self.extension}"
         daemon_name = f"engine-worker{self.extension}"
         files = {}
         payloads = {
-            f"bin/{executable_name}": signature + b"portable generic server",
-            f"bin/{daemon_name}": signature + b"portable generic worker",
+            f"bin/{executable_name}": signature + b"portable generic server" + payload_marker.encode("utf-8"),
+            f"bin/{daemon_name}": signature + b"portable generic worker" + payload_marker.encode("utf-8"),
         }
         if fallback_arguments is not None:
             payloads[f"bin/llama-server{self.extension}"] = signature + b"portable llama.cpp fallback"
@@ -207,6 +207,26 @@ class WorkspaceRuntimePackageTests(unittest.TestCase):
         self.assertEqual(status["runtime_version"], "2.3.1")
         self.assertEqual(status["api_mode"], "workspace_runtime_v1")
         self.assertEqual(status["max_context_length"], 65536)
+
+    def test_same_version_with_different_package_contents_is_rejected(self):
+        self.manager.install_package(self.package)
+        installed_root = self.manager._current_directory()
+        self.assertIsNotNone(installed_root)
+        server_path = installed_root / "bin" / f"engine-host{self.extension}"
+        original_server = server_path.read_bytes()
+
+        # Reusing an engine ID/version with changed binaries must never leave
+        # the previous package silently active.
+        self._write_package(payload_marker="different-build")
+        with self.assertRaisesRegex(
+            NativeInferenceRuntimeError,
+            "different build.*already installed",
+        ):
+            self.manager.install_package(self.package)
+
+        self.assertEqual(self.manager._current_directory(), installed_root)
+        self.assertEqual(server_path.read_bytes(), original_server)
+        self.assertEqual(self.manager.status()["runtime_version"], "2.3.1")
 
     def test_imports_github_source_zip_with_single_top_level_folder(self):
         manifest = self._write_package()
